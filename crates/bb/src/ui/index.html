@@ -1,0 +1,453 @@
+<!DOCTYPE html>
+<html lang="en" data-mode="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buddybackup</title>
+<script>
+try { var m = localStorage.getItem("bb-mode"); if (m === "light" || m === "dark") document.documentElement.setAttribute("data-mode", m); } catch (e) {}
+</script>
+<style>
+:root {
+  --paper:#fff; --panel:#f4f4f2; --panel2:#eaeae6; --ink:#1a1a1a; --muted:#5f5f5f; --rule:#dcdcd8;
+  --red:#d5001c; --btn:#1a1a1a; --btn-ink:#fff; --focus:#1a1a1a;
+  --font:"Helvetica Neue",Helvetica,Arial,"Liberation Sans",sans-serif; --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; color-scheme:light;
+}
+:root[data-mode="dark"] {
+  --paper:#121212; --panel:#1b1b1b; --panel2:#262626; --ink:#ececec; --muted:#a3a3a3; --rule:#2c2c2c;
+  --red:#ff5262; --btn:#ececec; --btn-ink:#121212; --focus:#fff; color-scheme:dark;
+}
+* { box-sizing:border-box; margin:0; }
+body { background:var(--paper); color:var(--ink); font:15px/1.5 var(--font); -webkit-font-smoothing:antialiased; }
+:focus-visible { outline:2px solid var(--focus); outline-offset:2px; border-radius:2px; }
+.muted { color:var(--muted); } .red { color:var(--red); } .mono { font-family:var(--mono); font-size:12.5px; }
+button, input, select, textarea { font:inherit; }
+
+header { max-width:820px; margin:0 auto; padding:22px 24px 0; display:flex; align-items:center; gap:26px; flex-wrap:wrap; }
+.brand { font-weight:700; font-size:17px; }
+nav { display:flex; gap:20px; flex:1; }
+nav button { background:none; border:0; border-bottom:2px solid transparent; color:var(--muted); padding:6px 0; cursor:pointer; }
+nav button:hover { color:var(--ink); }
+nav button.on { color:var(--ink); border-bottom-color:var(--ink); font-weight:700; }
+.link { background:none; border:0; color:var(--muted); cursor:pointer; font-size:13px; padding:4px 0; text-decoration:underline; text-underline-offset:3px; }
+.link:hover { color:var(--ink); }
+main { max-width:820px; margin:0 auto; padding:34px 24px 80px; }
+
+h1 { font-size:34px; line-height:1.15; letter-spacing:-.5px; text-wrap:balance; font-weight:700; }
+h1.red { color:var(--red); }
+.sub { color:var(--muted); margin-top:6px; }
+h2 { font-size:13px; font-weight:700; color:var(--muted); margin:38px 0 6px; }
+
+.btn { font-weight:700; font-size:14px; background:var(--btn); color:var(--btn-ink); border:1.5px solid var(--btn); border-radius:3px; padding:10px 16px; cursor:pointer; }
+.btn:hover { filter:brightness(.88); }
+.btn.o { background:transparent; color:var(--ink); border-color:var(--ink); } .btn.o:hover { background:var(--panel2); filter:none; }
+.btn.r { background:var(--red); border-color:var(--red); color:#fff; }
+.btn.sm { padding:7px 12px; font-size:13px; }
+.btn[disabled] { opacity:.4; cursor:not-allowed; filter:none; }
+.head-row { display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap; }
+
+.need { display:flex; justify-content:space-between; align-items:center; gap:16px; padding:14px 0; border-bottom:1px solid var(--rule); }
+.need:first-of-type { border-top:2px solid var(--red); }
+.need small { display:block; color:var(--muted); font-size:13px; }
+
+.row { display:flex; align-items:center; justify-content:space-between; gap:16px; padding:16px 0; border-bottom:1px solid var(--rule); }
+.row:first-of-type { border-top:2px solid var(--ink); }
+.row .nm { font-size:17px; font-weight:700; }
+.row .st { font-size:13px; color:var(--muted); margin-top:2px; }
+.row .st.bad { color:var(--red); font-weight:700; }
+.row .acts { display:flex; gap:8px; flex-shrink:0; }
+.bar { height:5px; background:var(--panel2); margin:7px 0 3px; width:220px; max-width:100%; } .bar i { display:block; height:100%; background:var(--ink); } .bar.warn i { background:var(--red); }
+
+.steps { margin-top:26px; border-top:2px solid var(--ink); }
+.steps li { list-style:none; padding:16px 0; border-bottom:1px solid var(--rule); display:flex; gap:16px; }
+.steps b { font-size:24px; line-height:1; width:24px; flex-shrink:0; }
+.steps code { display:inline-block; background:var(--panel); padding:2px 7px; margin-top:6px; font-family:var(--mono); font-size:12.5px; }
+
+dialog { background:var(--paper); color:var(--ink); border:2px solid var(--ink); padding:26px 28px; width:min(560px,94vw); max-height:92vh; overflow:auto; margin:auto; }
+dialog::backdrop { background:#000b; }
+dialog h3 { font-size:22px; letter-spacing:-.2px; margin-bottom:4px; }
+dialog .x { float:right; }
+label { display:block; font-size:13px; color:var(--muted); margin:16px 0 5px; }
+input[type=text], select, textarea { width:100%; background:var(--paper); color:var(--ink); border:1.5px solid var(--rule); border-radius:3px; padding:9px 11px; caret-color:var(--red); }
+input[type=text]:focus, select:focus, textarea:focus { border-color:var(--ink); outline:none; }
+textarea { min-height:70px; resize:vertical; }
+.check { display:flex; gap:9px; align-items:center; color:var(--ink); font-size:14px; margin-top:16px; }
+.check input { width:auto; }
+.choices { display:grid; gap:8px; margin-top:16px; }
+.choice { text-align:left; background:transparent; color:var(--ink); border:1.5px solid var(--rule); border-radius:3px; padding:13px 15px; cursor:pointer; }
+.choice:hover { border-color:var(--ink); }
+.choice b { display:block; } .choice span { color:var(--muted); font-size:13px; }
+.actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:24px; }
+.facts { margin:16px 0 4px; border-top:1px solid var(--rule); }
+.facts div { display:flex; justify-content:space-between; gap:16px; padding:8px 0; border-bottom:1px solid var(--rule); font-size:14px; }
+.facts span:first-child { color:var(--muted); }
+.group { margin-top:22px; } .group p { color:var(--muted); font-size:13px; margin:4px 0 8px; }
+details { margin-top:18px; } summary { cursor:pointer; color:var(--muted); font-size:13px; } summary:hover { color:var(--ink); }
+pre.code { background:var(--panel); padding:12px 14px; font-family:var(--mono); font-size:12.5px; white-space:pre-wrap; word-break:break-all; margin-top:14px; user-select:all; }
+
+#toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:var(--ink); color:var(--paper); padding:12px 18px; border-radius:3px; max-width:min(620px,92vw); display:none; white-space:pre-wrap; z-index:50; box-shadow:0 6px 24px #0006; }
+#toast.err { background:var(--red); color:#fff; } #toast button { margin-left:14px; background:none; border:0; color:inherit; text-decoration:underline; cursor:pointer; }
+@media (max-width:560px) { .row, .need { flex-direction:column; align-items:flex-start; } h1 { font-size:28px; } }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">Buddybackup</span>
+  <nav id="nav"></nav>
+  <button class="link" id="mode" type="button">Light / dark</button>
+</header>
+<main id="main"><p class="muted">Loading…</p></main>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+const TOKEN = location.hash.slice(1);
+let data = null, view = "home", busy = false, toastTimer = null;
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const plain = (s) => String(s ?? "").replace(/`/g, "");
+const ago = (s) => s == null ? "never" : s < 60 ? "just now" : s < 3600 ? Math.floor(s/60) + " min ago" : s < 86400 ? Math.floor(s/3600) + " h ago" : Math.floor(s/86400) + " days ago";
+const clock = (s) => { const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h + " h " + m + " min"; };
+const mb = (b) => (b/1e6 >= 1000 ? (b/1e9).toFixed(1) + " GB" : (b/1e6).toFixed(b < 1e5 ? 2 : 0) + " MB");
+
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? "POST" : "GET", headers: { "x-bb-token": TOKEN, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 401) throw new Error("Open the link that `bb ui` printed; it contains the key this page needs.");
+  const j = await r.json();
+  if (j.error) throw new Error(j.error);
+  return j;
+}
+function toast(text, err, sticky) {
+  const t = $("#toast"); clearTimeout(toastTimer);
+  t.className = err ? "err" : ""; t.innerHTML = esc(text) + (err || sticky ? `<button type="button" data-act="toast-x">Dismiss</button>` : "");
+  t.style.display = "block";
+  if (!err && !sticky) toastTimer = setTimeout(() => t.style.display = "none", 7000);
+}
+const untoast = () => { $("#toast").style.display = "none"; };
+
+async function load() {
+  try { data = await api("/api/overview"); } catch (e) { $("#main").innerHTML = `<h1 class="red">Can't load</h1><p class="sub">${esc(e.message)}</p>`; return; }
+  render();
+}
+
+// ---- derived facts -------------------------------------------------------------------
+const nodeName = () => (data.machines.find(x => x.node) || {}).name || "";
+const kindOf = (x) => x.it.plugin.split("/").pop().replace(/\.toml$/, "");
+const agentMachines = () => data.machines.filter(m => agentSt(m));
+const multi = () => agentMachines().length > 1;
+const agentSt = (m) => (m.agent && m.agent.Status) || null;
+function items() {
+  const out = [];
+  for (const m of data.machines) {
+    const st = agentSt(m); if (!st) continue;
+    for (const it of st.items) {
+      const h = (st.health || []).find(x => x.name === it.name) || {};
+      out.push({ machine: m.name, local: !!m.local, it, h, n: it.node });
+    }
+  }
+  return out;
+}
+function state(x) {
+  const n = x.n, s = x.h.status || (x.it.copy.size ? "ok" : "never");
+  if (n && n.pending_delete_secs != null) return { word: "Being removed: gone from friends in " + clock(n.pending_delete_secs), bad: true };
+  if (s === "held") return { word: "Paused until you say it's OK", bad: true };
+  if (s === "failing") return { word: "The last backup failed", bad: true };
+  if (s === "overdue") return { word: "Hasn't backed up on time", bad: true };
+  if (s === "never") return { word: "Not backed up yet", bad: true };
+  if (n && n.holders.length < n.wanted) return { word: `Only ${n.holders.length} of ${n.wanted} friends have it`, bad: true };
+  return { word: "Safe", bad: false };
+}
+function needs() {
+  const out = [], behind = [];
+  for (const m of data.machines) {
+    if (m.error) out.push({ text: m.name + " can't be reached", sub: plain(m.error) });
+    if (m.agent_error) out.push({ text: m.name + ": " + plain(m.agent_error) });
+    if (m.node_error) out.push({ text: m.name + ": " + plain(m.node_error) });
+    const st = agentSt(m);
+    if (st) {
+      for (const h of st.health || []) if (h.held) out.push({ text: h.name + " is paused", sub: plain(h.held) + " Your friends' copies are untouched.", act: { label: "It's fine, go ahead", op: "confirm-held", machine: m.name, item: h.name, r: true } });
+      for (const a of st.attention || []) if (!(st.health || []).some(h => h.held && a.includes("`" + h.name + "` is held"))) {
+        const set = (a.match(/files <agent> (\S+) allow/) || [])[1];
+        if (set) out.push({ text: plain(a.replace(/\s*Decide with.*$/, "")), sub: m.name, act: { label: "Decide", op: "files-dlg", machine: m.name, item: set } });
+        else out.push({ text: plain(a), sub: m.name });
+      }
+      for (const w of st.warnings || []) out.push({ text: plain(w), sub: m.name });
+      for (const i of st.items) if (i.node && i.node.pending_delete_secs != null) out.push({ text: i.name + " is being removed from friends", sub: "in " + clock(i.node.pending_delete_secs), act: { label: "Undo", op: "undelete", machine: m.name, item: i.name } });
+    }
+    if (m.node) for (const w of m.node.warnings || []) if (!(st && (st.warnings || []).includes(w))) out.push({ text: plain(w), sub: m.name });
+    if (m.relation === "behind") behind.push(m.name);
+  }
+  if (behind.length) out.push({ text: behind.length === 1 ? behind[0] + " has an update" : behind.length + " computers have an update", sub: "Updates go one computer at a time and undo themselves if something goes wrong.", act: { label: "Update", op: "update-all" } });
+  return out;
+}
+
+// ---- pages ----------------------------------------------------------------------------
+function nav() {
+  const n = needs().length;
+  $("#nav").innerHTML = [["home","Home"],["friends","Friends"],["computers","Computers"]].map(([k,l]) =>
+    `<button type="button" data-view="${k}" class="${view===k?"on":""}">${l}${k==="home"&&n?` <span class="red">(${n})</span>`:""}</button>`).join("");
+}
+function render() { nav(); $("#main").innerHTML = ({ home, friends, computers }[view])(); }
+
+function home() {
+  const its = items(), nd = needs();
+  if (!data.machines.length) return `<h1>Let's set up your first backup</h1><p class="sub">Two minutes.</p>
+    <ol class="steps"><li><b>1</b><div>On this computer, run <code>bb setup</code>. It makes your keys, sets up storage for friends and starts in the background. Joining a friend's group? Add <code>--invite &lt;their invite&gt;</code>.</div></li>
+    <li><b>2</b><div>Reload this page. Then choose <b>Protect something</b>.</div></li>
+    <li><b>3</b><div>Servers and other computers: run <code>bb agent init</code> and <code>bb agent ticket</code> there, then add them under <button class="link" data-view="computers">Computers</button>.</div></li></ol>`;
+  const bad = its.filter(x => state(x).bad).length;
+  let h = `<div class="head-row"><div><h1 class="${nd.length ? "red" : ""}">${nd.length ? (nd.length === 1 ? "One thing needs you" : nd.length + " things need you") : its.length ? "Everything is safe" : "Nothing is protected yet"}</h1>
+    <p class="sub">${its.length ? `${its.length} thing${its.length === 1 ? "" : "s"} protected${multi() ? ` on ${agentMachines().length} computers` : ""}${bad ? `, ${bad} not fully safe` : ""}.` : "Choose what you want to keep safe."}</p></div>
+    <button class="btn" data-act="add">Protect something</button></div>`;
+  if (nd.length) h += nd.map(a => `<div class="need"><div>${esc(a.text)}${a.sub ? `<small>${esc(a.sub)}</small>` : ""}</div>${a.act ? `<button class="btn ${a.act.r ? "r" : "o"} sm" data-act="${a.act.op}" data-m="${esc(a.act.machine || "")}" data-i="${esc(a.act.item || "")}">${esc(a.act.label)}</button>` : ""}</div>`).join("");
+  if (its.length) {
+    const row = (x) => { const s = state(x), c = x.it.copy; const line = c.size ? `Backed up ${ago(c.age_secs)}` : "No backup yet";
+      return `<div class="row"><div><div class="nm">${esc(x.it.name)}</div><div class="st ${s.bad ? "bad" : ""}">${esc(s.word)}${s.word === "Safe" ? " · " + esc(line.toLowerCase()) : ""}</div></div>
+        <div class="acts"><button class="btn o sm" data-act="item" data-m="${esc(x.machine)}" data-i="${esc(x.it.name)}">Details</button><button class="btn sm" data-act="backup" data-m="${esc(x.machine)}" data-i="${esc(x.it.name)}">Back up now</button></div></div>`; };
+    if (multi()) {
+      for (const m of agentMachines()) {
+        const mine = its.filter(x => x.machine === m.name);
+        h += `<h2>On ${esc(m.name)}</h2>` + (mine.length ? mine.map(row).join("") : `<div class="row"><div class="st">Nothing protected here yet.</div><div class="acts"><button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something</button></div></div>`);
+      }
+    } else h += `<h2>What's protected</h2>` + its.map(row).join("");
+    if (its.length > 1) h += `<p style="margin-top:18px"><button class="link" data-act="backup-all">Back up everything now</button></p>`;
+  }
+  return h;
+}
+
+function friends() {
+  const nodes = data.machines.filter(m => m.node);
+  let h = `<div class="head-row"><div><h1>Friends</h1><p class="sub">They keep encrypted copies of your backups. They can't read them.</p></div>${nodes.length ? `<button class="btn" data-act="invite" data-m="${esc(nodes[0].name)}">Invite a friend</button>` : ""}</div>`;
+  if (!nodes.length) return h + `<p class="sub" style="margin-top:28px">Friends need a storage node first. Add it under <button class="link" data-view="computers">Computers</button>.</p>`;
+  for (const m of nodes) {
+    const ps = m.node.peers;
+    h += ps.length ? ps.map(p => { const pct = p.quota ? Math.round(p.used / p.quota * 100) : 0;
+      return `<div class="row"><div><div class="nm">${esc(p.name)}</div>${p.reachable ? `<div class="bar ${pct >= 80 ? "warn" : ""}"><i style="width:${Math.min(pct,100)}%"></i></div><div class="st">Using ${mb(p.used)} of ${mb(p.quota)} for you · holds ${p.holding} item${p.holding === 1 ? "" : "s"}</div>` : `<div class="st bad">Can't be reached right now</div>`}</div></div>`; }).join("")
+      : `<p class="sub" style="margin-top:28px">No friends yet. Invite one; you'll get a code to send them.</p>`;
+    h += `<details><summary>More</summary><div class="group"><p>Got an invite from a friend? Join their group.</p><button class="btn o sm" data-act="join">Join a friend's group</button></div><div class="group"><p>If you ever lose everything, a friend needs a recovery ticket to help you get back in. It contains no secrets.</p><button class="btn o sm" data-act="recovery-ticket" data-m="${esc(m.name)}">Make a recovery ticket</button></div></details>`;
+  }
+  return h;
+}
+
+function computers() {
+  const ms = data.machines, behind = ms.filter(m => m.relation === "behind").length;
+  let h = `<div class="head-row"><div><h1>Computers</h1><p class="sub">${behind ? `${behind} can be updated.` : ms.length ? "All up to date." : "Add the computers that run your apps and store your friends' copies."}</p></div>
+    <div class="acts" style="display:flex;gap:8px">${behind ? `<button class="btn" data-act="update-all">Update all</button>` : ""}<button class="btn ${behind ? "o" : ""}" data-act="enroll">Add a computer</button></div></div>`;
+  h += ms.map(m => {
+    if (m.error) return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st bad">Can't be reached: ${esc(plain(m.error))}</div></div></div>`;
+    const i = m.info, roles = i.roles.map(r => ({ agent: "backs up apps", node: "stores friends' copies", controller: "controller" }[r] || r)).join(", ");
+    const rel = { behind: `Update available`, ahead: "Newer than this controller", current: "Up to date" }[m.relation];
+    const st = agentSt(m), mine = st ? st.items.map(x => x.name) : null;
+    return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)} · ${esc(roles)}</div>${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
+      <div class="acts">${mine ? `<button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something here</button>` : ""}${m.relation === "behind" && i.can_update ? `<button class="btn sm" data-act="update" data-m="${esc(m.name)}">Update</button>` : ""}${i.previous ? `<button class="btn o sm" data-act="rollback" data-m="${esc(m.name)}">Go back to ${esc(i.previous)}</button>` : ""}</div></div>`;
+  }).join("");
+  h += `<details><summary>Update options</summary><div class="group"><p>Updates use this controller's own program (bb ${esc(data.controller.version)}). To install a different build, give its path here.</p>
+    <label for="binpath">Program file to install (optional)</label><input type="text" id="binpath" placeholder="/path/to/bb">
+    <label class="check"><input type="checkbox" id="force"> allow installing an older version</label>
+    <div class="actions"><button class="btn o sm" data-act="check-all">See what each computer runs</button></div></div></details>`;
+  return h;
+}
+
+// ---- dialogs ----------------------------------------------------------------------------
+const dlg = () => $("#dlg");
+function open(html) { dlg().innerHTML = html; if (!dlg().open) dlg().showModal(); }
+const closeBtn = `<button class="link x" type="button" data-act="close">Close</button>`;
+
+const KINDS = [
+  { id: "vaultwarden", title: "Vaultwarden", sub: "Your password server", plugin: "vaultwarden", dir: "/var/lib/vaultwarden", label: "Where does Vaultwarden keep its data?", every: "6h", db: true },
+  { id: "forgejo", title: "Forgejo", sub: "Your git server", plugin: "forgejo", git: true },
+  { id: "gitea", title: "Gitea", sub: "Your git server", plugin: "gitea", git: true },
+  { id: "keepassxc", title: "KeePassXC", sub: "Your password database file", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", watch: true, every: "1d", folder: true },
+  { id: "onepassword", title: "1Password", sub: "Exports you save to a folder", plugin: "onepassword", label: "Which folder do you save exports to?", watch: true, every: "1d", folder: true },
+  { id: "files", title: "Files and folders", sub: "Game saves, notes, anything else", plugin: "files", label: "Which files or folders? (one per line)", watch: true, every: "1d", paths: true },
+];
+let wiz = null;
+let wizMachine = null;
+function addStart(machine) {
+  wiz = null;
+  const ag = agentMachines();
+  if (machine) wizMachine = machine; else if (ag.length === 1) wizMachine = ag[0].name; else wizMachine = null;
+  if (!wizMachine) {
+    return open(`${closeBtn}<h3>Which computer runs it?</h3><p class="muted">Each computer protects the apps that run on it.</p><div class="choices">${ag.map(m => `<button class="choice" type="button" data-act="add-on" data-m="${esc(m.name)}"><b>${esc(m.name)}</b><span>${agentSt(m).items.length ? "Protects: " + esc(agentSt(m).items.map(x => x.name).join(", ")) : "Nothing protected yet"}</span></button>`).join("")}</div>`);
+  }
+  open(`${closeBtn}<h3>What do you want to protect${multi() ? " on " + esc(wizMachine) : ""}?</h3><div class="choices">${KINDS.map(k => `<button class="choice" type="button" data-act="kind" data-k="${k.id}"><b>${esc(k.title)}</b><span>${esc(k.sub)}</span></button>`).join("")}</div>`);
+}
+function addForm(id) {
+  const k = KINDS.find(x => x.id === id); wiz = k;
+  const ag = agentMachines();
+  const known = new Set(data.plugins);
+  open(`${closeBtn}<h3>${esc(k.title)}</h3>${multi() ? `<p class="muted">On ${esc(wizMachine)}</p>` : ""}
+    ${k.git ? "" : `<label for="a-d">${esc(k.label)}</label>${k.paths ? `<textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>` : `<input type="text" id="a-d" value="${esc(k.dir || "")}" ${k.dir ? "" : 'placeholder="/path/to/folder"'}>`}`}
+    ${k.git ? `<label for="a-r">How much of your git server?</label><select id="a-r"><option value="">The latest version of every branch (small, recommended)</option><option value="full">Everything, including all history</option></select>` : ""}
+    <label for="a-e">Back up</label><select id="a-e"><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
+    ${k.watch ? `<label class="check"><input type="checkbox" id="a-w" checked> Also back up soon after it changes</label>` : ""}
+    <details><summary>More options</summary>
+      <label for="a-n">Name</label><input type="text" id="a-n" value="${esc(k.id)}">
+      <label for="a-t">It runs inside a container (leave empty if not)</label><input type="text" id="a-t" placeholder="lxc:name  or  docker:name">
+      ${k.db ? `<label for="a-p">Database</label><select id="a-p"><option value="vaultwarden">SQLite (the default)</option>${known.has("vaultwarden-postgres") ? `<option value="vaultwarden-postgres">PostgreSQL</option><option value="vaultwarden-mysql">MySQL or MariaDB</option>` : ""}</select>` : ""}
+    </details>
+    <div class="actions"><button class="btn" type="button" data-act="add-go">Start protecting</button><button class="btn o" type="button" data-act="add-on" data-m="${esc(wizMachine)}">Back</button></div>`);
+  $("#a-e").value = k.every || "6h";
+  if (k.id === "keepassxc" && (ag.find(x => x.name === wizMachine) || {}).local) findKdbx();
+}
+async function findKdbx() {
+  try {
+    const r = await api("/api/find"); const d = $("#a-d"); if (!d || !r.folders.length) return;
+    const box = document.createElement("div"); box.className = "group";
+    box.innerHTML = `<p>Found on this computer:</p>` + r.folders.map(f => `<button type="button" class="choice" style="margin-bottom:6px" data-act="pick-folder" data-d="${esc(f.folder)}"><b class="mono">${esc(f.folder)}</b><span>${f.databases} database${f.databases === 1 ? "" : "s"}</span></button>`).join("");
+    d.insertAdjacentElement("afterend", box); if (!d.value && r.folders.length === 1) d.value = r.folders[0].folder;
+  } catch (e) {}
+}
+
+function itemDlg(m, name, mode) {
+  const x = items().find(i => i.machine === m && i.it.name === name); if (!x) return;
+  const s = state(x), c = x.it.copy, n = x.n;
+  const dataAttrs = `data-m="${esc(m)}" data-i="${esc(name)}"`;
+  if (mode === "restore") {
+    const extra = n && (n.pinned || n.pending_delete_secs != null), eo = data.extract_only.includes(kindOf(x));
+    const dflt = (x.local && data.home_dir ? data.home_dir : "/tmp") + "/bb-restored/" + name;
+    return open(`${closeBtn}<h3>Get ${esc(name)} back</h3><p class="muted">${eo ? "bb never overwrites this file, because the app may have it open. It puts the copy in a folder; open it in the app, and if it looks right, copy it over your own file." : "Nothing is lost either way: replaced files are moved aside, never deleted."}</p>
+      ${extra ? `<label for="r-w">Which copy?</label><select id="r-w"><option value="current">The latest backup</option>${n.pinned ? `<option value="pinned">The safety copy you froze</option>` : ""}${n.pending_delete_secs != null ? `<option value="deleted">The copy that was being removed</option>` : ""}</select>` : ""}
+      <label for="r-to">${eo ? "Put the copy in this folder" : "Folder to look at it in"}</label><input type="text" id="r-to" value="${esc(dflt)}">
+      <div class="choices" style="margin-top:20px"><button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="folder"><b>${eo ? "Get my copy" : "Look at it first"}</b><span>${eo ? "Saves the latest backup into the folder above." : "Puts the files in a folder so you can check them. Your live data isn't touched."}</span></button>
+      ${eo ? "" : `<button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="replace"><b>Put it back where it was</b><span>Replaces what's there now. Use this to fix a broken app.</span></button>`}</div>
+      <div class="actions"><button class="btn o" type="button" ${dataAttrs} data-act="item">Back</button></div>`);
+  }
+  open(`${closeBtn}<h3>${esc(name)}</h3><p class="${s.bad ? "red" : "muted"}">${esc(s.word)}</p>
+    <div class="facts"><div><span>Last backup</span><span>${c.size ? ago(c.age_secs) + " · " + mb(c.size) : "none yet"}</span></div>
+    <div><span>Kept by friends</span><span>${n ? (n.holders.length ? esc(n.holders.join(", ")) : "nobody yet") : "not using friends"}</span></div>
+    <div><span>Restore last tested</span><span>${x.h.last_verified_age != null ? ago(x.h.last_verified_age) : "never"}</span></div>
+    <div><span>Runs on</span><span>${esc(m)}</span></div></div>
+    <div class="actions"><button class="btn" type="button" data-act="backup" ${dataAttrs}>Back up now</button><button class="btn o" type="button" data-act="restore" ${dataAttrs}>Restore…</button></div>
+    <details><summary>More</summary>
+      <div class="group"><b>Make sure a restore will work</b><p>Opens the latest backup and checks it, without touching anything.</p><button class="btn o sm" type="button" data-act="verify" ${dataAttrs}>Test a restore</button></div>
+      ${x.it.plugin === "files" ? `<div class="group"><b>What's included</b><p>See what is backed up, what was skipped for being too big, and decide.</p><button class="btn o sm" type="button" data-act="files-dlg" ${dataAttrs}>See files…</button></div>` : ""}
+      <div class="group"><b>Change when it backs up</b><p>Backups also catch up by themselves if this computer was off.</p>
+        <select id="sch-e"><option value="__keep">Keep as it is</option><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
+        <label class="check" style="margin-top:10px"><input type="checkbox" id="sch-w"> Also back up soon after it changes</label>
+        <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="schedule" ${dataAttrs}>Save</button></div></div>
+      ${n ? `<div class="group"><b>Freeze a safety copy</b><p>Do this before an upgrade or a risky change. It stays until you remove it, even while normal backups continue.</p>${n.pinned ? `<button class="btn o sm" type="button" data-act="unpin" ${dataAttrs}>Remove the safety copy</button>` : `<button class="btn o sm" type="button" data-act="pin" ${dataAttrs}>Freeze the latest backup</button>`}</div>` : ""}
+      <div class="group"><b>Stop protecting this</b><p>${n ? "It stops backing up here, and friends delete their copies after 6 hours. You can undo until then." : "It stops backing up."}</p>${n && n.pending_delete_secs != null ? `<button class="btn o sm" type="button" data-act="undelete" ${dataAttrs}>Undo (keep it)</button>` : `<button class="btn o sm" type="button" data-act="stop" data-n="${n ? 1 : 0}" ${dataAttrs}>Stop protecting…</button>`}</div>
+    </details>`);
+}
+async function filesDlg(m, name) {
+  toast("Looking…", false, true);
+  let r; try { r = await api("/api/do", { op: "files", machine: m, item: name, which: "preview" }); } catch (e) { return toast(e.message, true); }
+  untoast();
+  const lines = r.text.split("\n").map(l => l.trim()).filter(Boolean);
+  const skipped = lines.map(l => l.match(/^SKIPPED \(over the limit\): (.*) \(([\d.]+) MB\)$/)).filter(Boolean);
+  const held = lines.find(l => l.startsWith("HELD:"));
+  open(`${closeBtn}<h3>${esc(name)}: what's included</h3><p class="muted">${esc(lines[0] || "")}</p>
+    ${held ? `<p class="red">${esc(held.replace("HELD: ", "Paused: "))}</p>` : ""}
+    ${skipped.length ? `<div class="group"><b>Skipped because they're big</b>${skipped.map(k => `<div class="row" style="padding:10px 0"><div><div class="mono" style="word-break:break-all">${esc(k[1])}</div><div class="st">${esc(k[2])} MB</div></div><div class="acts"><button class="btn o sm" data-act="files-do" data-w="allow" data-arg="${esc(k[1])}" data-m="${esc(m)}" data-i="${esc(name)}">Back it up anyway</button><button class="btn o sm" data-act="files-do" data-w="never" data-arg="${esc(k[1])}" data-m="${esc(m)}" data-i="${esc(name)}">Never</button></div></div>`).join("")}</div>` : `<p class="muted">Nothing was skipped.</p>`}
+    <details><summary>Change the size limit</summary><label for="f-l">Skip files bigger than (MB)</label><input type="text" id="f-l" value="100"><div class="actions"><button class="btn o sm" data-act="files-do" data-w="limit" data-m="${esc(m)}" data-i="${esc(name)}">Save limit</button></div></details>`);
+}
+function scheduleBody(m, i) { const e = $("#sch-e").value; const b = { op: "edit", machine: m, item: i, watch_set: $("#sch-w").checked }; if (e !== "__keep") b.every = e; return b; }
+function joinDlg() {
+  open(`${closeBtn}<h3>Join a friend's group</h3><p class="muted">Ask your friend to make an invite for you (on their Friends page). Paste it here. Their group will keep your encrypted copies, and you'll keep theirs.</p>
+    <label for="j-i">Invite</label><input type="text" id="j-i" placeholder="bbinv1-…">
+    <label for="j-n">Your name in their group</label><input type="text" id="j-n" placeholder="alex">
+    <div class="actions"><button class="btn" type="button" data-act="join-go">Join</button></div>`);
+}
+function codeDlg(title, text, note) {
+  open(`${closeBtn}<h3>${esc(title)}</h3><p class="muted">${esc(note)}</p><pre class="code" id="codebox">${esc(text)}</pre><div class="actions"><button class="btn" type="button" data-act="copy">Copy</button></div>`);
+}
+function enrollDlg() {
+  const nodes = data.machines.filter(m => m.node);
+  const cmd = nodes.length ? `<div class="group"><b>A server or container that runs an app</b>
+    <p class="muted">Vaultwarden, Forgejo, Gitea in their own container? We'll make one command. Paste it into that container's shell and it installs everything.</p>
+    ${nodes.length > 1 ? `<label for="e-nd">Send its copies to</label><select id="e-nd">${nodes.map(n => `<option>${esc(n.name)}</option>`).join("")}</select>` : ""}
+    ${data.have_key ? "" : `<label for="e-k">Your public key (the age1pq1… line shown when you made your keys)</label><input type="text" id="e-k" placeholder="age1pq1…">`}
+    <div class="actions"><button class="btn" type="button" data-act="machine-command">Make the command</button></div></div>` : `<p class="muted">To add a server or container that runs an app, this page first needs a storage computer. Run <span class="mono">bb setup</span> on this computer, then come back.</p>`;
+  open(`${closeBtn}<h3>Add a computer</h3>${cmd}
+    <div class="group"><b>Already ran the command there?</b><p class="muted">It printed a code starting with <span class="mono">bbenr1-</span>. Paste it here. (Storage computers print theirs with <span class="mono">bb node ticket</span>.)</p>
+    <label for="e-t">Code</label><input type="text" id="e-t" placeholder="bbenr1-…">
+    <label for="e-n">What do you call it?</label><input type="text" id="e-n" placeholder="forgejo">
+    <details><summary>More</summary><label for="e-a">Address on your home network (only if it can't be found by itself)</label><input type="text" id="e-a" placeholder="192.168.1.20:4000"></details>
+    <div class="actions"><button class="btn" type="button" data-act="enroll-go">Add computer</button></div></div>`);
+}
+
+// ---- actions --------------------------------------------------------------------------
+async function run(body, working, done) {
+  if (busy) return null; busy = true; toast(working || "Working…", false, true);
+  try {
+    const r = await api("/api/do", body); busy = false;
+    if (dlg().open) dlg().close();
+    const msg = done ? done(r.text) : r.text; if (msg) toast(msg); else untoast();
+    await load(); return r.text;
+  } catch (err) { busy = false; toast(err.message, true); return null; }
+}
+const upd = () => ({ path: ($("#binpath") || {}).value || "", force: !!($("#force") || {}).checked });
+
+document.addEventListener("click", async (e) => {
+  const t = e.target.closest("button"); if (!t) return;
+  if (t.dataset.view) { view = t.dataset.view; render(); return; }
+  const a = t.dataset.act; if (!a) return;
+  const m = t.dataset.m, i = t.dataset.i;
+  switch (a) {
+    case "toast-x": untoast(); return;
+    case "close": dlg().close(); return;
+    case "add": addStart(); return;
+    case "add-on": addStart(m); return;
+    case "backup-all": {
+      if (busy) return; busy = true; let ok = 0, bad = [];
+      for (const x of items()) { toast("Backing up " + x.it.name + "…", false, true); try { await api("/api/do", { op: "backup", machine: x.machine, item: x.it.name }); ok++; } catch (e) { bad.push(x.it.name + ": " + e.message); } }
+      busy = false; toast(ok + " backed up." + (bad.length ? "\nProblems:\n" + bad.join("\n") : ""), bad.length > 0); await load(); return;
+    }
+    case "kind": addForm(t.dataset.k); return;
+    case "add-go": {
+      const k = wiz, d = ($("#a-d") || {}).value || "";
+      const b = { op: "add-item", machine: wizMachine, name: ($("#a-n").value.trim() || k.id), plugin: ($("#a-p") || {}).value || k.plugin,
+        target: $("#a-t").value.trim(), every: $("#a-e").value, watch: !!($("#a-w") || {}).checked, repos: ($("#a-r") || {}).value || "" };
+      if (k.paths) b.paths = d.split("\n").map(x => x.trim()).filter(Boolean); else if (d.trim()) b.path = d.trim();
+      const ok = await run(b, "Adding…", () => k.title + " is now protected. Starting its first backup…");
+      if (ok !== null) run({ op: "backup", machine: b.machine, item: b.name }, "Making the first backup…", () => k.title + " is backed up.");
+      return;
+    }
+    case "item": itemDlg(m, i); return;
+    case "restore": itemDlg(m, i, "restore"); return;
+    case "restore-go": {
+      const how = t.dataset.how, to = how === "folder" ? $("#r-to").value.trim() : "";
+      if (how === "replace" && !confirm("Put the backup back over the live data of " + i + "? The current files are moved aside, not deleted.")) return;
+      await run({ op: "restore", machine: m, item: i, to, which: ($("#r-w") || {}).value || "current" }, "Restoring…", (x) => x); return;
+    }
+    case "backup": await run({ op: "backup", machine: m, item: i }, "Backing up " + i + "…"); return;
+    case "verify": await run({ op: "verify", machine: m, item: i }, "Testing a restore…"); return;
+    case "pin": await run({ op: "pin", machine: m, item: i, node: nodeName() }, "Freezing…"); return;
+    case "unpin": await run({ op: "unpin", machine: m, item: i, node: nodeName() }, "Removing…"); return;
+    case "undelete": await run({ op: "undelete", machine: m, item: i, node: nodeName() }, "Undoing…"); return;
+    case "files-dlg": await filesDlg(m, i); return;
+    case "files-do": {
+      const arg = t.dataset.w === "limit" ? $("#f-l").value : t.dataset.arg;
+      const ok = await run({ op: "files", machine: m, item: i, which: t.dataset.w, arg }, "Saving…");
+      if (ok !== null) filesDlg(m, i); return;
+    }
+    case "schedule": await run(scheduleBody(m, i), "Saving…"); return;
+    case "stop":
+      if (!confirm("Stop protecting " + i + "?" + (t.dataset.n === "1" ? " Friends delete their copies after 6 hours, and you can undo until then." : ""))) return;
+      await run(t.dataset.n === "1" ? { op: "delete", machine: m, item: i, node: nodeName() } : { op: "remove", machine: m, item: i }); return;
+    case "join": joinDlg(); return;
+    case "join-go": await run({ op: "join", ticket: $("#j-i").value.trim(), name: $("#j-n").value.trim() }, "Joining…", (x) => x); return;
+    case "pick-folder": { const f = t.dataset.d; const d = $("#a-d"); if (d) d.value = f; return; }
+    case "confirm-held": await run({ op: "confirm-held", machine: m, item: i }); return;
+    case "update": await run({ op: "update", machine: m, ...upd() }, "Updating " + m + "… this takes a minute."); return;
+    case "update-all": await run({ op: "update-all", ...upd() }, "Updating your computers one by one… this takes a few minutes."); return;
+    case "rollback": if (confirm("Go back to the version " + m + " ran before its last update?")) await run({ op: "rollback", machine: m }, "Going back…"); return;
+    case "check-all": {
+      if (busy) return; busy = true; toast("Checking…", false, true); let out = [];
+      try { for (const x of data.machines) out.push((await api("/api/do", { op: "check", machine: x.name })).text); toast(out.join("\n"), false, true); } catch (err) { toast(err.message, true); }
+      busy = false; return;
+    }
+    case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => ""); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
+    case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => ""); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
+    case "enroll": enrollDlg(); return;
+    case "machine-command": { const nd = ($("#e-nd") || {}).value || data.machines.find(x => x.node).name; const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => ""); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
+    case "enroll-go": await run({ op: "enroll", ticket: $("#e-t").value.trim(), name: $("#e-n").value.trim(), addr: ($("#e-a") || {}).value || "" }, "Adding…", (x) => x); return;
+    case "copy": try { await navigator.clipboard.writeText($("#codebox").textContent); toast("Copied."); } catch (e) { const r = document.createRange(); r.selectNodeContents($("#codebox")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Press Ctrl+C to copy."); } return;
+  }
+});
+function invited(text, title, note) { if (text) { untoast(); codeDlg(title, text, note); } }
+$("#mode").addEventListener("click", () => { const r = document.documentElement, m = r.getAttribute("data-mode") === "dark" ? "light" : "dark"; r.setAttribute("data-mode", m); try { localStorage.setItem("bb-mode", m); } catch (e) {} });
+load(); setInterval(() => { if (!busy && !dlg().open && document.visibilityState === "visible") load(); }, 30000);
+</script>
+</body>
+</html>

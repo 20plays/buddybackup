@@ -1,0 +1,201 @@
+//! Scheduling and health. Backups run on an interval *with catch-up*: what matters is how
+//! long since the last success, not a clock time, so a laptop that was asleep or off simply
+//! runs as soon as it is back. Watched items back up shortly after their files stop changing.
+//! Everything an owner should look at is collected as "needs attention".
+
+use crate::home::{self, Home, ItemCfg};
+use bb_core::ops::BackupSummary;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Run {
+    pub last_ok: Option<u64>,
+    pub last_try: Option<u64>,
+    pub last_err: Option<String>,
+    pub fails: u32,
+    pub outcome: Option<String>,
+    pub last_verified: Option<u64>,
+    /// Things to tell the owner once (skipped files ...), until they decide.
+    pub notes: Vec<String>,
+    pub held: Option<String>,
+    /// Watch bookkeeping: the last fingerprint seen, when it changed, and the one backed up.
+    pub watch_fp: Option<String>,
+    pub watch_changed_at: u64,
+    pub backed_fp: Option<String>,
+}
+
+fn path(home: &Home) -> std::path::PathBuf {
+    home.0.join("sched.json")
+}
+
+pub fn load(home: &Home) -> HashMap<String, Run> {
+    std::fs::read(path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save(home: &Home, m: &HashMap<String, Run>) {
+    let _ = home::write_private(&path(home), &serde_json::to_string_pretty(m).unwrap_or_default());
+}
+
+pub fn update(home: &Home, item: &str, f: impl FnOnce(&mut Run)) {
+    let mut m = load(home);
+    f(m.entry(item.to_string()).or_default());
+    save(home, &m);
+}
+
+pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>) {
+    let now = home::now();
+    update(home, item, |run| {
+        run.last_try = Some(now);
+        match r {
+            Ok(s) => {
+                run.last_ok = Some(now);
+                run.last_err = None;
+                run.fails = 0;
+                run.outcome = Some(s.outcome.clone());
+                run.held = s.held.clone();
+                for n in &s.notes {
+                    if !run.notes.contains(n) {
+                        run.notes.push(n.clone());
+                    }
+                }
+            }
+            Err(e) => {
+                run.fails += 1;
+                run.last_err = Some(format!("{e:#}"));
+            }
+        }
+    });
+}
+
+pub fn record_verify(home: &Home, item: &str) {
+    let now = home::now();
+    update(home, item, |r| r.last_verified = Some(now));
+}
+
+pub fn clear_notes(home: &Home, item: &str) {
+    update(home, item, |r| r.notes.clear());
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemHealth {
+    pub name: String,
+    /// "ok", "never", "failing", "overdue" or "held".
+    pub status: String,
+    pub every_secs: Option<u64>,
+    pub last_ok_age: Option<u64>,
+    pub last_verified_age: Option<u64>,
+    pub last_err: Option<String>,
+    pub held: Option<String>,
+    pub notes: Vec<String>,
+}
+
+pub fn health(home: &Home, items: &[ItemCfg]) -> Vec<ItemHealth> {
+    let runs = load(home);
+    let now = home::now();
+    items
+        .iter()
+        .map(|it| {
+            let r = runs.get(&it.name).cloned().unwrap_or_default();
+            let age = r.last_ok.map(|t| now.saturating_sub(t));
+            let status = if r.held.is_some() {
+                "held"
+            } else if r.fails > 0 {
+                "failing"
+            } else if r.last_ok.is_none() {
+                "never"
+            } else if it.every_secs.map_or(false, |e| age.unwrap_or(0) > e * 2 + 60) {
+                "overdue"
+            } else {
+                "ok"
+            };
+            ItemHealth {
+                name: it.name.clone(),
+                status: status.into(),
+                every_secs: it.every_secs,
+                last_ok_age: age,
+                last_verified_age: r.last_verified.map(|t| now.saturating_sub(t)),
+                last_err: r.last_err,
+                held: r.held,
+                notes: r.notes,
+            }
+        })
+        .collect()
+}
+
+/// The "needs attention" list: everything that wants a human decision.
+pub fn attention(h: &[ItemHealth]) -> Vec<String> {
+    let mut out = vec![];
+    for i in h {
+        match i.status.as_str() {
+            "held" => out.push(format!("`{}` is held: {}. Review it, then confirm with `bb ctl files <agent> {} confirm`", i.name, i.held.clone().unwrap_or_default(), i.name)),
+            "failing" => out.push(format!("`{}` backup is failing: {}", i.name, i.last_err.clone().unwrap_or_default())),
+            "overdue" => out.push(format!("`{}` is overdue: last good backup {}", i.name, crate::ago(i.last_ok_age.unwrap_or(0)))),
+            _ => {}
+        }
+        for n in &i.notes {
+            out.push(format!("`{}`: {n}", i.name));
+        }
+    }
+    out
+}
+
+/// Whether an item is due for a scheduled run now.
+pub fn due(it: &ItemCfg, r: &Run, now: u64) -> bool {
+    let Some(every) = it.every_secs else { return false };
+    if r.held.is_some() {
+        return false; // waiting for the owner; don't pile up runs
+    }
+    // After a failure wait a while (at most the interval, at most 5 minutes) before retrying.
+    if r.fails > 0 {
+        let wait = (60u64 << r.fails.min(4)).min(300).min(every.max(60));
+        return now.saturating_sub(r.last_try.unwrap_or(0)) >= wait;
+    }
+    r.last_ok.map_or(true, |t| now.saturating_sub(t) >= every)
+}
+
+/// Debounced watch: true once the files have changed and then stayed quiet for `quiet` seconds.
+pub fn watch_ready(r: &mut Run, fp: &str, now: u64, quiet: u64) -> bool {
+    if r.watch_fp.as_deref() != Some(fp) {
+        r.watch_fp = Some(fp.to_string());
+        r.watch_changed_at = now;
+        return false;
+    }
+    r.backed_fp.as_deref() != Some(fp) && now.saturating_sub(r.watch_changed_at) >= quiet
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn it(every: Option<u64>) -> ItemCfg {
+        ItemCfg { name: "a".into(), plugin: "p".into(), data_dir: None, target: None, files: None, every_secs: every, watch: false, repos_mode: None }
+    }
+    #[test]
+    fn catches_up_after_being_off() {
+        let r = Run { last_ok: Some(1000), ..Default::default() };
+        assert!(!due(&it(Some(3600)), &r, 1000 + 3599));
+        assert!(due(&it(Some(3600)), &r, 1000 + 3600));
+        assert!(due(&it(Some(3600)), &r, 1000 + 86400 * 3)); // woke up days later: runs at once
+        assert!(!due(&it(None), &r, u64::MAX / 2));
+        assert!(due(&it(Some(3600)), &Run::default(), 5)); // never ran
+    }
+    #[test]
+    fn failures_back_off_and_holds_wait() {
+        let r = Run { last_ok: Some(0), last_try: Some(100), fails: 1, ..Default::default() };
+        assert!(!due(&it(Some(3600)), &r, 150));
+        assert!(due(&it(Some(3600)), &r, 100 + 300));
+        let h = Run { held: Some("x".into()), ..Default::default() };
+        assert!(!due(&it(Some(60)), &h, 99999));
+    }
+    #[test]
+    fn watch_waits_for_quiet() {
+        let mut r = Run::default();
+        assert!(!watch_ready(&mut r, "a", 100, 20)); // first sight
+        assert!(!watch_ready(&mut r, "a", 110, 20));
+        assert!(!watch_ready(&mut r, "b", 115, 20)); // changed again: restart the clock
+        assert!(!watch_ready(&mut r, "b", 130, 20));
+        assert!(watch_ready(&mut r, "b", 136, 20));
+        r.backed_fp = Some("b".into());
+        assert!(!watch_ready(&mut r, "b", 999, 20));
+    }
+}

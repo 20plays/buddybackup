@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="en" data-mode="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buddybackup controller</title>
+<meta name="claude:search" content="A clickable prototype of a peer backup controller for homelab friends. It shows which items are backed up on which friends, what needs a decision, and lets you restore, pin, undelete, enroll agents, invite friends and recover. Dark by default with a light mode, black-and-white timetable styling with one red for exceptions. All data is sample data.">
+<script>
+/* Dark is the default. The page owns its own mode attribute so the host frame's theme never overrides it. */
+try { var m = localStorage.getItem("bb-mode"); if (m === "light" || m === "dark") document.documentElement.setAttribute("data-mode", m); } catch (e) {}
+</script>
+<style>
+/* Layout idea: a station timetable. Black header, ruled tables, bold tabular times, one red reserved for exceptions.
+   Tokens: ink, paper, panel, rule, red. */
+:root {
+  --paper: #ffffff; --panel: #f4f4f2; --panel2: #eaeae6; --ink: #1a1a1a; --muted: #5f5f5f; --faint: #8a8a8a;
+  --rule: #d9d9d9; --red: #d5001c; --red-soft: #fbe6e9; --head: #1a1a1a; --head-ink: #ffffff; --head-muted: #b9b9b9;
+  --btn: #1a1a1a; --btn-ink: #ffffff; --focus: #1a1a1a; --sel: #d5001c33;
+  --font: "Helvetica Neue", Helvetica, Arial, "Liberation Sans", sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+:root[data-mode="dark"] {
+  --paper: #121212; --panel: #1b1b1b; --panel2: #262626; --ink: #ececec; --muted: #a3a3a3; --faint: #727272;
+  --rule: #2f2f2f; --red: #ff5262; --red-soft: #3a161b; --head: #0a0a0a; --head-ink: #f2f2f2; --head-muted: #9a9a9a;
+  --btn: #ececec; --btn-ink: #121212; --focus: #ffffff; --sel: #ff526244;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; }
+body { background: var(--paper); color: var(--ink); font: 14px/1.45 var(--font); font-variant-numeric: tabular-nums; -webkit-font-smoothing: antialiased; scrollbar-color: var(--faint) var(--paper); }
+::selection { background: var(--sel); }
+input, textarea, select { caret-color: var(--red); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
+a { color: inherit; }
+h1 { font-size: 30px; letter-spacing: -.4px; line-height: 1.15; text-wrap: balance; }
+h2 { font-size: 15px; font-weight: 700; line-height: 1.3; }
+h3 { font-size: 14px; font-weight: 700; }
+p.lead { color: var(--muted); margin-top: 4px; max-width: 70ch; }
+.muted { color: var(--muted); } .faint { color: var(--faint); } .red { color: var(--red); } .b { font-weight: 700; }
+.mono { font-family: var(--mono); font-size: 12.5px; }
+
+/* header */
+header.top { background: var(--head); color: var(--head-ink); display: flex; align-items: center; gap: 28px; padding: 0 32px; min-height: 60px; flex-wrap: wrap; }
+header.top .brand { font-size: 18px; font-weight: 700; padding: 18px 0; text-decoration: none; }
+header.top nav { display: flex; gap: 22px; flex-wrap: wrap; }
+header.top nav a { color: var(--head-muted); text-decoration: none; padding: 20px 0 17px; border-bottom: 3px solid transparent; }
+header.top nav a:hover { color: var(--head-ink); }
+header.top nav a.on { color: var(--head-ink); border-bottom-color: var(--red); }
+header.top nav a .n { color: var(--red); font-weight: 700; margin-left: 5px; }
+header.top .sp { flex: 1; }
+header.top .meta { color: var(--head-muted); font-size: 13px; display: flex; align-items: center; gap: 14px; }
+.iconbtn { background: transparent; border: 1.5px solid #555; color: var(--head-ink); border-radius: 3px; width: 34px; height: 34px; display: grid; place-items: center; cursor: pointer; }
+.iconbtn:hover { border-color: var(--head-ink); }
+.iconbtn svg { width: 17px; height: 17px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.sun { display: none; } :root[data-mode="dark"] .sun { display: block; } :root[data-mode="dark"] .moon { display: none; }
+
+/* page */
+main { padding: 28px 32px 56px; max-width: 1480px; margin: 0 auto; }
+.pagehead { display: flex; justify-content: space-between; align-items: flex-end; gap: 20px; flex-wrap: wrap; margin-bottom: 20px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.sec .actions { margin-top: 12px; }
+.split { display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 0; align-items: start; }
+.split > .side { background: var(--panel); border-left: 1px solid var(--rule); padding: 22px 24px; margin-left: 28px; min-height: 420px; }
+.stack { display: grid; gap: 28px; align-content: start; }
+.sec > h2 { padding: 22px 0 7px; border-bottom: 2px solid var(--ink); }
+.sec.alert > h2 { color: var(--red); border-bottom-color: var(--red); }
+.sec > .hint { color: var(--muted); font-size: 13px; margin-top: 8px; max-width: 80ch; }
+
+/* buttons */
+.btn { font: 700 12.5px/1 var(--font); background: var(--btn); color: var(--btn-ink); border: 1.5px solid var(--btn); border-radius: 3px; padding: 9px 14px; cursor: pointer; text-decoration: none; display: inline-block; }
+.btn:hover { filter: brightness(.88); } :root[data-mode="dark"] .btn:hover { filter: brightness(.85); }
+.btn.o { background: transparent; color: var(--ink); border-color: var(--ink); }
+.btn.o:hover { background: var(--panel2); filter: none; }
+.btn.t { background: none; border-color: transparent; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; padding-left: 4px; padding-right: 4px; }
+.btn.r { background: var(--red); border-color: var(--red); color: #fff; }
+.btn.sm { padding: 6px 10px; font-size: 12px; }
+.btn[disabled] { opacity: .4; cursor: not-allowed; filter: none; }
+.link { color: var(--red); font-weight: 700; text-decoration: none; background: none; border: 0; font: 700 14px var(--font); cursor: pointer; padding: 0; }
+.link:hover { text-decoration: underline; }
+
+/* coverage matrix */
+.scroll { overflow-x: auto; }
+.mx { min-width: 860px; }
+.row { display: grid; grid-template-columns: 220px repeat(4, 86px) minmax(120px, 1fr) 96px; align-items: center; column-gap: 4px; }
+.row.head { border-bottom: 2px solid var(--ink); padding-bottom: 8px; font-size: 12px; font-weight: 700; color: var(--muted); }
+.row.head .f { text-align: center; color: var(--ink); font-size: 13px; letter-spacing: .03em; }
+.row.head .f small { display: block; font-weight: 400; font-size: 11px; color: var(--muted); letter-spacing: 0; }
+.row.head .f.off, .row.head .f.off small { color: var(--faint); }
+.row.it { padding: 11px 0; border-bottom: 1px solid var(--rule); }
+.row.it .nm { font-size: 16px; font-weight: 700; text-decoration: none; }
+.row.it .nm:hover { text-decoration: underline; text-underline-offset: 3px; }
+.row.it small { display: block; color: var(--muted); font-size: 12px; margin-top: 1px; font-weight: 400; }
+.cell { text-align: center; font-weight: 700; font-size: 15px; line-height: 1.15; }
+.cell small { margin: 0; font-size: 11px; font-weight: 400; color: var(--muted); }
+.cell.pin small { color: var(--ink); font-weight: 700; }
+.cell.miss { color: var(--red); font-size: 13px; }
+.cell.na { color: var(--faint); font-weight: 400; }
+.cell.del { color: var(--red); }
+.rt { font-size: 13px; padding-left: 14px; }
+.nx { text-align: right; font-weight: 700; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--muted); font-size: 12px; margin-top: 14px; }
+.legend b { color: var(--ink); }
+
+/* needs-you list */
+.need { padding: 14px 0; border-top: 1px solid var(--rule); }
+.sidehead + .need { border-top: 0; }
+.need h3 { font-size: 15px; }
+.need p { color: var(--muted); font-size: 13px; margin: 3px 0 9px; }
+.need .acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.clock { font-size: 30px; font-weight: 700; color: var(--red); letter-spacing: -.5px; line-height: 1.1; margin: 3px 0; }
+.sidehead { font-size: 15px; font-weight: 700; padding-bottom: 8px; border-bottom: 2px solid var(--ink); margin-bottom: 4px; }
+.bar { height: 6px; background: var(--panel2); margin: 5px 0 11px; }
+.bar i { display: block; height: 100%; background: var(--ink); }
+.bar.full i, .bar.warn i { background: var(--red); }
+.fr { display: flex; justify-content: space-between; font-size: 13px; gap: 10px; }
+
+/* tables */
+table.t { width: 100%; border-collapse: collapse; }
+table.t th { text-align: left; font-size: 12px; font-weight: 700; color: var(--muted); padding: 0 12px 8px 0; border-bottom: 2px solid var(--ink); white-space: nowrap; }
+table.t td { padding: 11px 12px 11px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+table.t td.nm { font-size: 15px; font-weight: 700; }
+table.t td small { display: block; color: var(--muted); font-size: 12px; font-weight: 400; margin-top: 1px; }
+table.t tr.sel td { background: var(--panel); }
+.tag { display: inline-block; font-size: 12px; font-weight: 700; border: 1.5px solid var(--ink); border-radius: 3px; padding: 1px 7px; white-space: nowrap; }
+.tag.red { border-color: var(--red); color: var(--red); }
+.tag.dim { border-color: var(--rule); color: var(--muted); font-weight: 400; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+.chip { font: 700 12.5px var(--font); background: transparent; color: var(--ink); border: 1.5px solid var(--rule); border-radius: 99px; padding: 6px 13px; cursor: pointer; }
+.chip.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+
+/* forms */
+.form { display: grid; gap: 14px; max-width: 640px; }
+.field > label.lbl, .lbl { display: block; font-weight: 700; font-size: 13px; margin-bottom: 4px; }
+.field .help { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+input[type=text], input[type=number], select, textarea { width: 100%; font: 14px var(--font); background: var(--paper); color: var(--ink); border: 1.5px solid var(--faint); border-radius: 3px; padding: 9px 10px; }
+textarea { font-family: var(--mono); font-size: 12.5px; min-height: 96px; resize: vertical; }
+input:hover, select:hover, textarea:hover { border-color: var(--ink); }
+.choice { display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px; border: 1.5px solid var(--rule); border-radius: 3px; cursor: pointer; }
+.choice:hover { border-color: var(--ink); }
+.choice.on { border-color: var(--ink); background: var(--panel); }
+.choice input { margin-top: 3px; accent-color: var(--ink); }
+.choice b { display: block; } .choice span { color: var(--muted); font-size: 13px; }
+.choices { display: grid; gap: 8px; }
+.cols2 { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
+.kv { display: grid; grid-template-columns: 170px 1fr; gap: 8px 16px; padding: 4px 0; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; }
+.kv div { display: contents; }
+.notice { background: var(--panel); border: 1.5px solid var(--rule); border-radius: 3px; padding: 12px 14px; font-size: 13px; }
+.notice.alert { border-color: var(--red); background: var(--red-soft); }
+.notice b { display: block; margin-bottom: 2px; }
+.ticket { font-family: var(--mono); font-size: 12px; word-break: break-all; background: var(--panel); border: 1.5px dashed var(--faint); border-radius: 3px; padding: 11px 12px; }
+.words { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px 14px; font-family: var(--mono); font-size: 13px; }
+.words span { border-bottom: 1px solid var(--rule); padding: 4px 0; } .words em { color: var(--faint); font-style: normal; display: inline-block; width: 24px; }
+.steps { list-style: none; padding: 0; display: grid; gap: 0; }
+.steps li { display: grid; grid-template-columns: 78px 1fr; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--rule); color: var(--faint); }
+.steps li .s { font-weight: 700; font-size: 12px; } .steps li.run { color: var(--ink); } .steps li.done { color: var(--ink); } .steps li.done .s { color: var(--ink); } .steps li.fail .s, .steps li.fail { color: var(--red); }
+.log td.tm { width: 70px; font-weight: 700; } .log td.ev { width: 110px; }
+.empty { color: var(--muted); padding: 22px 0; border-bottom: 1px solid var(--rule); }
+.toast { position: fixed; left: 24px; bottom: 24px; background: var(--btn); color: var(--btn-ink); padding: 12px 16px; border-radius: 3px; font-weight: 700; max-width: 420px; box-shadow: 0 6px 18px rgba(0,0,0,.35); z-index: 9; }
+.toast[hidden] { display: none; }
+.proto { font-size: 12px; color: var(--muted); border-top: 1px solid var(--rule); margin-top: 48px; padding-top: 14px; }
+.crumb { font-size: 13px; color: var(--muted); margin-bottom: 8px; } .crumb a { color: var(--muted); }
+.tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--rule); margin: 18px 0 0; }
+.tabs a { padding: 8px 0; text-decoration: none; color: var(--muted); border-bottom: 3px solid transparent; margin-bottom: -1px; font-weight: 700; }
+.tabs a.on { color: var(--ink); border-bottom-color: var(--red); }
+
+@media (max-width: 1080px) { .split { grid-template-columns: 1fr; } .split > .side { margin: 28px 0 0; border-left: 0; border-top: 2px solid var(--ink); } .cols2 { grid-template-columns: 1fr; } }
+@media (max-width: 720px) { main { padding: 20px 16px 48px; } header.top { padding: 0 16px; gap: 14px; } header.top nav { gap: 16px; } .kv { grid-template-columns: 1fr; gap: 0; } .kv dt { margin-top: 8px; } .words { grid-template-columns: repeat(2, 1fr); } h1 { font-size: 25px; } }
+@media (prefers-reduced-motion: no-preference) { .toast { animation: tin .18s cubic-bezier(.2,.8,.2,1); } @keyframes tin { from { transform: translateY(8px); opacity: 0; } } }
+</style>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#coverage">buddybackup</a>
+  <nav id="nav" aria-label="Main"></nav>
+  <span class="sp"></span>
+  <div class="meta"><span id="clock">Sample data</span>
+    <button class="iconbtn" data-act="theme" aria-label="Switch between dark and light mode" title="Dark / light">
+      <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      <svg class="moon" viewBox="0 0 24 24"><path d="M20 14.5A8 8 0 0 1 9.5 4 8 8 0 1 0 20 14.5z"/></svg>
+    </button>
+  </div>
+</header>
+<main id="view"></main>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script>
+"use strict";
+/* ---------- state ---------- */
+var T0 = Date.now(), BASE = 14 * 3600 + 31 * 60;            // 14:31:00 UTC at load
+var NOTES_END = T0 + (4 * 3600 + 12 * 60 + 7) * 1000;        // pending delete leaves friends at this moment
+function pad(n) { return String(n).padStart(2, "0"); }
+function hhmm(sec) { sec = ((sec % 86400) + 86400) % 86400; return pad(Math.floor(sec / 3600)) + ":" + pad(Math.floor(sec % 3600 / 60)); }
+function nowHM() { return hhmm(BASE + Math.floor((Date.now() - T0) / 1000)); }
+function cd(ms) { var s = Math.max(0, Math.floor(ms / 1000)); return Math.floor(s / 3600) + ":" + pad(Math.floor(s % 3600 / 60)) + ":" + pad(s % 60); }
+
+var S = {
+  friends: [
+    { id: "ana", name: "Ana", online: true, seen: "14:30", used: 0.9, quota: 2, node: "a7f3…c21e", joined: "Mar 2026", hold: "312 MB", holdItems: 4 },
+    { id: "dev", name: "Dev", online: true, seen: "14:31", used: 1.7, quota: 2, node: "5be0…91d4", joined: "Mar 2026", hold: "1.1 GB", holdItems: 5 },
+    { id: "marek", name: "Marek", online: true, seen: "14:29", used: 2.0, quota: 2, node: "c912…07aa", joined: "Apr 2026", hold: "640 MB", holdItems: 3 },
+    { id: "joss", name: "Joss", online: false, seen: "yesterday 22:10", used: 0.4, quota: 2, node: "3d6c…e8b5", joined: "Jun 2026", hold: "88 MB", holdItems: 2 }
+  ],
+  agents: [
+    { id: "vault-lxc", name: "vault-lxc", where: "LXC · 192.168.1.21", roles: "agent", plugin: "Vaultwarden", ver: "0.1.0", seen: "14:31", online: true },
+    { id: "git-lxc", name: "git-lxc", where: "LXC · 192.168.1.22", roles: "agent", plugin: "Forgejo", ver: "0.1.0", seen: "14:31", online: true },
+    { id: "node-lxc", name: "node-lxc", where: "LXC · 192.168.1.20", roles: "node + agent", plugin: "none yet", ver: "0.1.0", seen: "14:31", online: true },
+    { id: "desktop", name: "desktop", where: "Desktop · this machine", roles: "controller + agent", plugin: "Files: Steam saves, Notes, Documents, Screenshots", ver: "0.1.0", seen: "now", online: true },
+    { id: "laptop", name: "laptop", where: "Laptop · desktop agent", roles: "agent", plugin: "KeePassXC", ver: "0.1.0", seen: "09:15", online: false }
+  ],
+  items: [
+    { id: "vaultwarden", name: "Vaultwarden", kind: "app", plugin: "Vaultwarden", agent: "vault-lxc", sub: "LXC vault", peers: ["ana", "dev"], copies: { ana: "14:02", dev: "14:02" }, size: "4.8 MB", sched: "Every hour", test: "3 days ago", next: "15:02", pin: null },
+    { id: "forgejo", name: "Forgejo", kind: "app", plugin: "Forgejo", agent: "git-lxc", sub: "LXC git", peers: ["ana", "marek"], copies: { ana: "13:40", marek: "13:41" }, size: "38 MB", sched: "Every hour", test: "9 days ago", next: "14:40", pin: { days: 41, note: "Frozen before the 1.21 upgrade", size: "36 MB" } },
+    { id: "keepassxc", name: "KeePassXC", kind: "app", plugin: "KeePassXC", agent: "laptop", sub: "Laptop · offline since 09:15", peers: ["dev", "joss"], copies: { dev: "09:15" }, size: "212 KB", sched: "When the file changes", test: "never", next: "on wake", pin: null, waiting: true },
+    { id: "steam-saves", name: "Steam saves", kind: "set", plugin: "Loose files", agent: "desktop", sub: "Set · deletes held", peers: ["ana", "dev"], copies: { ana: "12:30", dev: "12:30" }, size: "96 MB", sched: "When files change", test: "never", next: "held", pin: null, held: { pct: 87, gone: 184, total: 212, mount: "/mnt/games is not mounted", sample: ["steamapps/userdata/1192…/remote/slot1.sav", "steamapps/userdata/1192…/remote/slot2.sav", "steamapps/userdata/4401…/remote/autosave.dat", "steamapps/userdata/4401…/config/cloud.vdf"] } },
+    { id: "notes", name: "Notes", kind: "set", plugin: "Loose files", agent: "desktop", sub: "Set · pending delete", peers: ["ana", "dev"], copies: { ana: "10:18", dev: "10:18" }, size: "6 MB", sched: "When files change", test: "never", next: "–", pin: null, pending: true },
+    { id: "documents", name: "Documents", kind: "set", plugin: "Loose files", agent: "desktop", sub: "Set · 2 files skipped", peers: ["ana", "dev"], copies: { ana: "13:10", dev: "13:10" }, size: "410 MB", sched: "Every hour", test: "never", next: "14:10", pin: null, skipped: [{ path: "scans/passport-2019.pdf", size: "212 MB" }, { path: "vm/export.ova", size: "4.1 GB" }] },
+    { id: "screenshots", name: "Screenshots", kind: "set", plugin: "Loose files", agent: "desktop", sub: "Set · paused", peers: ["ana", "dev"], copies: { ana: "12:00", dev: "12:00" }, size: "48 MB", sched: "Every 6 hours", test: "never", next: "paused", pin: null, paused: { from: "48 MB", to: "1.9 GB", why: "The pattern ~/Pictures/** started matching ~/Pictures/Videos/." } }
+  ],
+  log: [
+    { t: "14:02", who: "vault-lxc", ev: "Backup", txt: "Vaultwarden backed up, confirmed by Ana and Dev.", cat: "backup" },
+    { t: "13:55", who: "node-lxc", ev: "Alert", txt: "Steam saves: 184 of 212 files vanished. Deletes held, waiting for you.", cat: "alert" },
+    { t: "13:41", who: "git-lxc", ev: "Backup", txt: "Forgejo backed up, confirmed by Ana and Marek.", cat: "backup" },
+    { t: "13:10", who: "desktop", ev: "Backup", txt: "Documents backed up. 2 files skipped as too big.", cat: "backup" },
+    { t: "12:30", who: "desktop", ev: "Backup", txt: "Steam saves backed up, confirmed by Ana and Dev.", cat: "backup" },
+    { t: "10:18", who: "desktop", ev: "Delete", txt: "Notes deleted on your desktop. Friends keep it for 6 hours.", cat: "alert" },
+    { t: "09:15", who: "laptop", ev: "Backup", txt: "KeePassXC backed up. Only Dev confirmed, Joss was offline.", cat: "backup" },
+    { t: "08:40", who: "node-lxc", ev: "Group", txt: "Marek is out of room. New copies go to Ana and Dev.", cat: "group" },
+    { t: "Yesterday 22:10", who: "node-lxc", ev: "Group", txt: "Joss went offline.", cat: "group" },
+    { t: "3 days ago", who: "vault-lxc", ev: "Restore test", txt: "Vaultwarden restore test passed: database and attachments verified.", cat: "restore" }
+  ],
+  set: { copies: 2, quota: 2, warnAt: 80, fileMax: 100, guardPct: 50, pinRemind: 30, invite: "anyone", sched: "Every hour", updates: "manual" },
+  ui: { filter: "all", logFilter: "all", ticket: null, join: null, enroll: null, rec: null, recov: null, showPhrase: false,
+        restore: { item: "vaultwarden", copy: "current", mode: "place", dry: false, agent: "", run: null },
+        add: { plugin: "files", agent: "desktop", name: "", dir: "", paths: "~/Documents/saves/**\n~/Documents/notes/**/*.txt", excl: "**/cache/**\n**/*.tmp", prev: false } }
+};
+
+/* ---------- helpers ---------- */
+var $ = function (s, r) { return (r || document).querySelector(s); };
+function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+function item(id) { return S.items.filter(function (i) { return i.id === id; })[0]; }
+function friend(id) { return S.friends.filter(function (f) { return f.id === id; })[0]; }
+function agent(id) { return S.agents.filter(function (a) { return a.id === id; })[0]; }
+function logit(who, ev, txt, cat) { S.log.unshift({ t: nowHM(), who: who, ev: ev, txt: txt, cat: cat || "backup" }); }
+var toastTimer;
+function toast(msg) { var t = $("#toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(function () { t.hidden = true; }, 3800); }
+function names(ids) { return ids.map(function (i) { return friend(i).name; }).join(" and "); }
+function verified(it) { return Object.keys(it.copies).length; }
+function state(it) {
+  if (it.waiting) return { t: "Waiting", red: false };
+  if (it.held) return { t: "Deletes held", red: true };
+  if (it.pending) return { t: "Leaves friends in " + cd(NOTES_END - Date.now()), red: true, cd: true };
+  if (it.paused) return { t: "Paused", red: true };
+  if (it.skipped && it.skipped.length) return { t: it.skipped.length + " files skipped", red: true };
+  if (it.pin && it.pin.days > S.set.pinRemind) return { t: "Old pin", red: true };
+  if (verified(it) < S.set.copies) return { t: "One copy", red: true };
+  return { t: "Safe", red: false };
+}
+function needsList() {
+  var n = [];
+  S.items.forEach(function (it) {
+    if (it.held) n.push({ k: "held", it: it, r: 1 });
+    if (it.pending) n.push({ k: "pending", it: it, r: 2 });
+    if (it.paused) n.push({ k: "paused", it: it, r: 3 });
+    if (it.skipped && it.skipped.length) n.push({ k: "skipped", it: it, r: 4 });
+    if (it.pin && it.pin.days > S.set.pinRemind) n.push({ k: "pin", it: it, r: 5 });
+  });
+  S.friends.forEach(function (f) { if (f.used >= f.quota) n.push({ k: "full", f: f, r: 6 }); });
+  return n.sort(function (a, b) { return a.r - b.r; });
+}
+function needsItems(it) { return needsList().filter(function (n) { return n.it === it; }).length > 0; }
+
+/* ---------- routing ---------- */
+var NAV = [["coverage", "Coverage"], ["items", "Items"], ["friends", "Friends"], ["agents", "Agents"], ["restore", "Restore"], ["activity", "Activity"], ["recovery", "Recovery"], ["settings", "Settings"]];
+function route() { var h = (location.hash || "#coverage").slice(1); return h || "coverage"; }
+function go(r) { location.hash = r; }
+window.addEventListener("hashchange", function () { render(); window.scrollTo(0, 0); });
+
+/* ---------- views ---------- */
+function cellHtml(it, f) {
+  if (it.pending && it.peers.indexOf(f.id) > -1) return '<div class="cell del"><span data-cd>' + cd(NOTES_END - Date.now()) + "</span><small>leaves</small></div>";
+  if (it.peers.indexOf(f.id) < 0) return '<div class="cell na">–</div>';
+  var t = it.copies[f.id];
+  if (!t) return '<div class="cell miss">missing</div>';
+  var pin = it.pin && it.pin.days ? " pin" : "";
+  return '<div class="cell' + pin + '">' + t + (pin ? "<small>pinned " + it.pin.days + "d</small>" : "") + "</div>";
+}
+function matrixRow(it) {
+  var st = state(it);
+  var cells = S.friends.map(function (f) { return cellHtml(it, f); }).join("");
+  var nx = st.red ? '<a class="nx red" style="text-decoration:none" href="#item-' + it.id + '">Open</a>' : '<div class="nx">' + esc(it.next) + "</div>";
+  return '<div class="row it"><div><a class="nm" href="#item-' + it.id + '">' + esc(it.name) + "</a><small>" + esc(it.sub) + "</small></div>" + cells +
+    '<div class="rt ' + (it.test === "never" ? "faint" : "") + '">' + esc(it.test) + "</div>" + nx + "</div>";
+}
+function matrix(list) {
+  var head = '<div class="row head"><span>Item</span>' + S.friends.map(function (f) {
+    return '<span class="f' + (f.online ? "" : " off") + '">' + f.name.toUpperCase() + "<small>" + (f.online ? f.seen : "offline") + "</small></span>";
+  }).join("") + '<span style="padding-left:14px">Restore test</span><span style="text-align:right">Next</span></div>';
+  return '<div class="scroll"><div class="mx">' + head + list.map(matrixRow).join("") + "</div></div>";
+}
+function needCard(n) {
+  var it = n.it, f = n.f;
+  if (n.k === "held") return '<div class="need"><h3>' + it.name + ": " + it.held.pct + "% of files gone</h3><p>" + it.held.gone + " of " + it.held.total + " files vanished at once, so deletes are held. If a drive is just unmounted, friends keep every copy.</p><div class=\"acts\"><a class=\"btn sm\" href=\"#item-" + it.id + '">Review</a></div></div>';
+  if (n.k === "pending") return '<div class="need"><h3>' + it.name + " leaves friends in</h3><div class=\"clock\" data-cd>" + cd(NOTES_END - Date.now()) + "</div><p>Undelete any time before then.</p><div class=\"acts\"><button class=\"btn sm\" data-act=\"undelete\" data-id=\"" + it.id + '">Undelete</button><a class="btn o sm" href="#item-' + it.id + '">Details</a></div></div>';
+  if (n.k === "paused") return '<div class="need"><h3>' + it.name + " paused: grew from " + it.paused.from + " to " + it.paused.to + "</h3><p>" + it.paused.why + " Nothing new is uploaded until you decide.</p><div class=\"acts\"><a class=\"btn sm\" href=\"#item-" + it.id + '">Review</a></div></div>';
+  if (n.k === "skipped") return '<div class="need"><h3>' + it.name + ": " + it.skipped.length + " files skipped</h3><p>Over the " + S.set.fileMax + " MB limit. Everything else was backed up. " + it.skipped[0].path + " is " + it.skipped[0].size + ".</p><div class=\"acts\"><a class=\"btn sm\" href=\"#item-" + it.id + '">Decide</a></div></div>';
+  if (n.k === "pin") return '<div class="need"><h3>' + it.name + " pin is " + it.pin.days + " days old</h3><p>" + it.pin.note + ". It still uses " + it.pin.size + " on each friend.</p><div class=\"acts\"><button class=\"btn o sm\" data-act=\"unpin\" data-id=\"" + it.id + '">Unpin</button><button class="btn t sm" data-act="keeppin" data-id="' + it.id + '">Keep it</button></div></div>';
+  if (n.k === "full") return '<div class="need"><h3>' + f.name + " is out of room</h3><p>" + f.used.toFixed(1) + " of " + f.quota.toFixed(1) + " GB. Existing copies are safe. New copies go to the other friends.</p><div class=\"acts\"><a class=\"btn o sm\" href=\"#friends\">See friends</a></div></div>";
+}
+function spaceBars() {
+  return S.friends.map(function (f) {
+    var p = Math.round(f.used / f.quota * 100);
+    return '<div class="fr"><span>' + f.name + '</span><span class="' + (p >= 100 ? "red b" : "") + '">' + f.used.toFixed(1) + " / " + f.quota.toFixed(1) + ' GB</span></div><div class="bar ' + (p >= 100 ? "full" : p >= S.set.warnAt ? "warn" : "") + '"><i style="width:' + Math.min(100, p) + '%"></i></div>';
+  }).join("");
+}
+function vCoverage() {
+  var need = needsList(), n = S.items.length;
+  var two = S.items.filter(function (i) { return verified(i) >= S.set.copies; }).length;
+  var attn = S.items.filter(needsItems), ok = S.items.filter(function (i) { return !needsItems(i); });
+  var never = S.items.filter(function (i) { return i.test === "never"; }).length;
+  return '<div class="pagehead"><div><h1>Today’s coverage</h1><p class="lead">' + n + " items on " + S.friends.length + " friends. " + two + " of " + n + " have " + S.set.copies + " verified copies. " + need.length + " things need you.</p></div>" +
+    '<div class="actions"><button class="btn o" data-act="testall">Test a restore</button><button class="btn" data-act="backupall">Back up now</button></div></div>' +
+    '<div class="split"><div class="stack">' +
+    (attn.length ? '<div class="sec alert"><h2>Needs a decision</h2>' + matrix(attn) + "</div>" : "") +
+    '<div class="sec"><h2>' + (attn.length ? "Running to plan" : "Everything is running to plan") + "</h2>" + (ok.length ? matrix(ok) : '<p class="empty">Nothing here yet.</p>') +
+    '<div class="legend"><span><b>14:02</b> when that friend last verified a copy</span><span><b class="red">missing</b> friend should hold a copy but does not yet</span><span><b class="faint">–</b> not assigned</span><span><b class="red">4:12:07</b> leaves friends in</span></div></div>' +
+    (never ? '<div class="notice"><b>' + never + " items have never had a restore test.</b>A backup you have not restored is not proven. <button class=\"link\" data-act=\"testall\">Test a restore now</button></div>" : "") +
+    '</div><aside class="side"><div class="sidehead">Needs you</div>' + (need.length ? need.map(needCard).join("") : '<p class="empty" style="border:0">Nothing needs you right now.</p>') +
+    '<div class="sidehead" style="margin-top:26px">Space on friends</div><div style="padding-top:10px">' + spaceBars() + "</div></aside></div>";
+}
+
+function vItems() {
+  var f = S.ui.filter;
+  var list = S.items.filter(function (it) { return f === "all" || (f === "apps" && it.kind === "app") || (f === "sets" && it.kind === "set") || (f === "attn" && needsItems(it)); });
+  var chip = function (k, l) { return '<button class="chip ' + (f === k ? "on" : "") + '" data-act="filter" data-v="' + k + '">' + l + "</button>"; };
+  return '<div class="pagehead"><div><h1>Items</h1><p class="lead">Apps and file sets you back up. Each has one current verified copy on each assigned friend, and at most one pinned copy.</p></div><div class="actions"><a class="btn" href="#add-item">Add an item</a></div></div>' +
+    '<div class="chips">' + chip("all", "All " + S.items.length) + chip("apps", "Apps") + chip("sets", "File sets") + chip("attn", "Needs you") + "</div>" +
+    '<div class="scroll"><table class="t" style="min-width:860px"><tr><th>Item</th><th>Type</th><th>Agent</th><th>Copies on</th><th>Size</th><th>Schedule</th><th>State</th></tr>' +
+    list.map(function (it) {
+      var st = state(it);
+      return '<tr><td class="nm"><a href="#item-' + it.id + '" style="text-decoration:none">' + esc(it.name) + "</a><small>" + esc(it.sub) + "</small></td><td>" + (it.kind === "app" ? esc(it.plugin) : "Loose files") + "</td><td>" + esc(it.agent) + "</td><td>" + names(Object.keys(it.copies)) + "</td><td>" + it.size + "</td><td>" + it.sched + '</td><td><span class="tag ' + (st.red ? "red" : "") + '">' + (st.cd ? "Leaves in <span data-cd>" + cd(NOTES_END - Date.now()) + "</span>" : st.t) + "</span></td></tr>";
+    }).join("") + "</table></div>" + (list.length ? "" : '<p class="empty">No items match this filter.</p>');
+}
+
+function vItem(id) {
+  var it = item(id); if (!it) return '<p class="empty">That item does not exist. <a href="#items">Back to items</a></p>';
+  var st = state(it), ag = agent(it.agent);
+  var copies = it.peers.map(function (pid) {
+    var f = friend(pid), t = it.copies[pid];
+    return "<tr><td class=\"nm\">" + f.name + "<small>" + (f.online ? "online" : "offline, last seen " + f.seen) + "</small></td><td>" + (t ? '<span class="b">' + t + "</span> UTC" : '<span class="red b">missing</span>') + "</td><td>" + (t ? it.size : "–") + "</td><td>" + (t ? (it.pin ? "Current and pinned" : "Current") : (f.online ? "Uploading on next run" : "Waiting for " + f.name + " to come online")) + "</td><td>" + (t ? "Hash verified" : "–") + "</td></tr>";
+  }).join("");
+  var h = '<div class="crumb"><a href="#items">Items</a> / ' + esc(it.name) + '</div><div class="pagehead"><div><h1>' + esc(it.name) + '</h1><p class="lead">' + (it.kind === "app" ? esc(it.plugin) + " on " : "Loose-file set on ") + esc(it.agent) + (ag ? " (" + (ag.online ? "online" : "offline since " + ag.seen) + ")" : "") + ".</p></div>" +
+    '<div class="actions"><button class="btn o" data-act="verify" data-id="' + id + '">Verify now</button><button class="btn" data-act="backup" data-id="' + id + '">Back up now</button></div></div>';
+  var banners = "";
+  if (it.held) banners += '<div class="notice alert"><b>' + it.held.gone + " of " + it.held.total + " files vanished at once (" + it.held.pct + "%).</b>Friends still have every file. Deletes are held until you answer. " + it.held.mount + ".<div style=\"margin:10px 0\">" + it.held.sample.map(function (p) { return '<div class="mono">' + esc(p) + "</div>"; }).join("") + '<div class="mono faint">…and ' + (it.held.gone - it.held.sample.length) + ' more</div></div><div class="actions"><button class="btn" data-act="heldkeep" data-id="' + id + '">The drive is just unmounted: keep everything</button><button class="btn o" data-act="heldgo" data-id="' + id + '">I deleted them: start the 6-hour countdown</button></div></div>';
+  if (it.pending) banners += '<div class="notice alert"><b>Leaves friends in <span data-cd>' + cd(NOTES_END - Date.now()) + "</span></b>You deleted this at 10:18. Ana and Dev remove their copies when the clock runs out. A pinned copy would stay.<div class=\"actions\" style=\"margin-top:10px\"><button class=\"btn\" data-act=\"undelete\" data-id=\"" + id + '">Undelete</button><button class="btn o" data-act="pin" data-id="' + id + '">Pin a copy first</button></div></div>';
+  if (it.paused) banners += '<div class="notice alert"><b>Paused: grew from ' + it.paused.from + " to " + it.paused.to + ".</b>" + it.paused.why + ' Friends keep the copy from before the growth.<div class="actions" style="margin-top:10px"><button class="btn" data-act="pausedok" data-id="' + id + '">Back it up anyway</button><button class="btn o" data-act="pausedfix" data-id="' + id + '">Exclude the new folder</button></div></div>';
+  if (it.skipped && it.skipped.length) banners += '<div class="notice alert"><b>' + it.skipped.length + " files skipped for being over " + S.set.fileMax + " MB.</b>The run still succeeded. Decide once and it is remembered.<table class=\"t\" style=\"margin-top:8px\"><tr><th>File</th><th>Size</th><th></th></tr>" + it.skipped.map(function (s, i) { return '<tr><td class="mono">' + esc(s.path) + "</td><td>" + s.size + '</td><td><button class="btn sm" data-act="skipallow" data-id="' + id + '" data-i="' + i + '">Allow this file</button> <button class="btn o sm" data-act="skipexcl" data-id="' + id + '" data-i="' + i + '">Exclude forever</button> <button class="btn t sm" data-act="skipraise" data-id="' + id + '">Raise limit</button></td></tr>'; }).join("") + "</table></div>";
+  if (it.pin && it.pin.days > S.set.pinRemind) banners += '<div class="notice alert"><b>The pin is ' + it.pin.days + ' days old.</b>' + esc(it.pin.note) + '. It still uses ' + it.pin.size + ' on each friend. Keep it only if you still need to go back.<div class="actions" style="margin-top:10px"><button class="btn o" data-act="unpin" data-id="' + id + '">Unpin</button><button class="btn t" data-act="keeppin" data-id="' + id + '">Keep it, remind me later</button></div></div>';
+  if (it.waiting) banners += '<div class="notice"><b>Waiting for laptop to wake up.</b>Only Dev has a copy so far. Joss is offline, so the second copy cannot be made yet. It will back up on its own when the laptop is back.</div>';
+  if (banners) h += '<div style="display:grid;gap:12px;margin-bottom:8px">' + banners + "</div>";
+
+  h += '<div class="sec"><h2>Copies on friends</h2><div class="scroll"><table class="t" style="min-width:640px"><tr><th>Friend</th><th>Last verified</th><th>Size</th><th>Holds</th><th>Check</th></tr>' + copies + "</table></div></div>";
+
+  h += '<div class="cols2"><div class="sec"><h2>Pin</h2>' + (it.pin ?
+      '<dl class="kv" style="margin-top:10px"><div><dt>Pinned copy</dt><dd><b>' + it.pin.days + " days old</b>, " + it.pin.size + "</dd></div><div><dt>Why</dt><dd>" + esc(it.pin.note) + "</dd></div><div><dt>Held by</dt><dd>" + names(it.peers) + '</dd></div></dl><div class="actions"><button class="btn o" data-act="restorepin" data-id="' + id + '">Restore the pinned copy</button><button class="btn o" data-act="unpin" data-id="' + id + '">Unpin</button></div><p class="hint">Unpinning deletes it from friends. Pinning again replaces it.</p>' :
+      '<p class="hint">Freeze the current verified copy before something risky, like an upgrade. It is never replaced or deleted until you unpin it, and it counts against your space. One pin per item.</p><div class="actions" style="margin-top:12px"><button class="btn" data-act="pin" data-id="' + id + '">Pin the current copy</button></div>') + "</div>" +
+    '<div class="sec"><h2>Restore</h2><p class="hint">Existing data is moved aside, never deleted. A restore only counts as done when the plugin’s checks pass.</p><dl class="kv" style="margin-top:10px"><div><dt>Last restore test</dt><dd class="' + (it.test === "never" ? "red b" : "") + '">' + it.test + '</dd></div></dl><div class="actions"><button class="btn" data-act="torestore" data-id="' + id + '">Restore…</button><button class="btn o" data-act="verify" data-id="' + id + '">Test restore (dry run)</button>' + (it.pending ? '<button class="btn o" data-act="undelete" data-id="' + id + '">Undelete</button>' : "") + "</div></div></div>";
+
+  if (it.kind === "app") {
+    var m = { Vaultwarden: ["/var/lib/vaultwarden", "db.sqlite3 (online backup)", "rsa_key*, attachments/, sends/, config.json", "icon_cache/, tmp/", "systemctl stop vaultwarden", "systemctl start vaultwarden", "curl -fsS http://127.0.0.1:8000/alive"], Forgejo: ["/var/lib/forgejo", "forgejo.db (dump)", "app.ini, repos/ (up to 500 MB), lfs/", "indexers/, queues/, sessions/", "systemctl stop forgejo", "systemctl start forgejo", "curl -fsS http://127.0.0.1:3000/api/healthz"], KeePassXC: ["~/Passwords", "Passwords.kdbx (header checked, no password needed)", "", "", "", "", ""] }[it.plugin];
+    h += '<div class="sec"><h2>Plugin settings</h2><dl class="kv" style="margin-top:10px"><div><dt>Plugin</dt><dd>' + esc(it.plugin) + " (built in)</dd></div><div><dt>Data folder</dt><dd class=\"mono\">" + m[0] + "</dd></div><div><dt>Databases</dt><dd class=\"mono\">" + m[1] + "</dd></div>" + (m[2] ? '<div><dt>Also includes</dt><dd class="mono">' + m[2] + '</dd></div><div><dt>Leaves out</dt><dd class="mono">' + m[3] + '</dd></div><div><dt>Stop / start</dt><dd class="mono">' + m[4] + "<br>" + m[5] + '</dd></div><div><dt>Health check</dt><dd class="mono">' + m[6] + "</dd></div>" : '<div><dt>Triggered by</dt><dd>File changes, 10 seconds after the last save</dd></div><div><dt>Restore</dt><dd>Into a folder you choose, never over the live file</dd></div>') + "<div><dt>Schedule</dt><dd>" + it.sched + "</dd></div></dl></div>";
+  } else {
+    h += '<div class="sec"><h2>File set settings</h2><div class="cols2" style="margin-top:12px"><div class="field"><label class="lbl">Paths and patterns</label><textarea readonly>' + (it.id === "steam-saves" ? "/mnt/games/steam/userdata/*/*/remote/**\n/mnt/games/steam/userdata/*/*/config/**" : it.id === "notes" ? "~/Documents/notes/**/*.txt\n~/Documents/notes/**/*.md" : it.id === "documents" ? "~/Documents/**" : "~/Pictures/**") + '</textarea></div><div class="field"><label class="lbl">Always left out</label><textarea readonly>**/cache/**\n**/*.tmp\n**/node_modules/**\n**/target/**\n**/.thumbnails/**</textarea></div></div>' +
+      '<dl class="kv" style="margin-top:12px"><div><dt>Triggered by</dt><dd>' + it.sched + "</dd></div><div><dt>Per-file limit</dt><dd>" + S.set.fileMax + ' MB (skips and asks, never fails)</dd></div><div><dt>Priority</dt><dd><select style="width:auto"><option>Normal</option><option>Low: first to wait when space is tight</option></select></dd></div></dl>' +
+      '<div class="actions" style="margin-top:12px"><button class="btn o" data-act="preview" data-id="' + id + '">Preview what would be backed up</button></div>' + (S.ui.prev === id ? previewHtml(it) : "") + "</div>";
+  }
+  h += '<div class="sec"><h2>Recent activity</h2><table class="t log"><tr><th>Time</th><th>Event</th><th>What happened</th></tr>' + S.log.filter(function (l) { return l.txt.indexOf(it.name) > -1; }).slice(0, 5).map(function (l) { return '<tr><td class="tm">' + l.t + '</td><td class="ev">' + l.ev + "</td><td>" + esc(l.txt) + "</td></tr>"; }).join("") + "</table></div>";
+  return h;
+}
+function previewHtml(it) {
+  return '<div class="notice" style="margin-top:12px"><b>Preview, nothing uploaded</b>' + (it.id === "documents" ? "1,248 files, 410 MB. 2 files skipped (over 100 MB).<table class=\"t\" style=\"margin-top:8px\"><tr><th>Largest files</th><th>Size</th></tr><tr><td class=\"mono\">scans/passport-2019.pdf</td><td>212 MB <span class=\"tag red\">skipped</span></td></tr><tr><td class=\"mono\">taxes/2024/return.pdf</td><td>38 MB</td></tr><tr><td class=\"mono\">notes/book-draft.md</td><td>2.1 MB</td></tr></table>" : "Looks fine: " + it.size + " in a few hundred files. Nothing over the limit.") + "</div>";
+}
+
+function vAdd() {
+  var a = S.ui.add;
+  var plug = [["vaultwarden", "Vaultwarden", "Database, keys, attachments, sends. Checked before upload.", ""], ["forgejo", "Forgejo", "Database, config, repos up to a size cap.", ""], ["gitea", "Gitea", "Same approach as Forgejo.", ""], ["keepassxc", "KeePassXC", "Copies the .kdbx file once fully written. Needs no password.", ""], ["onepassword", "1Password", "Not decided yet: watched export folder or the op command.", "Undecided"], ["files", "Loose files", "Game saves, notes, any files you point it at.", ""]];
+  var ags = S.agents.map(function (g) { return '<option value="' + g.id + '"' + (a.agent === g.id ? " selected" : "") + ">" + g.name + " (" + g.where + ")</option>"; }).join("");
+  var isFiles = a.plugin === "files";
+  return '<div class="crumb"><a href="#items">Items</a> / Add an item</div><div class="pagehead"><div><h1>Add an item</h1><p class="lead">Pick what to protect, where its agent runs, and check what would be backed up before anything is uploaded.</p></div></div>' +
+    '<div class="cols2"><div class="form"><div class="field"><span class="lbl">What are you backing up?</span><div class="choices">' + plug.map(function (p) { return '<label class="choice ' + (a.plugin === p[0] ? "on" : "") + '"><input type="radio" name="plug" data-act="addplug" data-v="' + p[0] + '"' + (a.plugin === p[0] ? " checked" : "") + '><div><b>' + p[1] + (p[3] ? ' <span class="tag dim">' + p[3] + "</span>" : "") + "</b><span>" + p[2] + "</span></div></label>"; }).join("") + "</div></div></div>" +
+    '<div class="form"><div class="field"><label class="lbl" for="addagent">Which agent runs it?</label><select id="addagent" data-bind="agent">' + ags + '</select><p class="help">The agent runs inside the app’s own LXC, Docker host or desktop. <a href="#agents">Enroll a new one</a>.</p></div>' +
+    '<div class="field"><label class="lbl" for="addname">Name</label><input type="text" id="addname" data-bind="name" placeholder="' + (isFiles ? "Game saves" : "Same as the app") + '" value="' + esc(a.name) + '"></div>' +
+    (isFiles ? '<div class="field"><label class="lbl" for="addpaths">Paths and patterns</label><textarea id="addpaths" data-bind="paths">' + esc(a.paths) + '</textarea><p class="help">One per line. ** matches any folder depth.</p></div><div class="field"><label class="lbl" for="addexcl">Leave out</label><textarea id="addexcl" data-bind="excl">' + esc(a.excl) + "</textarea><p class=\"help\">Caches, temp files and build folders are always left out.</p></div>" :
+      '<div class="field"><label class="lbl" for="adddir">Data folder</label><input type="text" id="adddir" data-bind="dir" placeholder="/var/lib/vaultwarden" value="' + esc(a.dir) + '"><p class="help">Leave empty to use the plugin’s default.</p></div>') +
+    '<div class="actions"><button class="btn o" data-act="addprev">Preview</button><button class="btn" data-act="addcreate">Add and back up</button></div>' +
+    (a.prev ? '<div class="notice"><b>Preview, nothing uploaded</b>' + (isFiles ? "212 files, 96 MB. Nothing over " + S.set.fileMax + " MB. Largest: saves/slot1.sav (3.2 MB)." : "Found the database and 3 other items. Ready to take a first snapshot, about 5 MB.") + " Will be copied to " + names(["ana", "dev"]) + ".</div>" : "") + "</div></div>";
+}
+
+function vFriends() {
+  var rows = S.friends.map(function (f) {
+    var p = Math.round(f.used / f.quota * 100);
+    return '<tr><td class="nm">' + f.name + "<small>" + f.node + " · joined " + f.joined + "</small></td><td>" + (f.online ? '<span class="b">Online</span><small>seen ' + f.seen + "</small>" : '<span class="red b">Offline</span><small>last seen ' + f.seen + "</small>") + "</td><td>" + S.items.filter(function (i) { return i.peers.indexOf(f.id) > -1; }).length + " of your items</td><td style=\"min-width:170px\"><div class=\"fr\"><span>" + f.used.toFixed(1) + " / " + f.quota.toFixed(1) + ' GB</span><span class="' + (p >= 100 ? "red b" : "") + '">' + p + '%</span></div><div class="bar ' + (p >= 100 ? "full" : p >= S.set.warnAt ? "warn" : "") + '" style="margin-bottom:0"><i style="width:' + Math.min(100, p) + '%"></i></div></td><td>' + f.holdItems + " items, " + f.hold + "<small>you hold for them, encrypted</small></td></tr>";
+  }).join("");
+  var tk = S.ui.ticket;
+  return '<div class="pagehead"><div><h1>Friends</h1><p class="lead">Who holds your copies and whose you hold. Friends only ever see encrypted files, sizes and times.</p></div></div>' +
+    '<div class="scroll"><table class="t" style="min-width:820px"><tr><th>Friend</th><th>Status</th><th>Holds</th><th>Space they give you</th><th>You hold for them</th></tr>' + rows + "</table></div>" +
+    '<div class="cols2" style="margin-top:34px"><div class="sec"><h2>Invite a friend</h2><p class="hint">Creates a one-time ticket, valid for 24 hours. Send it to them any way you like. They run <span class="mono">bb join</span> with it.</p>' +
+    (tk ? '<div style="margin-top:12px" class="ticket">' + tk + '</div><div class="actions" style="margin-top:10px"><button class="btn o" data-act="copyticket">Copy ticket</button><button class="btn t" data-act="newticket">Make another</button></div><p class="hint">Expires 24 hours from now, works once. Who can invite: ' + (S.set.invite === "anyone" ? "anyone in the group" : "only you") + ".</p>" : '<div class="actions" style="margin-top:12px"><button class="btn" data-act="newticket">Create invite ticket</button></div>') + "</div>" +
+    '<div class="sec"><h2>Join a friend’s group</h2><p class="hint">Paste a ticket someone sent you. You will get the group’s member list and start holding encrypted copies for them.</p><div class="form" style="margin-top:12px"><div class="field"><label class="lbl" for="jt">Invite ticket</label><textarea id="jt" data-bind="jt" style="min-height:70px" placeholder="bbinv1-…">' + esc(S.ui.jt || "") + '</textarea></div><div class="actions"><button class="btn" data-act="join">Join group</button></div>' +
+    (S.ui.join ? '<div class="notice ' + (S.ui.join.ok ? "" : "alert") + '"><b>' + S.ui.join.title + "</b>" + S.ui.join.txt + "</div>" : "") + "</div></div></div>";
+}
+
+function vAgents() {
+  var rows = S.agents.map(function (g) { return '<tr><td class="nm">' + g.name + "<small>" + g.where + "</small></td><td>" + (g.online ? '<span class="b">Online</span><small>seen ' + g.seen + "</small>" : '<span class="red b">Offline</span><small>since ' + g.seen + "</small>") + "</td><td>" + g.roles + "</td><td>" + esc(g.plugin) + "</td><td>" + g.ver + "<small>updates are manual</small></td></tr>"; }).join("");
+  var e = S.ui.enroll;
+  return '<div class="pagehead"><div><h1>Agents</h1><p class="lead">One small program in each LXC, container or desktop. It knows how to snapshot and restore the app next to it, and holds no keys that can decrypt other backups.</p></div></div>' +
+    '<div class="scroll"><table class="t" style="min-width:820px"><tr><th>Agent</th><th>Status</th><th>Roles</th><th>Protects</th><th>Version</th></tr>' + rows + "</table></div>" +
+    '<div class="sec" style="margin-top:34px"><h2>Enroll an agent</h2><p class="hint">Copy one file into the LXC or machine, run one command, and it appears here. Nothing else is installed.</p>' +
+    (!e ? '<div class="actions" style="margin-top:12px"><button class="btn" data-act="enroll">Create enrollment ticket</button></div>' :
+      '<div class="form" style="margin-top:14px"><div class="field"><span class="lbl">1. Copy the binary into the machine</span><div class="ticket">pct push 109 ./bb /usr/local/bin/bb --perms 755</div></div><div class="field"><span class="lbl">2. Run this inside it</span><div class="ticket">bb enroll ' + e.ticket + '</div></div>' +
+      (e.state === "wait" ? '<div class="notice"><b>Waiting for the agent to connect…</b>The ticket works once and expires in 1 hour.</div>' : '<div class="notice"><b>new-lxc connected.</b>Agent 0.1.0 on LXC · 192.168.1.31. Pick what it protects next.<div class="actions" style="margin-top:10px"><a class="btn" href="#add-item">Add an item for it</a></div></div>') + "</div>") + "</div>";
+}
+
+function vRestore() {
+  var r = S.ui.restore, it = item(r.item);
+  var opts = S.items.map(function (i) { return '<option value="' + i.id + '"' + (i.id === r.item ? " selected" : "") + ">" + i.name + "</option>"; }).join("");
+  var cps = [["current", "Current copy", "Verified " + (Object.keys(it.copies).map(function (k) { return it.copies[k]; })[0] || "–") + " UTC on " + names(Object.keys(it.copies)) + ". The default.", true], ["pinned", "Pinned copy", it.pin ? it.pin.days + " days old. " + it.pin.note + "." : "No pinned copy for this item.", !!it.pin], ["deleted", "Recently deleted", it.pending ? "Leaves friends in " + cd(NOTES_END - Date.now()) + ". Restoring cancels the delete." : "Nothing pending delete for this item.", !!it.pending]];
+  var dest = it.kind === "app" && it.plugin !== "KeePassXC" ? [["place", "Replace in place", "Stops the app, moves the current data aside, puts the backup in, starts it, and checks it is healthy."], ["extract", "Extract to a folder", "Unpack to a new empty folder and leave the live app alone."]] : [["extract", "Extract to a folder", it.plugin === "KeePassXC" ? "Never over the live file. Choose a folder and copy it yourself." : "Put the files in a folder you choose."], ["place", "Put files back where they were", "Existing files are moved aside, never overwritten."]];
+  if (it.plugin === "KeePassXC") dest = [dest[0]];
+  var run = r.run;
+  var h = '<div class="pagehead"><div><h1>Restore</h1><p class="lead">Fetch your copy from friends, check it, and put it back. The controller never holds your key: decryption happens on your node and goes straight to the agent.</p></div></div><div class="cols2"><div class="form">' +
+    '<div class="field"><label class="lbl" for="ri">1. What to restore</label><select id="ri" data-act="rpick">' + opts + '</select></div>' +
+    '<div class="field"><span class="lbl">2. Which copy</span><div class="choices">' + cps.map(function (c) { return '<label class="choice ' + (r.copy === c[0] ? "on" : "") + '" style="' + (c[3] ? "" : "opacity:.5") + '"><input type="radio" name="cp" data-act="rcopy" data-v="' + c[0] + '"' + (r.copy === c[0] ? " checked" : "") + (c[3] ? "" : " disabled") + "><div><b>" + c[1] + "</b><span>" + c[2] + "</span></div></label>"; }).join("") + "</div></div>" +
+    '<div class="field"><span class="lbl">3. Where to put it</span><div class="choices">' + dest.map(function (d) { return '<label class="choice ' + (r.mode === d[0] ? "on" : "") + '"><input type="radio" name="dm" data-act="rmode" data-v="' + d[0] + '"' + (r.mode === d[0] ? " checked" : "") + "><div><b>" + d[1] + "</b><span>" + d[2] + "</span></div></label>"; }).join("") + "</div></div>" +
+    '<label class="choice ' + (r.dry ? "on" : "") + '"><input type="checkbox" data-act="rdry"' + (r.dry ? " checked" : "") + "><div><b>Dry run only</b><span>Fetch, decrypt, unpack and run the checks in a scratch folder. Touches nothing live. Counts as a restore test.</span></div></label>" +
+    '<div class="actions"><button class="btn' + (r.dry || r.mode !== "place" ? "" : " r") + '" data-act="rrun"' + (run && run.running ? " disabled" : "") + ">" + (r.dry ? "Run dry run" : r.mode === "place" ? "Restore and replace" : "Extract") + "</button></div></div>" +
+    '<div class="sec" style="margin-top:0"><h2>' + (run ? "Progress" : "What will happen") + "</h2>" + (run ? '<ul class="steps">' + run.steps.map(function (s) { return '<li class="' + s.c + '"><span class="s">' + (s.c === "done" ? "Done" : s.c === "run" ? "Running" : s.c === "fail" ? "Failed" : "Waiting") + "</span><span>" + s.t + "</span></li>"; }).join("") + "</ul>" + (run.done ? '<div class="notice" style="margin-top:14px"><b>' + run.done.title + "</b>" + run.done.txt + "</div>" : "") :
+      '<ul class="steps">' + planSteps(it, r).map(function (s) { return '<li><span class="s">Step</span><span>' + s + "</span></li>"; }).join("") + "</ul>") + "</div></div>";
+  return h;
+}
+function planSteps(it, r) {
+  var s = ["Ask friends for the " + (r.copy === "current" ? "current" : r.copy) + " copy, trying " + names(it.peers) + " in order", "Check its hash. A corrupt or tampered copy is skipped and the next friend is tried", "Your node decrypts it and sends it only to the agent over an encrypted connection", "Unpack into a scratch folder and run the plugin’s checks" + (it.kind === "app" && it.plugin !== "KeePassXC" ? " (database integrity)" : "")];
+  if (r.dry) return s.concat(["Delete the scratch folder. Nothing live was touched", "Record it as a restore test"]);
+  if (r.mode === "place") return s.concat(it.kind === "app" && it.plugin !== "KeePassXC" ? ["Stop " + it.name, "Move current data aside, put the backup in, fix ownership", "Start " + it.name + " and wait for it to be healthy"] : ["Move existing files aside and put the backup in"]);
+  return s.concat(["Move the result into the folder you chose"]);
+}
+
+function vActivity() {
+  var f = S.ui.logFilter, chip = function (k, l) { return '<button class="chip ' + (f === k ? "on" : "") + '" data-act="logf" data-v="' + k + '">' + l + "</button>"; };
+  var list = S.log.filter(function (l) { return f === "all" || l.cat === f; });
+  return '<div class="pagehead"><div><h1>Activity</h1><p class="lead">Everything that happened, newest first, from every agent and your node.</p></div></div><div class="chips">' + chip("all", "All") + chip("backup", "Backups") + chip("restore", "Restores") + chip("alert", "Alerts") + chip("group", "Group") +
+    '</div><div class="scroll"><table class="t log" style="min-width:700px"><tr><th>Time</th><th>From</th><th>Event</th><th>What happened</th></tr>' + list.map(function (l) { return '<tr><td class="tm">' + l.t + "</td><td>" + esc(l.who) + '</td><td class="ev ' + (l.cat === "alert" ? "red b" : "") + '">' + l.ev + "</td><td>" + esc(l.txt) + "</td></tr>"; }).join("") + "</table></div>";
+}
+
+var PHRASE = "otter basket velvet harbor quiz ladder mimic anchor tonic wedge pistol novel garden rumor fabric echo slender craft yellow orbit tackle noble pepper unveil".split(" ");
+function vRecovery() {
+  var rc = S.ui.recov;
+  return '<div class="pagehead"><div><h1>Recovery</h1><p class="lead">If your machines are lost, you need two things: your 24-word phrase and one friend’s invite ticket. Friends keep your encrypted copies, and the phrase unlocks them.</p></div></div>' +
+    '<div class="cols2"><div class="sec"><h2>Your recovery phrase</h2><dl class="kv" style="margin-top:10px"><div><dt>Written down</dt><dd>' + (S.ui.rec ? '<b>Yes, confirmed</b>' : '<b class="red">Not confirmed</b>') + '</dd></div><div><dt>Your node ID</dt><dd class="mono">e41b…7f20 (same after recovery)</dd></div><div><dt>Last restore test</dt><dd>3 days ago</dd></div></dl>' +
+    '<p class="hint">The phrase rebuilds both your encryption key and your node identity, so friends recognise you with no re-invite. Anyone who has it can read your backups. Keep it on paper, away from your computer.</p>' +
+    (S.ui.showPhrase ? '<div class="notice alert" style="margin-top:12px"><b>Sample phrase, not a real key.</b>The real one is shown once at setup.</div><div class="words" style="margin-top:12px">' + PHRASE.map(function (w, i) { return "<span><em>" + (i + 1) + "</em>" + w + "</span>"; }).join("") + "</div>" : "") +
+    '<div class="actions" style="margin-top:14px"><button class="btn o" data-act="phrase">' + (S.ui.showPhrase ? "Hide phrase" : "Show phrase") + '</button><button class="btn" data-act="phraseok"' + (S.ui.rec ? " disabled" : "") + ">I have written it down</button></div></div>" +
+    '<div class="sec"><h2>Recover on a new machine</h2><p class="hint">Run this on a fresh install. Nothing on this page changes your real data.</p><div class="form" style="margin-top:12px"><div class="field"><label class="lbl" for="rw">24-word phrase</label><textarea id="rw" data-bind="rw" placeholder="word1 word2 word3 …" style="min-height:76px"></textarea></div><div class="field"><label class="lbl" for="rt">A friend’s invite ticket</label><input type="text" id="rt" data-bind="rt" placeholder="bbinv1-…"></div><div class="actions"><button class="btn" data-act="recover">Recover</button></div>' +
+    (rc ? '<ul class="steps">' + rc.steps.map(function (s) { return '<li class="' + s.c + '"><span class="s">' + (s.c === "done" ? "Done" : s.c === "run" ? "Running" : s.c === "fail" ? "Failed" : "Waiting") + "</span><span>" + s.t + "</span></li>"; }).join("") + "</ul>" + (rc.done ? '<div class="notice"><b>' + rc.done.title + "</b>" + rc.done.txt + "</div>" : "") : "") + "</div></div></div>";
+}
+
+function vSettings() {
+  var s = S.set;
+  var num = function (id, k, lbl, help, unit) { return '<div class="field"><label class="lbl" for="' + id + '">' + lbl + '</label><div style="display:flex;gap:8px;align-items:center"><input type="number" id="' + id + '" data-set="' + k + '" value="' + s[k] + '" style="width:110px">' + (unit ? '<span class="muted">' + unit + "</span>" : "") + "</div>" + (help ? '<p class="help">' + help + "</p>" : "") + "</div>"; };
+  return '<div class="pagehead"><div><h1>Settings</h1><p class="lead">Group-wide rules and your own defaults. Changes apply to the next backup run.</p></div></div><div class="cols2"><div class="stack">' +
+    '<div class="sec"><h2>Copies</h2><div class="form" style="margin-top:14px">' + num("s1", "copies", "Copies of each item", "Each item is kept whole on this many friends, one current verified copy each. You get a warning when fewer are reachable.", "friends") + "</div></div>" +
+    '<div class="sec"><h2>Space</h2><div class="form" style="margin-top:14px">' + num("s2", "quota", "Space you use on each friend", "One soft budget. New loose-file sets wait when a friend is full. Essential app data and copies already made are never dropped to make room.", "GB") + num("s3", "warnAt", "Warn at", "", "% full") + num("s4", "fileMax", "Skip and ask for files over", "Only for loose-file sets. A file over this is skipped and listed under Needs you. It never fails a backup.", "MB") + "</div></div>" +
+    '<div class="sec"><h2>Safety</h2><div class="form" style="margin-top:14px"><div class="field"><span class="lbl">Undo window for deletes</span><p>6 hours, fixed. Friends remove deleted items after that, unless you pinned a copy.</p></div>' + num("s5", "guardPct", "Hold deletes when this share of a set vanishes", "Protects against an unmounted drive wiping friends’ copies.", "% of files") + num("s6", "pinRemind", "Remind about pins older than", "", "days") + "</div></div></div>" +
+    '<div class="stack"><div class="sec"><h2>Group</h2><dl class="kv" style="margin-top:10px"><div><dt>Group</dt><dd>Homelab buddies, 4 friends</dd></div><div><dt>Your node</dt><dd>node-lxc (e41b…7f20)</dd></div></dl><div class="form" style="margin-top:12px"><div class="field"><label class="lbl" for="inv">Who can invite new friends</label><select id="inv" data-set="invite"><option value="anyone"' + (s.invite === "anyone" ? " selected" : "") + '>Anyone in the group</option><option value="me"' + (s.invite === "me" ? " selected" : "") + '>Only me</option></select><p class="help">Still undecided for the real product. This is how it would be set.</p></div></div></div>' +
+    '<div class="sec"><h2>Schedules</h2><div class="form" style="margin-top:14px"><div class="field"><label class="lbl" for="sc">Default schedule for new items</label><select id="sc" data-set="sched"><option>Every hour</option><option>Every 6 hours</option><option>Daily at 03:00</option><option>When files change</option></select></div><div class="notice">Desktop and laptop agents catch up when they come back online, so a sleeping laptop never skips a backup for good.</div></div></div>' +
+    '<div class="sec"><h2>Security and updates</h2><dl class="kv" style="margin-top:10px"><div><dt>Encryption</dt><dd>age, post-quantum keys. Encrypted before it leaves the agent.</dd></div><div><dt>Controller can</dt><dd>Trigger backups and restores. It cannot read decrypted contents.</dd></div><div><dt>Agent updates</dt><dd>Manual. Copy the new binary in and restart.</dd></div></dl></div></div></div>';
+}
+
+/* ---------- render ---------- */
+function render() {
+  var r = route(), v = $("#view"), cur = r.indexOf("item-") === 0 ? "items" : r === "add-item" ? "items" : r;
+  var nn = needsList().length;
+  $("#nav").innerHTML = NAV.map(function (n) { return '<a href="#' + n[0] + '" class="' + (cur === n[0] ? "on" : "") + '">' + n[1] + (n[0] === "coverage" && nn ? '<span class="n">' + nn + "</span>" : "") + "</a>"; }).join("");
+  var html;
+  if (r === "coverage") html = vCoverage(); else if (r === "items") html = vItems(); else if (r.indexOf("item-") === 0) html = vItem(r.slice(5)); else if (r === "add-item") html = vAdd();
+  else if (r === "friends") html = vFriends(); else if (r === "agents") html = vAgents(); else if (r === "restore") html = vRestore(); else if (r === "activity") html = vActivity();
+  else if (r === "recovery") html = vRecovery(); else if (r === "settings") html = vSettings(); else html = vCoverage();
+  v.innerHTML = html + '<p class="proto">Prototype with sample data. Nothing here touches a real backup. Times are UTC. Friends, files and keys are made up.</p>';
+  document.title = "Buddybackup controller";
+}
+function tick() { var t = cd(NOTES_END - Date.now()); document.querySelectorAll("[data-cd]").forEach(function (e) { e.textContent = t; }); $("#clock").textContent = "Sample data · " + nowHM() + " UTC"; }
+setInterval(tick, 1000);
+
+/* ---------- actions ---------- */
+var A = {
+  theme: function () { var m = document.documentElement.getAttribute("data-mode") === "dark" ? "light" : "dark"; document.documentElement.setAttribute("data-mode", m); try { localStorage.setItem("bb-mode", m); } catch (e) {} },
+  filter: function (d) { S.ui.filter = d.v; render(); },
+  logf: function (d) { S.ui.logFilter = d.v; render(); },
+  backupall: function () { S.items.forEach(function (it) { if (!it.held && !it.pending && !it.paused && it.agent !== "laptop") { Object.keys(it.copies).forEach(function (k) { it.copies[k] = nowHM(); }); } }); logit("node-lxc", "Backup", "Backed up every item that is ready. Held, paused and offline items were left alone."); toast("Backed up everything that is ready. Held and paused items were left alone."); render(); },
+  backup: function (d) { var it = item(d.id); if (it.held || it.paused || it.pending) { toast(it.name + " can’t back up until you answer the alert above."); return; } if (agent(it.agent) && !agent(it.agent).online) { toast("Laptop is offline. It will back up when it wakes up."); return; } Object.keys(it.copies).forEach(function (k) { it.copies[k] = nowHM(); }); logit(it.agent, "Backup", it.name + " backed up, confirmed by " + names(Object.keys(it.copies)) + "."); toast(it.name + " backed up and verified on " + names(Object.keys(it.copies)) + "."); render(); },
+  verify: function (d) { var it = item(d.id); it.test = "just now"; logit(it.agent, "Restore test", it.name + " restore test passed: copy fetched, hash matched, checks passed. Nothing live was touched.", "restore"); toast(it.name + " restore test passed."); render(); },
+  testall: function () { S.items.forEach(function (it) { if (it.test === "never" && !it.pending && !(agent(it.agent) && !agent(it.agent).online)) it.test = "just now"; }); logit("desktop", "Restore test", "Restore test passed for every item that was reachable.", "restore"); toast("Restore tests passed. KeePassXC is offline and was skipped."); render(); },
+  undelete: function (d) { var it = item(d.id); it.pending = false; it.sub = "Set"; logit("desktop", "Restore", it.name + " undeleted. Friends cancelled the delete.", "restore"); toast(it.name + " is back. Friends cancelled the delete."); render(); },
+  pin: function (d) { var it = item(d.id); if (it.pin && !confirm2("Replace the existing pin?")) return; it.pin = { days: 0, note: "Pinned today", size: it.size }; if (it.pending) { it.pending = false; it.sub = "Set · pinned"; } logit("desktop", "Backup", "Pinned the current " + it.name + " copy on " + names(it.peers) + "."); toast("Pinned. " + it.name + " is frozen on " + names(it.peers) + "."); render(); },
+  unpin: function (d) { var it = item(d.id); it.pin = null; logit("desktop", "Backup", "Unpinned " + it.name + ". Friends deleted the pinned copy."); toast("Unpinned. Friends deleted the frozen copy of " + it.name + "."); render(); },
+  keeppin: function (d) { var it = item(d.id); it.pin.days = 0; toast("Pin kept. We will remind you again in " + S.set.pinRemind + " days."); render(); },
+  heldkeep: function (d) { var it = item(d.id); it.held = null; it.sub = "Set"; it.next = "14:50"; logit("desktop", "Alert", it.name + ": kept every copy. Deletes are cancelled."); toast("Kept. Friends still hold every file."); render(); },
+  heldgo: function (d) { var it = item(d.id); it.held = null; it.pending = true; it.sub = "Set · pending delete"; logit("desktop", "Delete", it.name + ": confirmed. Friends remove the deleted files in 6 hours."); toast("Started the 6-hour countdown. You can undelete until it ends."); render(); },
+  pausedok: function (d) { var it = item(d.id); it.paused = null; it.sub = "Set"; it.size = "1.9 GB"; logit("desktop", "Backup", it.name + " resumed and backed up at the new size."); toast("Resumed."); render(); },
+  pausedfix: function (d) { var it = item(d.id); it.paused = null; it.sub = "Set"; logit("desktop", "Backup", it.name + ": excluded ~/Pictures/Videos/ and resumed."); toast("Excluded the Videos folder and resumed."); render(); },
+  skipallow: function (d) { var it = item(d.id), s = it.skipped.splice(+d.i, 1)[0]; if (!it.skipped.length) { it.skipped = null; it.sub = "Set"; } logit("desktop", "Backup", it.name + ": will back up " + s.path + " from now on."); toast("Allowed. " + s.path + " goes in next run."); render(); },
+  skipexcl: function (d) { var it = item(d.id), s = it.skipped.splice(+d.i, 1)[0]; if (!it.skipped.length) { it.skipped = null; it.sub = "Set"; } logit("desktop", "Backup", it.name + ": excluded " + s.path + " forever."); toast("Excluded forever. You will not be asked again."); render(); },
+  skipraise: function () { S.set.fileMax = 250; toast("Per-file limit raised to 250 MB. 212 MB file will go in next run."); var it = item("documents"); it.skipped = it.skipped.filter(function (s) { return s.size.indexOf("GB") > -1; }); render(); },
+  preview: function (d) { S.ui.prev = S.ui.prev === d.id ? null : d.id; render(); },
+  torestore: function (d) { S.ui.restore = { item: d.id, copy: "current", mode: "place", dry: false, run: null }; go("restore"); },
+  restorepin: function (d) { S.ui.restore = { item: d.id, copy: "pinned", mode: "place", dry: false, run: null }; go("restore"); },
+  rpick: function (d, el) { var it = item(el.value); S.ui.restore = { item: it.id, copy: "current", mode: it.plugin === "KeePassXC" ? "extract" : "place", dry: false, run: null }; render(); },
+  rcopy: function (d) { S.ui.restore.copy = d.v; S.ui.restore.run = null; render(); },
+  rmode: function (d) { S.ui.restore.mode = d.v; S.ui.restore.run = null; render(); },
+  rdry: function (d, el) { S.ui.restore.dry = el.checked; S.ui.restore.run = null; render(); },
+  rrun: function () {
+    var r = S.ui.restore, it = item(r.item); if (r.run && r.run.running) return;
+    var labels = planSteps(it, r), run = { running: true, steps: labels.map(function (t) { return { t: t, c: "" }; }), done: null }; r.run = run; var i = 0;
+    var step = function () {
+      if (i > 0) run.steps[i - 1].c = "done"; if (i >= run.steps.length) { run.running = false; finish(); render(); return; }
+      run.steps[i].c = "run"; i++; render(); setTimeout(step, 520);
+    };
+    var finish = function () {
+      if (r.dry) { it.test = "just now"; run.done = { title: "Restore test passed.", txt: "The copy decrypted, its hash matched and every check passed. Nothing live was touched." }; logit(it.agent, "Restore test", it.name + " dry-run restore passed.", "restore"); }
+      else if (r.mode === "place") { it.test = "just now"; if (r.copy === "deleted") { it.pending = false; } run.done = { title: it.name + " restored and healthy.", txt: "Previous data was moved aside to " + (it.plugin === "Vaultwarden" ? "/var/lib/vaultwarden.bb-aside-" : "…bb-aside-") + "1797741358. Delete it once you are happy. Nothing was deleted." }; logit(it.agent, "Restore", it.name + " restored from the " + r.copy + " copy. Health check passed.", "restore"); }
+      else { run.done = { title: "Extracted.", txt: "Files are in ~/restored/" + it.id + ". The live " + it.name + " was not touched." }; logit(it.agent, "Restore", it.name + " extracted to ~/restored/" + it.id + ".", "restore"); }
+    };
+    step();
+  },
+  newticket: function () { S.ui.ticket = "bbinv1-" + Math.random().toString(36).slice(2, 10) + "-" + Math.random().toString(36).slice(2, 14) + "-" + Math.random().toString(36).slice(2, 14) + "-e41b7f20"; render(); },
+  copyticket: function () { try { navigator.clipboard.writeText(S.ui.ticket).then(function () { toast("Ticket copied."); }, function () { toast("Copy was blocked here. Select the ticket and copy it."); }); } catch (e) { toast("Copy was blocked here. Select the ticket and copy it."); } },
+  join: function () { var t = (S.ui.jt || "").trim(); if (!t) { S.ui.join = { ok: false, title: "Paste a ticket first.", txt: "It starts with bbinv1-." }; } else if (t.indexOf("bbinv1-") !== 0) { S.ui.join = { ok: false, title: "That is not an invite ticket.", txt: "Tickets start with bbinv1-. Ask your friend for a new one." }; } else { S.ui.join = { ok: true, title: "Joined Homelab buddies.", txt: "You are now one of 5 members. You will start holding encrypted copies for them, up to the space they set. Add your own items next." }; logit("node-lxc", "Group", "You joined a group with a ticket."); } render(); },
+  enroll: function () { S.ui.enroll = { ticket: "bbenr1-" + Math.random().toString(36).slice(2, 10) + "-" + Math.random().toString(36).slice(2, 12) + "-" + Math.random().toString(36).slice(2, 12), state: "wait" }; render(); setTimeout(function () { if (S.ui.enroll && S.ui.enroll.state === "wait") { S.ui.enroll.state = "ok"; S.agents.push({ id: "new-lxc", name: "new-lxc", where: "LXC · 192.168.1.31", roles: "agent", plugin: "none yet", ver: "0.1.0", seen: "now", online: true }); logit("new-lxc", "Group", "new-lxc enrolled as an agent.", "group"); if (route() === "agents") render(); } }, 3200); },
+  phrase: function () { S.ui.showPhrase = !S.ui.showPhrase; render(); },
+  phraseok: function () { S.ui.rec = true; toast("Marked as written down."); render(); },
+  recover: function () {
+    var words = ($("#rw").value || "").trim().split(/\s+/).filter(Boolean), t = ($("#rt").value || "").trim();
+    if (words.length !== 24) { S.ui.recov = { steps: [{ t: "Enter all 24 words. You gave " + words.length + ".", c: "fail" }] }; render(); return; }
+    if (t.indexOf("bbinv1-") !== 0) { S.ui.recov = { steps: [{ t: "A friend’s invite ticket is needed to find your first peer. It starts with bbinv1-.", c: "fail" }] }; render(); return; }
+    var labels = ["Derive your encryption key and node identity from the phrase", "Reconnect as node e41b…7f20 (same as before, no re-invite)", "Contact Ana, Dev, Marek and Joss. Joss is offline", "Find your copies by placement and by asking each friend what they hold for you", "Found 7 items. Every one has at least one verified copy"];
+    var rc = { steps: labels.map(function (x) { return { t: x, c: "" }; }), done: null }; S.ui.recov = rc; var i = 0;
+    var step = function () { if (i > 0) rc.steps[i - 1].c = "done"; if (i >= rc.steps.length) { rc.done = { title: "Recovered. Nothing was restored yet.", txt: "Pick an item under Restore to bring it back. KeePassXC has one copy, on Dev." }; render(); return; } rc.steps[i].c = "run"; i++; render(); setTimeout(step, 600); };
+    step();
+  },
+  addplug: function (d) { S.ui.add.plugin = d.v; S.ui.add.prev = false; render(); },
+  addprev: function () { S.ui.add.prev = true; render(); },
+  addcreate: function () {
+    var a = S.ui.add, nm = a.name || ({ vaultwarden: "Vaultwarden", forgejo: "Forgejo", gitea: "Gitea", keepassxc: "KeePassXC", onepassword: "1Password", files: "New set" }[a.plugin]);
+    var id = nm.toLowerCase().replace(/[^a-z0-9]+/g, "-"); if (item(id)) id += "-2";
+    S.items.push({ id: id, name: nm, kind: a.plugin === "files" ? "set" : "app", plugin: a.plugin === "files" ? "Loose files" : nm, agent: a.agent, sub: a.plugin === "files" ? "Set" : "New item", peers: ["ana", "dev"], copies: { ana: nowHM(), dev: nowHM() }, size: "5 MB", sched: S.set.sched, test: "never", next: "in 1 h", pin: null });
+    logit(a.agent, "Backup", nm + " added and backed up for the first time."); S.ui.add.name = ""; S.ui.add.prev = false; toast(nm + " added and backed up to Ana and Dev."); go("item-" + id);
+  }
+};
+function confirm2() { return true; }
+document.addEventListener("click", function (e) {
+  var el = e.target.closest("[data-act]"); if (!el || el.tagName === "SELECT" || (el.tagName === "INPUT")) return;
+  e.preventDefault(); A[el.dataset.act] && A[el.dataset.act](el.dataset, el);
+});
+document.addEventListener("change", function (e) {
+  var el = e.target;
+  if (el.dataset && el.dataset.act && (el.tagName === "SELECT" || el.tagName === "INPUT")) { A[el.dataset.act](el.dataset, el); return; }
+  if (el.dataset && el.dataset.set) { var k = el.dataset.set; S.set[k] = el.type === "number" ? +el.value : el.value; toast("Saved. Applies to the next run."); }
+  if (el.dataset && el.dataset.bind === "agent") S.ui.add.agent = el.value;
+});
+document.addEventListener("input", function (e) {
+  var el = e.target; if (!el.dataset || !el.dataset.bind) return; var k = el.dataset.bind;
+  if (k === "jt") S.ui.jt = el.value; else if (k === "rw" || k === "rt") S.ui[k] = el.value; else S.ui.add[k] = el.value;
+});
+render(); tick();
+</script>
+</body>
+</html>

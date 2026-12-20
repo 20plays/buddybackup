@@ -1,0 +1,28 @@
+# Built-in plugin: KeePassXC (and any KeePass-compatible .kdbx database).
+# Point it at the folder that holds your .kdbx files. No password is needed or used:
+# the file is already encrypted; bb copies it once it has stopped changing, checks its
+# header, and encrypts it again for your friends.
+
+[plugin]
+name = "keepassxc"
+version = 1
+description = "KeePassXC databases (.kdbx) in a folder; copied once fully written, header checked"
+
+[source]
+data_dir = "/home/user/Passwords"
+# A key file kept beside the database is included too (an encrypted backup, so this is safe).
+include = ["*.kdbx", "*.keyx", "*.key"]
+# KeePassXC's own temp, lock and backup files.
+exclude = ["*.lock", ".*.lock", "*.kdbx.*", "*.old.kdbx", "*.tmp"]
+
+[verify]
+# A .kdbx file always starts with these bytes. A half-written or damaged file is refused
+# rather than replacing the last good backup.
+magic = [{ glob = "*.kdbx", hex = "03d9a29a" }]
+# A file changed in the last 2 seconds is still being saved: wait for it, or retry next run.
+settle_secs = 2
+
+[restore]
+extract_only = true
+# Restores never touch the live file. Use `--to <folder>` and open the copy in KeePassXC.
+note = "Restored into the folder you chose; open it in KeePassXC to check it, then move it where you want it. The live file was not touched."

@@ -1,0 +1,82 @@
+# Built-in plugin: Gitea, using its own `gitea dump` (database, app.ini, repositories, LFS).
+# Copy this file, adjust the paths and the user for your install, and pass it as the plugin:
+#   bb agent add-item gitea --plugin ./gitea.toml
+# For a Docker or LXC install use the agent's --target (docker:<name> / lxc:<name>).
+
+[plugin]
+name = "gitea"
+version = 1
+description = "Gitea via `gitea dump` (database, settings, issues and PRs; git repositories as latest-commit-per-branch or in full)"
+
+[source]
+# Where a restore puts the dump file.
+data_dir = "/var/lib/gitea/restore"
+# $BB_STAGE is a scratch folder bb makes for the dump. Run as the user Gitea runs as.
+dump = "su -s /bin/sh git -c 'gitea dump --config /etc/gitea/app.ini --type zip --skip-log --file \"$BB_STAGE/gitea-dump.zip\"'"
+# The same without the repositories (they are handled by repos_mode below).
+dump_no_repos = "su -s /bin/sh git -c 'gitea dump --config /etc/gitea/app.ini --type zip --skip-log --skip-repository --file \"$BB_STAGE/gitea-dump.zip\"'"
+# Git repositories: "tips" (default) backs up the latest commit of every branch and tag, no history;
+# "full" backs up everything. Override per item: --repos tips|full. Needs `git` where the app lives.
+repos_mode = "tips"
+repos_dir = "/var/lib/gitea/data/gitea-repositories"
+# In full mode, repositories over this size fall back to tips (with a warning).
+repos_cap_mb = 1024
+
+# Recorded in each backup; a restore refuses to put a newer app's data under an older app.
+version_cmd = "gitea --version"
+
+[verify]
+required = ["gitea-dump.zip"]
+# A zip file starts with "PK".
+magic = [{ glob = "*.zip", hex = "504b0304" }]
+
+[restore]
+stop = "systemctl stop gitea"
+start = "systemctl start gitea"
+health = "curl -fsS http://127.0.0.1:3000/api/healthz"
+
+# Runs after the files are back, before the service starts. $BB_DATA_DIR is the restored folder.
+# Edit the four paths below if your install differs; the database settings are read from app.ini.
+load = '''
+set -e
+APP=gitea
+CONF=/etc/gitea/app.ini
+RUN_USER=git
+DATA=/var/lib/gitea/data
+REPOS=/var/lib/gitea/data/gitea-repositories
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+ts=$(date +%s)
+aside() { if [ -e "$1" ]; then mv "$1" "$1.bb-aside-$ts"; fi; }
+unzip -q "$BB_DATA_DIR/gitea-dump.zip" -d "$W"
+# data (attachments, avatars, LFS, sessions): the old folder is moved aside, never deleted
+if [ -d "$W/data" ]; then aside "$DATA"; mkdir -p "$DATA"; cp -a "$W/data/." "$DATA/"; fi
+# git repositories: whole ones from a full dump, or the branch tips that were backed up
+if [ -d "$W/repos" ]; then aside "$REPOS"; mkdir -p "$REPOS"; cp -a "$W/repos/." "$REPOS/"; fi
+set -- "$BB_DATA_DIR"/repos-tips/*/*.git.tar
+if [ -f "$1" ]; then
+  aside "$REPOS"
+  for t in "$@"; do
+    rel=${t#"$BB_DATA_DIR/repos-tips/"}; rel=${rel%.tar}
+    mkdir -p "$REPOS/$rel"; tar -xf "$t" -C "$REPOS/$rel"
+  done
+fi
+# settings: install app.ini only if there is none; otherwise leave yours and keep the old one beside it
+if [ -f "$W/app.ini" ]; then
+  if [ -f "$CONF" ]; then cp "$W/app.ini" "$CONF.from-backup"; else mkdir -p "$(dirname "$CONF")"; cp "$W/app.ini" "$CONF"; fi
+fi
+# database, using the settings in app.ini
+INI="$CONF"; [ -f "$INI" ] || INI="$W/app.ini"
+get() { awk -F' *= *' -v k="$1" '/^\[/{s=$0} s=="[database]" && $1==k {print $2; exit}' "$INI" | tr -d '\r'; }
+DBT=$(get DB_TYPE); NAME=$(get NAME); DBU=$(get USER); PASS=$(get PASSWD)
+SQL=$(ls "$W"/*-db.sql | head -1)
+case "$DBT" in
+  sqlite3) P=$(get PATH); aside "$P"; mkdir -p "$(dirname "$P")"; sqlite3 "$P" < "$SQL" ;;
+  mysql) mysql -u"$DBU" ${PASS:+-p"$PASS"} "$NAME" < "$SQL" ;;
+  postgres) PGPASSWORD="$PASS" psql -q -U "$DBU" -d "$NAME" -f "$SQL" ;;
+  *) echo "unknown database type '$DBT' in app.ini" >&2; exit 1 ;;
+esac
+if id "$RUN_USER" >/dev/null 2>&1; then chown -R "$RUN_USER": "$DATA" "$REPOS" 2>/dev/null || true; fi
+su -s /bin/sh "$RUN_USER" -c "$APP admin regenerate hooks --config $CONF" >/dev/null 2>&1 || true
+'''
+
+note = "The dump was placed in the data folder but not loaded (a restore into a folder never touches the live server). A normal restore without --to does it all for you. By hand: stop gitea, unzip gitea-dump.zip, put data/ and the repositories (repos/, or each repos-tips/<owner>/<repo>.git.tar untarred into its repository folder) back, load the .sql file into your database, start gitea."

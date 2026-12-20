@@ -1,0 +1,27 @@
+# Built-in plugin: Vaultwarden with a MySQL/MariaDB database (mysqldump) plus the data folder.
+
+[plugin]
+name = "vaultwarden-mysql"
+version = 1
+description = "Vaultwarden (MySQL/MariaDB): mysqldump plus rsa keys, attachments, sends, config"
+
+[source]
+data_dir = "/var/lib/vaultwarden"
+include = ["rsa_key*", "attachments/**", "sends/**", "config.json"]
+exclude = ["icon_cache/**", "tmp/**"]
+dump = "mysqldump --single-transaction vaultwarden > \"$BB_STAGE/vaultwarden.sql\""
+version_cmd = "vaultwarden --version"
+
+[verify]
+required = ["vaultwarden.sql"]
+
+[restore]
+stop = "systemctl stop vaultwarden"
+start = "systemctl start vaultwarden"
+health = "curl -fsS http://127.0.0.1:8000/alive"
+load = '''
+set -e
+mysql -e 'CREATE DATABASE IF NOT EXISTS vaultwarden'
+mysql vaultwarden < "$BB_DATA_DIR/vaultwarden.sql"
+'''
+note = "The files are back. Load the database with: mysql vaultwarden < vaultwarden.sql (from the data folder), then start Vaultwarden."

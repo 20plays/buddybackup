@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# A desktop (controller + node) and a "container" that runs an app: the container is set up with
+# the one command the controller page makes, then managed from the page. Loopback only.
+set -euo pipefail
+BB="${BB:-$(dirname "$0")/../target/debug/bb}"
+T="$(mktemp -d -t bb-ctr.XXXXXX)"
+PIDS=""
+trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
+pass() { echo "  ok: $*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+export BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2
+wait_for() { for i in $(seq 1 60); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
+D="$T/desk"; C="$T/ctr"
+mkdir -p "$T/h1" "$T/h2" "$T/h3"
+
+echo "== desktop: one command"
+HOME="$T/h1" "$BB" --home "$D" setup --name desk > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup"; }
+(HOME="$T/h1" "$BB" --home "$D" run > "$T/d.log" 2>&1 & echo $! > "$T/d.pid"); PIDS="$PIDS $(cat "$T/d.pid")"
+wait_for "$T/d.log" "listening on" || fail "desktop did not start"
+(HOME="$T/h1" "$BB" --home "$D" ui --port 47881 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
+wait_for "$T/ui.log" "http://127" || fail "ui did not start"
+TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.0.0.1:47881
+get() { curl -s -H "x-bb-token: $TOK" "$U$1"; }
+post() { curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d "$1" $U/api/do; }
+jtext() { python3 -c 'import json,sys; print(json.load(sys.stdin).get("text") or json.load(sys.stdin))' 2>/dev/null; }
+get /api/overview | grep -q '"have_key":true' && pass "page knows the public key" || fail "have_key"
+
+echo "== the page makes the container command"
+CMDJ="$(post '{"op":"machine-command","machine":"this computer"}')"
+CMD="$(printf '%s' "$CMDJ" | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])')"
+case "$CMD" in "curl -fsSL "*"install.sh | sh -s -- connect --key age1pq1"*" --node bbenr1-"*) pass "command has the key and a one-time code";; *) echo "$CMDJ"; fail "bad command";; esac
+KEY="$(echo "$CMD" | sed -n 's/.*--key \([^ ]*\) .*/\1/p')"; CODE="$(echo "$CMD" | sed -n 's/.*--node \([^ ]*\).*/\1/p')"
+post '{"op":"machine-command","machine":"this computer","arg":"not-a-key"}' | grep -qi "public key" && pass "a wrong key is refused" || fail "bad key accepted"
+
+echo "== inside the container: run that command"
+ADDR="$(cat "$D/local-addr")"
+# the one-line installer, served from a local folder instead of GitHub
+case "$(uname -m)" in aarch64|arm64) A=aarch64;; *) A=x86_64;; esac
+REL="$T/rel/latest/download"; mkdir -p "$REL"; cp "$BB" "$REL/bb-$A-linux"; (cd "$REL" && sha256sum "bb-$A-linux" > "bb-$A-linux.sha256")
+HOME="$T/h2" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" --home "$C" connect --key "$KEY" --node "$CODE" --addr "$ADDR" > "$T/conn.out" 2>&1 || { cat "$T/conn.out"; fail "install + connect"; }
+[ -x "$T/h2/.local/bin/bb" ] && pass "installer put bb in place and checked its checksum" || fail "bb not installed"
+echo "garbage" > "$REL/bb-$A-linux"; HOME="$T/h3" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" > "$T/bad.out" 2>&1 && fail "installer accepted a bad download" || grep -q "checksum mismatch" "$T/bad.out" && pass "a corrupted download is refused"
+TICKET="$(grep -o 'bbenr1-[A-Za-z0-9_-]*' "$T/conn.out" | tail -1)"
+[ -n "$TICKET" ] && pass "it printed a code to paste back" || fail "no ticket printed"
+grep -q "BB_NO_SERVICE" "$T/conn.out" && pass "background service step reported" || fail "service step"
+HOME="$T/h2" "$T/h2/.local/bin/bb" --home "$C" connect --key "$KEY" > "$T/conn2.out" 2>&1 && pass "running it again is harmless" || { cat "$T/conn2.out"; fail "second connect"; }
+(HOME="$T/h2" "$BB" --home "$C" run > "$T/c.log" 2>&1 & echo $! > "$T/c.pid"); PIDS="$PIDS $(cat "$T/c.pid")"
+wait_for "$T/c.log" "listening on" || fail "container agent did not start"
+CADDR="$(cat "$C/local-addr")"
+
+echo "== back on the page"
+post "{\"op\":\"enroll\",\"ticket\":\"$TICKET\",\"name\":\"vault\",\"addr\":\"$CADDR\"}" | grep -q Enrolled && pass "container added" || fail "enroll"
+echo "secret data" > "$T/h2/vaultdata.txt"; mkdir -p "$T/vw"; sqlite3 "$T/vw/db.sqlite3" "CREATE TABLE c(n); INSERT INTO c VALUES (1);"; echo "k" > "$T/vw/rsa_key.pem"
+post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\"}" | grep -q Added && pass "app protected from the page" || fail "add item"
+R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
+rm -rf "$T/vw"
+R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"this computer","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "restored" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }
+echo ALL PASSED

@@ -1,0 +1,33 @@
+# Built-in plugin: Vaultwarden (SQLite backend).
+# `data_dir` is the Vaultwarden DATA_FOLDER. Override at run time with --data-dir.
+
+[plugin]
+name = "vaultwarden"
+version = 1
+description = "Vaultwarden data folder (SQLite): database, RSA keys, attachments, sends, config"
+
+[source]
+data_dir = "/var/lib/vaultwarden"
+
+# Databases are backed up with SQLite's online backup API, never by copying the live file.
+sqlite = ["db.sqlite3"]
+
+# Everything else that matters, as globs relative to data_dir.
+include = ["rsa_key*", "attachments/**", "sends/**", "config.json"]
+
+# Regenerable data that is not worth backing up.
+exclude = ["icon_cache/**", "tmp/**"]
+
+# Recorded in each backup; a restore refuses to put a newer app's data under an older app.
+version_cmd = "vaultwarden --version"
+
+[verify]
+# Files that must exist, or the snapshot is rejected.
+required = ["db.sqlite3"]
+
+[restore]
+# Run through `sh -c`. Adjust for your install (Docker, OpenRC, ...).
+stop = "systemctl stop vaultwarden"
+start = "systemctl start vaultwarden"
+# Optional: must exit 0 after start for the restore to count as done. Retried for ~30s.
+health = "curl -fsS http://127.0.0.1:8000/alive"

@@ -1,0 +1,33 @@
+# Built-in plugin: Vaultwarden with a PostgreSQL database.
+# The database is dumped with pg_dump; the data folder (keys, attachments, sends, config) as usual.
+# Adjust the connection details; for a database in another container use --target.
+
+[plugin]
+name = "vaultwarden-postgres"
+version = 1
+description = "Vaultwarden (PostgreSQL): pg_dump plus rsa keys, attachments, sends, config"
+
+[source]
+data_dir = "/var/lib/vaultwarden"
+include = ["rsa_key*", "attachments/**", "sends/**", "config.json"]
+exclude = ["icon_cache/**", "tmp/**"]
+# Runs where the app lives. $BB_STAGE is a scratch folder for the dump.
+dump = "pg_dump --format=custom --file \"$BB_STAGE/vaultwarden.pgdump\" vaultwarden"
+version_cmd = "vaultwarden --version"
+
+[verify]
+required = ["vaultwarden.pgdump"]
+# A custom-format pg_dump starts with "PGDMP".
+magic = [{ glob = "*.pgdump", hex = "5047444d50" }]
+
+[restore]
+stop = "systemctl stop vaultwarden"
+start = "systemctl start vaultwarden"
+health = "curl -fsS http://127.0.0.1:8000/alive"
+# Needs the database server running and permission to create/restore it (run as a user that can).
+load = '''
+set -e
+psql -lqt | cut -d'|' -f1 | grep -qw vaultwarden || createdb vaultwarden
+pg_restore --clean --if-exists --no-owner --dbname vaultwarden "$BB_DATA_DIR/vaultwarden.pgdump"
+'''
+note = "The files are back. Load the database with: pg_restore --clean --if-exists --dbname vaultwarden vaultwarden.pgdump (from the data folder), then start Vaultwarden."
