@@ -257,6 +257,7 @@ buddybackup is never given access to your servers. Each of these has an automate
 - [ ] M2: agent and controller on two real machines (`docs/TESTING-M2.md`).
 - [ ] M3: a node with real friends, over the internet (`docs/TESTING-M3.md`).
 - [x] ~~Adding a container is one pasted command (`bb connect`, made by the controller page) plus one pasted code back; as root it installs a system service (no linger). Tested end to end on loopback (`tests/e2e-container.sh`); the real LXC and systemd boot are yours (`docs/TESTING-M4.md` 0b).~~
+- [x] ~~Published on GitHub (20plays/buddybackup) with one-line install (`install.sh`: downloads the release binary, checks its checksum, runs `bb setup` or `bb connect`), CI, and release builds for x86_64 and aarch64. The real x86_64 install from GitHub was run end to end; the aarch64 binary is built but not run.~~
 - [ ] M4: `--target lxc:` / `docker:` against a real container; the Forgejo and Gitea dumps against the real apps; KeePassXC on a desktop; 1Password export folder; recovery on a spare machine; updating real machines; the UI (`docs/TESTING-M4.md`).
 
 ## Open decisions
