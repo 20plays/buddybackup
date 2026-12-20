@@ -85,7 +85,7 @@ cmp -s "$T/agent-bin/bb" "$BB0" || fail "agent binary is not the original after 
 pass "rollback restored the previous binary and restarted"
 
 # --- the same thing from the controller's web UI ---------------------------------------
-"$CTL" --home "$CH" ui --port 47850 > "$T/ui.log" 2>&1 & PIDS="$PIDS $!"
+BB_RELEASE_API=file:///nonexistent "$CTL" --home "$CH" ui --port 47850 > "$T/ui.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 1 30); do grep -q "Controller UI" "$T/ui.log" 2>/dev/null && break; sleep 0.2; done
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"
 [ -n "$TOK" ] || fail "ui did not print its link"
@@ -108,4 +108,22 @@ echo "$R" | grep -q "0.9.0, back up" && pass "UI pushed the update and confirmed
 "$CTL" --home "$CH" ctl versions | grep "^app" | grep -q "0.9.0" || fail "app not updated"
 R="$(curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d '{"op":"rollback","machine":"app"}' $U/api/do)"
 echo "$R" | grep -q "went back" && pass "UI roll back works" || { echo "$R"; fail "ui rollback"; }
+
+# --- update from a published release (GitHub), no file given --------------------------
+ARCH="$(uname -m)"; REL="$T/release"; mkdir -p "$REL/download/v0.9.5"
+cp "$BB0" "$REL/download/v0.9.5/bb-$ARCH-linux"; perl -0pi -e 's/\@\@bbver:0\.1\.0/\@\@bbver:0.9.5/' "$REL/download/v0.9.5/bb-$ARCH-linux"
+(cd "$REL/download/v0.9.5" && sha256sum "bb-$ARCH-linux" > "bb-$ARCH-linux.sha256")
+echo '{"tag_name":"v0.9.5"}' > "$REL/latest.json"
+BB_RELEASE_API="file://$REL/latest.json" BB_RELEASE_URL="file://$REL" BB_UPDATE_ANY_TARGET=1 "$CTL" --home "$CH" ui --port 47851 > "$T/ui2.log" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 1 30); do grep -q "Controller UI" "$T/ui2.log" 2>/dev/null && break; sleep 0.2; done
+TOK2="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui2.log" | head -1)"; U2=http://127.0.0.1:47851
+post2() { curl -s -H "x-bb-token: $TOK2" -H 'content-type: application/json' -d "$1" $U2/api/do; }
+sleep 1
+curl -s -H "x-bb-token: $TOK2" $U2/api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["controller"]["latest"]=="0.9.5", d["controller"]; assert all(m["relation"]=="behind" for m in d["machines"] if "info" in m), [m.get("relation") for m in d["machines"]]' && pass "the page knows the newest release and marks every machine behind it" || fail "latest not known"
+post2 '{"op":"check"}' | grep -q "app: would go 0.1.0 -> 0.9.5" && pass "check reads the release, not the controller's own version" || fail "check"
+cmp -s "$T/agent-bin/bb" "$BB0" || fail "check changed something"
+R="$(post2 '{"op":"update-all"}')"
+echo "$R" | grep -q "app: .*0.9.5" && echo "$R" | grep -q "node: .*0.9.5" && pass "update-all downloaded the release, checked it and updated agent then node" || { echo "$R"; fail "release update"; }
+"$CTL" --home "$CH" ctl versions | grep -c "0.9.5" | grep -q "^2$" && pass "everything is on the release version" || fail "versions after release update"
+post2 '{"op":"update-all"}' | grep -q "up to date" && pass "and a second run says up to date" || fail "not idempotent"
 echo "ALL PASSED"

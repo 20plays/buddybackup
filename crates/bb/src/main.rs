@@ -120,15 +120,16 @@ enum Cmd {
     /// Keep `bb run` going in the background and start it at login.
     #[command(subcommand)]
     Service(ServiceCmd),
-    /// One-step setup of this computer: keys, storage for friends, background service. Run again any time.
-    Setup {
-        /// Your friend's invite (from `bb ctl invite` / `bb node invite`), to join their group.
-        #[arg(long)]
-        invite: Option<String>,
+    /// Set up this desktop: background service, app-menu entry, and the control page.
+    /// Connecting it to your server happens in the page.
+    Setup,
+    /// Set up this computer as your always-on server: makes your keys, stores backups (yours and
+    /// your friends'), starts at boot, and prints the code that connects your desktop.
+    Server {
         /// The name friends see for you (default: this computer's name).
         #[arg(long)]
         name: Option<String>,
-        /// Where friends' encrypted copies are kept (default: inside the bb folder).
+        /// Where backups are kept (default: inside the bb folder).
         #[arg(long)]
         store: Option<PathBuf>,
     },
@@ -513,7 +514,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Connect { key, node, addr } => service::connect(&Home::resolve(cli.home)?, key, node, addr),
-        Cmd::Setup { invite, name, store } => service::setup(&Home::resolve(cli.home)?, name, invite, store),
+        Cmd::Setup => service::setup(&Home::resolve(cli.home)?),
+        Cmd::Server { name, store } => service::server(&Home::resolve(cli.home)?, name, store),
         Cmd::Open => service::open_ui(&Home::resolve(cli.home)?),
         Cmd::Ui { port } => rt()?.block_on(ui::serve(Home::resolve(cli.home)?, port)),
         Cmd::Recover { phrase, phrase_file, ticket, store, name, addr } => recover(Home::resolve(cli.home)?, phrase, phrase_file, ticket, store, name, addr),
@@ -557,10 +559,7 @@ fn rt() -> Result<tokio::runtime::Runtime> {
 
 fn run(home: Home) -> Result<()> {
     let cfg = home.config()?;
-    anyhow::ensure!(
-        !cfg.roles.is_empty(),
-        "no roles enabled here. Run `bb agent init` or `bb node init` first"
-    );
+    let _ = cfg; // with no role yet, `bb run` waits until the desktop is connected to a server
     update::on_start(&home);
     rt()?.block_on(net::run(home))
 }

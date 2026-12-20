@@ -93,6 +93,12 @@ pub enum OwnerReq {
     Invite,
     /// A ticket a friend can use to recover after losing everything.
     RecoveryTicket,
+    /// The 24 recovery words, kept here until the owner confirms they wrote them down.
+    Phrase,
+    /// The owner wrote the words down: delete them from this server.
+    PhraseDone,
+    /// Join a friend's group with their invite (done by this node, so it can live on the server).
+    Join { invite: String, name: String, addr: Option<String> },
     /// A one-time ticket so one of the owner's own machines (an agent in a container) can use this node.
     MachineTicket,
     /// Remove a friend from the group (creator only).
@@ -638,7 +644,7 @@ pub async fn owner_local(node: &Node, req: OwnerReq, body: Option<&Path>, out: &
     if let Caller::Agent(id) = &caller {
         // A linked agent may only touch what it put here itself, and can't administer the node.
         let item = match &req {
-            OwnerReq::Invite | OwnerReq::RecoveryTicket | OwnerReq::MachineTicket | OwnerReq::Remove { .. } => bail!("only your controller can do that, not an agent"),
+            OwnerReq::Invite | OwnerReq::RecoveryTicket | OwnerReq::MachineTicket | OwnerReq::Phrase | OwnerReq::PhraseDone | OwnerReq::Join { .. } | OwnerReq::Remove { .. } => bail!("only your controller can do that, not an agent"),
             OwnerReq::Put { item, .. } | OwnerReq::Get { item, .. } | OwnerReq::GetPlain { item, .. } | OwnerReq::Pin { item, .. } | OwnerReq::Unpin { item } | OwnerReq::Delete { item } | OwnerReq::Undelete { item } => Some(item.clone()),
             OwnerReq::Status | OwnerReq::Sync => None,
         };
@@ -704,6 +710,12 @@ async fn owner_local_inner(node: &Node, req: OwnerReq, body: Option<&Path>, out:
         }
         OwnerReq::Status => OwnerResp::Status(node.sync().await?),
         OwnerReq::Invite => OwnerResp::Ok { note: make_invite(&node.home)? },
+        OwnerReq::Phrase => OwnerResp::Ok { note: std::fs::read_to_string(node.home.0.join("recovery-phrase.txt")).map(|t| t.trim().to_string()).unwrap_or_default() },
+        OwnerReq::PhraseDone => {
+            let _ = std::fs::remove_file(node.home.0.join("recovery-phrase.txt"));
+            OwnerResp::Ok { note: String::new() }
+        }
+        OwnerReq::Join { invite, name, addr } => OwnerResp::Ok { note: join(&node.home, &invite, &name, addr.filter(|a| !a.is_empty())).await? },
         OwnerReq::RecoveryTicket => OwnerResp::Ok { note: make_recovery_ticket(&node.home)? },
         OwnerReq::MachineTicket => OwnerResp::Ok { note: crate::net::make_ticket(&node.home)? },
         OwnerReq::Remove { name } => OwnerResp::Ok { note: remove_member(node, &name).await? },

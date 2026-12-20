@@ -413,6 +413,81 @@ pub fn own_binary() -> Result<PathBuf> {
     Ok(PathBuf::from(std::env::current_exe()?.to_string_lossy().trim_end_matches(" (deleted)").to_string()))
 }
 
+// ---- finding and fetching releases from GitHub ----------------------------------------
+
+static LATEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn release_api() -> String {
+    std::env::var("BB_RELEASE_API").unwrap_or_else(|_| "https://api.github.com/repos/20plays/buddybackup/releases/latest".into())
+}
+
+fn release_base() -> String {
+    std::env::var("BB_RELEASE_URL").unwrap_or_else(|_| "https://github.com/20plays/buddybackup/releases".into())
+}
+
+fn curl(args: &[&str]) -> Result<Vec<u8>> {
+    let o = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "120"])
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("running curl (is it installed?)")?;
+    ensure!(o.status.success(), "couldn't reach GitHub ({})", String::from_utf8_lossy(&o.stderr).trim());
+    Ok(o.stdout)
+}
+
+/// The newest published release, as (version like "0.1.3", tag like "v0.1.3"). Remembers the answer.
+pub async fn latest_release() -> Result<(String, String)> {
+    let body = tokio::task::spawn_blocking(|| curl(&["-H", "Accept: application/vnd.github+json", &release_api()])).await??;
+    let v: serde_json::Value = serde_json::from_slice(&body).context("GitHub's answer wasn't understood")?;
+    let tag = v["tag_name"].as_str().context("no release found")?.to_string();
+    let ver = tag.trim_start_matches('v').to_string();
+    *LATEST.lock().unwrap() = Some(ver.clone());
+    Ok((ver, tag))
+}
+
+/// The newest release seen so far (without asking the network).
+pub fn latest_known() -> Option<String> {
+    LATEST.lock().unwrap().clone()
+}
+
+/// Download (and check) the release binary for one CPU architecture, keeping it for reuse.
+pub async fn fetch_release_binary(home: &Home, tag: &str, arch: &str) -> Result<PathBuf> {
+    ensure!(arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "odd architecture name");
+    let dir = home.0.join("updates-cache").join(tag);
+    let (home2, tag, arch) = (home.0.clone(), tag.to_string(), arch.to_string());
+    tokio::task::spawn_blocking(move || {
+        let _ = home2;
+        std::fs::create_dir_all(&dir)?;
+        let bin = dir.join(format!("bb-{arch}-linux"));
+        let base = format!("{}/download/{tag}/bb-{arch}-linux", release_base());
+        let sumf = curl(&[&format!("{base}.sha256")])?;
+        let want = String::from_utf8_lossy(&sumf).split_whitespace().next().unwrap_or("").to_string();
+        ensure!(want.len() == 64, "the release has no checksum for {arch}");
+        if bin.exists() && bb_core::store::sha256_file(&bin).map(|(h, _)| h == want).unwrap_or(false) {
+            return Ok(bin);
+        }
+        let data = curl(&[&base])?;
+        std::fs::write(&bin, &data)?;
+        let (got, _) = bb_core::store::sha256_file(&bin)?;
+        if got != want {
+            let _ = std::fs::remove_file(&bin);
+            bail!("the download didn't match its checksum; not using it");
+        }
+        make_executable(&bin)?;
+        // Keep only this release's files.
+        if let Some(parent) = dir.parent() {
+            for e in std::fs::read_dir(parent)?.flatten() {
+                if e.path() != dir {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        Ok(bin)
+    })
+    .await?
+}
+
 pub struct Outcome {
     pub agent: String,
     pub text: String,

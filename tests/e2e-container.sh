@@ -13,27 +13,31 @@ wait_for() { for i in $(seq 1 60); do grep -q "$2" "$1" 2>/dev/null && return 0;
 D="$T/desk"; C="$T/ctr"
 mkdir -p "$T/h1" "$T/h2" "$T/h3"
 
-echo "== desktop: one command"
-HOME="$T/h1" "$BB" --home "$D" setup --name desk > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup"; }
+echo "== a server and a desktop, connected"
+S="$T/srv"
+HOME="$T/h3" BB_PAIR_ADDR=127.0.0.1:47890 "$BB" --home "$S" server --name srv > "$T/server.out" 2>&1 || { cat "$T/server.out"; fail "server"; }
+PAIR="$(grep -o 'bbpair1-[A-Za-z0-9_-]*' "$T/server.out")"
+(HOME="$T/h3" BB_BIND=127.0.0.1:47890 "$BB" --home "$S" run > "$T/s.log" 2>&1 & echo $! > "$T/s.pid"); PIDS="$PIDS $(cat "$T/s.pid")"
+wait_for "$T/s.log" "listening on" || fail "server did not start"
+HOME="$T/h1" "$BB" --home "$D" setup > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup"; }
 (HOME="$T/h1" "$BB" --home "$D" run > "$T/d.log" 2>&1 & echo $! > "$T/d.pid"); PIDS="$PIDS $(cat "$T/d.pid")"
-wait_for "$T/d.log" "listening on" || fail "desktop did not start"
 (HOME="$T/h1" "$BB" --home "$D" ui --port 47881 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
 wait_for "$T/ui.log" "http://127" || fail "ui did not start"
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.0.0.1:47881
 get() { curl -s -H "x-bb-token: $TOK" "$U$1"; }
 post() { curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d "$1" $U/api/do; }
-jtext() { python3 -c 'import json,sys; print(json.load(sys.stdin).get("text") or json.load(sys.stdin))' 2>/dev/null; }
+post "{\"op\":\"pair\",\"ticket\":\"$PAIR\"}" | grep -q '"text":"srv"' && pass "desktop connected to the server from the page" || fail "pair"
 get /api/overview | grep -q '"have_key":true' && pass "page knows the public key" || fail "have_key"
 
 echo "== the page makes the container command"
-CMDJ="$(post '{"op":"machine-command","machine":"this computer"}')"
+CMDJ="$(post '{"op":"machine-command","machine":"srv"}')"
 CMD="$(printf '%s' "$CMDJ" | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])')"
 case "$CMD" in "curl -fsSL "*"install.sh | sh -s -- connect --key age1pq1"*" --node bbenr1-"*) pass "command has the key and a one-time code";; *) echo "$CMDJ"; fail "bad command";; esac
 KEY="$(echo "$CMD" | sed -n 's/.*--key \([^ ]*\) .*/\1/p')"; CODE="$(echo "$CMD" | sed -n 's/.*--node \([^ ]*\).*/\1/p')"
-post '{"op":"machine-command","machine":"this computer","arg":"not-a-key"}' | grep -qi "public key" && pass "a wrong key is refused" || fail "bad key accepted"
+post '{"op":"machine-command","machine":"srv","arg":"not-a-key"}' | grep -qi "public key" && pass "a wrong key is refused" || fail "bad key accepted"
 
 echo "== inside the container: run that command"
-ADDR="$(cat "$D/local-addr")"
+ADDR="127.0.0.1:47890"
 # the one-line installer, served from a local folder instead of GitHub
 case "$(uname -m)" in aarch64|arm64) A=aarch64;; *) A=x86_64;; esac
 REL="$T/rel/latest/download"; mkdir -p "$REL"; cp "$BB" "$REL/bb-$A-linux"; (cd "$REL" && sha256sum "bb-$A-linux" > "bb-$A-linux.sha256")
@@ -55,10 +59,10 @@ D1="$(post '{"op":"detect","plugin":"vaultwarden"}')"
 echo "$D1" | python3 -c '
 import json,sys
 r={m["machine"]:m for m in json.loads(json.load(sys.stdin)["text"])}
-assert not r["this computer"].get("found"), r
+assert not r["this computer"].get("found") and not r["srv"].get("found"), r
 f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop" || fail "detect: $D1"
 post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "app protected from the page" || fail "add item"
 R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
 rm -rf "$T/vw"
-R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"this computer","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "restored" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }
+R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"srv","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "restored" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }
 echo ALL PASSED

@@ -145,13 +145,18 @@ const untoast = () => { $("#toast").style.display = "none"; };
 async function load() {
   try { data = await api("/api/overview"); } catch (e) { $("#main").innerHTML = `<h1 class="red">Can't load</h1><p class="sub">${esc(e.message)}</p>`; return; }
   render();
-  if (data.welcome_phrase && !dlg().open) welcomeDlg();
-  else if (!data.welcome_phrase && !ob().seen && !dlg().open) { api("/api/do", { op: "onboarding", arg: JSON.stringify({ seen: true }) }); guideDlg(0); }
+  if (ob().phrase_pending && !dlg().open && !phraseBusy) showPhrase();
 }
-function welcomeDlg() {
-  const w = data.welcome_phrase.split(/\s+/);
+let phraseBusy = false;
+async function showPhrase() {
+  phraseBusy = true;
+  try { const r = await api("/api/do", { op: "get-phrase", machine: ob().server }); if (r.text.trim()) welcomeDlg(r.text.trim()); else await api("/api/do", { op: "phrase-saved", machine: ob().server }); } catch (e) { toast(e.message, true); }
+  phraseBusy = false;
+}
+function welcomeDlg(words) {
+  const w = words.split(/\s+/);
   open(`<h3>Write down your 24 words</h3>
-    <p class="muted">Use paper. They are the only way back if this computer is lost or broken, and anyone who has them can read your backups, so keep the paper somewhere private. They are not shown again.</p>
+    <p class="muted">Use paper. They are the only way back if your server is lost or broken, and anyone who has them can read your backups, so keep the paper somewhere private. They are not shown again.</p>
     <ol class="words">${w.map(x => `<li>${esc(x)}</li>`).join("")}</ol>
     <label style="display:flex;gap:8px;align-items:center;margin-top:14px"><input type="checkbox" id="w-ok"> I wrote them down</label>
     <div class="actions"><button class="btn" type="button" data-act="phrase-saved">Continue</button></div>`);
@@ -210,37 +215,20 @@ function needs() {
 }
 
 
-// ---- first-run guide ------------------------------------------------------------------
+// ---- connecting your server (the first thing a new desktop sees) ----------------------
 const ob = () => data.onboarding || {};
 const friendCount = () => { const n = data.machines.find(m => m.node); return n ? (n.node.peers || []).length : 0; };
-function setupCard() {
-  const have = items().length, fr = friendCount(), on = ob().always_on;
-  const rows = [
-    [on === "yes", "Keep this computer on", on === "no" ? "It isn't always on, so friends' backups to you wait while it's off." : "Friends' backups reach you through it.", on === "yes" ? "" : `<button class="btn o sm" data-act="guide" data-s="1">${on ? "Read why" : "Why?"}</button>`, on === "no"],
-    [fr >= 2, "Invite two friends", fr ? `${fr} joined so far. Two friends means two copies.` : "Two friends means two copies of everything.", fr >= 2 ? "" : `<button class="btn o sm" data-act="invite" data-m="${esc(nodeName())}">Invite a friend</button>`],
-    [have > 0, "Protect something", have ? "" : "Vaultwarden, KeePassXC, a git server, game saves…", have ? "" : `<button class="btn sm" data-act="add">Protect something</button>`],
-  ];
-  if (rows.every(r => r[0] && !r[4])) return "";
-  return `<div class="steps-card"><h3>Getting set up</h3>${rows.map(r => `<div class="todo ${r[0] ? "done" : ""}"><div class="tick">${r[0] ? "✓" : ""}</div><div class="t">${esc(r[1])}${r[2] ? `<small>${esc(r[2])}</small>` : ""}</div>${r[3]}</div>`).join("")}</div>`;
+const serverCmd = () => `curl -fsSL ${data.install_url} | sh -s -- server`;
+function connectPage() {
+  return `<h1>Connect your server</h1><p class="sub">Buddybackup keeps your backups on a computer that is always on. This desktop is for choosing what to protect and managing everything.</p>
+    <ol class="steps"><li><b>1</b><div><b>Pick a computer that never sleeps.</b> A home server, mini PC, Raspberry Pi, or a small rented server, running Linux. It will hold your encrypted backups, and later your friends' too.</div></li>
+    <li><b>2</b><div><b>Run this on it.</b> It installs everything, starts at boot, and prints a code.<pre class="code" id="codebox" style="margin-top:8px">${esc(serverCmd())}</pre><button class="btn o sm" type="button" data-act="copy">Copy</button></div></li>
+    <li><b>3</b><div><b>Paste the code it prints.</b><label for="p-c" style="margin-top:10px">Code from your server</label><input type="text" id="p-c" placeholder="bbpair1-…"><div class="actions"><button class="btn" type="button" data-act="pair">Connect</button></div></div></li></ol>
+    <p class="muted">Your server and this desktop need to be able to reach each other over the internet. Nothing is opened to the public.</p>`;
 }
-function guideDlg(step) {
-  const next = (label, s) => `<button class="btn" type="button" data-act="guide" data-s="${s}">${label}</button>`;
-  const pages = [
-    `<h3>How Buddybackup works</h3><p>You and a few friends back each other up. Everything is locked with your key before it leaves your computer, so a friend holding your backup can't read it. You hold encrypted copies of theirs too.</p>
-     <p class="muted">You can get your copy back any time, even if your own computer is gone, using your 24 words and one friend.</p><div class="actions">${next("Next", 1)}</div>`,
-    `<h3>One computer has to stay on</h3><p>Your backups are stored by a small program on a computer of yours (a "node"). Friends send their encrypted copies to it, and yours go out through it.</p>
-     <p><b>So it should be on most of the time</b>, like a home server, a mini PC, or a desktop you rarely switch off. If it's off, friends' backups to you wait, and yours reach them only when it's back.</p>
-     <p class="muted">Is this computer on most of the time?</p>
-     <div class="choices"><button class="choice" type="button" data-act="guide-ao" data-v="yes"><b>Yes, it stays on</b><span>Good. Nothing more to do.</span></button>
-     <button class="choice" type="button" data-act="guide-ao" data-v="no"><b>No, I switch it off or it's a laptop</b><span>It still works. For best protection, put Buddybackup on an always-on computer too.</span></button></div>`,
-    `<h3>Invite two friends</h3><p>Each backup is kept by two friends, so losing one friend's computer doesn't lose your data. Make an invite for each friend and send it to them, or join a group you were invited to.</p>
-     <div class="choices"><button class="choice" type="button" data-act="invite" data-m="${esc(nodeName())}"><b>Invite a friend</b><span>Makes a one-time code to send them</span></button>
-     <button class="choice" type="button" data-act="join"><b>I have an invite</b><span>Join a friend's group</span></button></div>
-     <div class="actions">${next("Next", 3)}</div>`,
-    `<h3>Then choose what to protect</h3><p>Vaultwarden, KeePassXC, Forgejo or Gitea, game saves, notes. Buddybackup looks for the app on your computers, so you rarely need to type a folder.</p>
-     <div class="actions"><button class="btn" type="button" data-act="add">Protect something</button><button class="btn o" type="button" data-act="close">Later</button></div>`,
-  ];
-  open(`${step < 3 ? closeBtn : ""}${pages[step]}`);
+function friendsNote() {
+  if (!items().length || friendCount() > 0) return "";
+  return `<div class="need" style="background:transparent"><div>Only your server has copies so far.<small>Friends keep a second and third copy in case the server is lost. Invite them whenever you're ready.</small></div><button class="btn o sm" data-view="friends">Friends</button></div>`;
 }
 
 // ---- pages ----------------------------------------------------------------------------
@@ -252,13 +240,14 @@ function nav() {
 function render() { nav(); $("#main").innerHTML = ({ home, friends, computers }[view])(); }
 
 function home() {
+  if (!data.machines.some(m => m.node)) return connectPage();
   const its = items(), nd = needs();
   const bad = its.filter(x => state(x).bad).length;
   let h = `<div class="head-row"><div><h1 class="${nd.length ? "red" : ""}">${nd.length ? (nd.length === 1 ? "One thing needs you" : nd.length + " things need you") : its.length ? "Everything is safe" : "Nothing is protected yet"}</h1>
     <p class="sub">${its.length ? `${its.length} thing${its.length === 1 ? "" : "s"} protected${multi() ? ` on ${agentMachines().length} computers` : ""}${bad ? `, ${bad} not fully safe` : ""}.` : "Choose what you want to keep safe."}</p></div>
     <button class="btn" data-act="add">Protect something</button></div>`;
-  h += setupCard();
   if (nd.length) h += nd.map(a => `<div class="need"><div>${esc(a.text)}${a.sub ? `<small>${esc(a.sub)}</small>` : ""}</div>${a.act ? `<button class="btn ${a.act.r ? "r" : "o"} sm" data-act="${a.act.op}" data-m="${esc(a.act.machine || "")}" data-i="${esc(a.act.item || "")}">${esc(a.act.label)}</button>` : ""}</div>`).join("");
+  h += friendsNote();
   if (its.length) {
     const row = (x) => { const s = state(x), c = x.it.copy; const line = c.size ? `Backed up ${ago(c.age_secs)}` : "No backup yet";
       return `<div class="row"><div><div class="nm">${esc(x.it.name)}</div><div class="st ${s.bad ? "bad" : ""}">${esc(s.word)}${s.word === "Safe" ? " · " + esc(line.toLowerCase()) : ""}</div></div>
@@ -291,7 +280,7 @@ function friends() {
 function computers() {
   const ms = data.machines, behind = ms.filter(m => m.relation === "behind").length;
   let h = `<div class="head-row"><div><h1>Computers</h1><p class="sub">${behind ? `${behind} can be updated.` : ms.length ? "All up to date." : "Add the computers that run your apps and store your friends' copies."}</p></div>
-    <div class="acts" style="display:flex;gap:8px">${behind ? `<button class="btn" data-act="update-all">Update all</button>` : ""}<button class="btn ${behind ? "o" : ""}" data-act="enroll">Add a computer</button></div></div>`;
+    <div class="acts" style="display:flex;gap:8px">${behind ? `<button class="btn" data-act="update-all">Update all</button>` : `<button class="btn o" data-act="check-all">Check for updates</button>`}<button class="btn ${behind ? "o" : ""}" data-act="enroll">Add a computer</button></div></div>`;
   h += ms.map(m => {
     if (m.error) return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st bad">Can't be reached: ${esc(plain(m.error))}</div></div></div>`;
     const i = m.info, roles = i.roles.map(r => ({ agent: "backs up apps", node: "stores friends' copies", controller: "controller" }[r] || r)).join(", ");
@@ -300,10 +289,11 @@ function computers() {
     return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)} · ${esc(roles)}</div>${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
       <div class="acts">${mine ? `<button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something here</button>` : ""}${m.relation === "behind" && i.can_update ? `<button class="btn sm" data-act="update" data-m="${esc(m.name)}">Update</button>` : ""}${i.previous ? `<button class="btn o sm" data-act="rollback" data-m="${esc(m.name)}">Go back to ${esc(i.previous)}</button>` : ""}</div></div>`;
   }).join("");
-  h += `<details><summary>Update options</summary><div class="group"><p>Updates use this controller's own program (bb ${esc(data.controller.version)}). To install a different build, give its path here.</p>
-    <label for="binpath">Program file to install (optional)</label><input type="text" id="binpath" placeholder="/path/to/bb">
+  h += `<div class="group"><p>${data.controller.latest ? `The newest release is bb ${esc(data.controller.latest)}.` : "Checks GitHub for the newest release."} "Update all" brings every computer you own (this one, your server, your containers) up to it, one at a time, and undoes itself if something goes wrong.</p>
+    <div class="actions"><button class="btn o sm" data-act="check-all">Check for updates</button></div></div>
+    <details><summary>Install a specific file instead</summary><div class="group"><label for="binpath">Program file to install (optional)</label><input type="text" id="binpath" placeholder="/path/to/bb">
     <label class="check"><input type="checkbox" id="force"> allow installing an older version</label>
-    <div class="actions"><button class="btn o sm" data-act="check-all">See what each computer runs</button></div></div></details>`;
+    </div></details>`;
   return h;
 }
 
@@ -439,13 +429,13 @@ function setBusy(on, label) {
   busy = on; document.body.classList.toggle("busy", on); dlg().classList.toggle("busy", on && dlg().open);
   if (lastBtn) { lastBtn.classList.toggle("working", on); if (on) { lastBtn.dataset.was = lastBtn.textContent; if (label) lastBtn.textContent = label; } else if (lastBtn.dataset.was) { lastBtn.textContent = lastBtn.dataset.was; delete lastBtn.dataset.was; } }
 }
-async function run(body, working, done) {
+async function run(body, working, done, keep) {
   if (busy) return null; setBusy(true, (working || "Working…").replace(/…$/, "") + "…"); toast(working || "Working…", false, true);
   try {
     const r = await api("/api/do", body); setBusy(false);
-    if (dlg().open) dlg().close();
+    if (dlg().open && !keep) dlg().close();
     const msg = done ? done(r.text) : r.text; if (msg) toast(msg); else untoast();
-    await load(); return r.text;
+    load(); return r.text;
   } catch (err) { setBusy(false); toast(err.message, true); return null; }
 }
 const upd = () => ({ path: ($("#binpath") || {}).value || "", force: !!($("#force") || {}).checked });
@@ -505,24 +495,19 @@ document.addEventListener("click", async (e) => {
       if (!confirm("Stop protecting " + i + "?" + (t.dataset.n === "1" ? " Friends delete their copies after 6 hours, and you can undo until then." : ""))) return;
       await run(t.dataset.n === "1" ? { op: "delete", machine: m, item: i, node: nodeName() } : { op: "remove", machine: m, item: i }); return;
     case "join": joinDlg(); return;
-    case "join-go": await run({ op: "join", ticket: $("#j-i").value.trim(), name: $("#j-n").value.trim() }, "Joining…", (x) => x); return;
+    case "join-go": await run({ op: "join", machine: nodeName(), ticket: $("#j-i").value.trim(), name: $("#j-n").value.trim() }, "Joining…", (x) => x); return;
     case "pick-folder": { const f = t.dataset.d; const d = $("#a-d"); if (d) d.value = f; return; }
     case "confirm-held": await run({ op: "confirm-held", machine: m, item: i }); return;
     case "update": await run({ op: "update", machine: m, ...upd() }, "Updating " + m + "… this takes a minute."); return;
     case "update-all": await run({ op: "update-all", ...upd() }, "Updating your computers one by one… this takes a few minutes."); return;
     case "rollback": if (confirm("Go back to the version " + m + " ran before its last update?")) await run({ op: "rollback", machine: m }, "Going back…"); return;
-    case "check-all": {
-      if (busy) return; busy = true; toast("Checking…", false, true); let out = [];
-      try { for (const x of data.machines) out.push((await api("/api/do", { op: "check", machine: x.name })).text); toast(out.join("\n"), false, true); } catch (err) { toast(err.message, true); }
-      busy = false; return;
-    }
-    case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => ""); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
-    case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => ""); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
+    case "check-all": await run({ op: "check" }, "Checking for updates…", (x) => x); return;
+    case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => "", true); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
+    case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => "", true); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
     case "enroll": enrollDlg(); return;
-    case "guide": guideDlg(+t.dataset.s); return;
-    case "guide-ao": { api("/api/do", { op: "onboarding", arg: JSON.stringify({ always_on: t.dataset.v }) }).then(load); guideDlg(2); return; }
-    case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved" }, "…", () => ""); return;
-    case "machine-command": { const nd = ($("#e-nd") || {}).value || data.machines.find(x => x.node).name; const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => ""); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
+    case "pair": { const c = ($("#p-c") || {}).value || ""; if (!c.trim()) { toast("Paste the code your server printed.", true); return; } await run({ op: "pair", ticket: c.trim() }, "Connecting to your server…", () => "Connected."); return; }
+    case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved", machine: ob().server }, "…", () => ""); return;
+    case "machine-command": { const nd = ($("#e-nd") || {}).value || data.machines.find(x => x.node).name; const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => "", true); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
     case "enroll-go": await run({ op: "enroll", ticket: $("#e-t").value.trim(), name: $("#e-n").value.trim(), addr: ($("#e-a") || {}).value || "" }, "Adding…", (x) => x); return;
     case "copy": try { await navigator.clipboard.writeText($("#codebox").textContent); toast("Copied."); } catch (e) { const r = document.createRange(); r.selectNodeContents($("#codebox")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Press Ctrl+C to copy."); } return;
   }

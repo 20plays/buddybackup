@@ -104,38 +104,23 @@ pub fn uninstall() -> Result<String> {
     bail!("`bb service` supports Linux (systemd); run `bb run` yourself on this system")
 }
 
-/// One-step setup of a desktop that does it all: its own backups, a place for friends' copies,
-/// the controller page, and starting at login. Safe to run again: it skips what's already done.
-pub fn setup(home: &Home, name: Option<String>, invite: Option<String>, store: Option<PathBuf>) -> Result<()> {
+fn quiet_runner(home: &Home) -> Result<impl Fn(&[&str]) -> Result<()>> {
     let me = std::env::current_exe()?;
-    let run = |args: &[&str]| -> Result<()> {
-        let out = Command::new(&me).arg("--home").arg(&home.0).args(args).output()?;
+    let h = home.0.clone();
+    Ok(move |args: &[&str]| -> Result<()> {
+        let out = Command::new(&me).arg("--home").arg(&h).args(args).output()?;
         if !out.status.success() {
             eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
             bail!("`bb {}` failed", args.first().copied().unwrap_or(""));
         }
         Ok(())
-    };
-    let cfg = home.config()?;
-    let ident = home.0.join("identity.txt");
-    let name = name.unwrap_or_else(|| std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "my-computer".into()));
-    if !ident.exists() {
-        run(&["keygen", "--phrase", "--out", &ident.to_string_lossy(), "--save-phrase", &home.0.join("recovery-phrase.txt").to_string_lossy()])?;
-    }
-    let store = store.unwrap_or_else(|| home.0.join("store"));
-    if cfg.node.is_none() {
-        run(&["node", "init", "--store", &store.to_string_lossy(), "--name", &name, "--identity", &ident.to_string_lossy()])?;
-    }
-    let cfg = home.config()?;
-    if cfg.agent.is_none() {
-        run(&["agent", "init", "--store", &home.0.join("local-store").to_string_lossy(), "--identity", &ident.to_string_lossy()])?;
-    }
-    if home.config()?.agent.and_then(|a| a.node).is_none() {
-        run(&["agent", "link-node", "--local"])?;
-    }
-    if let Some(inv) = invite {
-        run(&["node", "join", &inv, "--name", &name])?;
-    }
+    })
+}
+
+/// A desktop: it protects what you choose and manages your server and containers. It keeps no
+/// keys and stores nothing for friends; the page connects it to your server.
+pub fn setup(home: &Home) -> Result<()> {
+    std::fs::create_dir_all(&home.0)?;
     if let Err(e) = install(home) {
         eprintln!("Couldn't start the background service: {e:#}");
     }
@@ -149,18 +134,34 @@ pub fn setup(home: &Home, name: Option<String>, invite: Option<String>, store: O
     Ok(())
 }
 
+/// Your always-on server: keys, storage, boot service, and the code that connects your desktop.
+/// Safe to run again: it only prints a fresh code.
+pub fn server(home: &Home, name: Option<String>, store: Option<PathBuf>) -> Result<()> {
+    let run = quiet_runner(home)?;
+    let ident = home.0.join("identity.txt");
+    let name = name.unwrap_or_else(|| std::env::var("HOSTNAME").ok().filter(|h| !h.is_empty()).or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string())).filter(|h| !h.is_empty()).unwrap_or_else(|| "server".into()));
+    std::fs::create_dir_all(&home.0)?;
+    if !ident.exists() {
+        run(&["keygen", "--phrase", "--out", &ident.to_string_lossy(), "--save-phrase", &home.0.join("recovery-phrase.txt").to_string_lossy()])?;
+    }
+    if home.config()?.node.is_none() {
+        let store = store.unwrap_or_else(|| home.0.join("store"));
+        run(&["node", "init", "--store", &store.to_string_lossy(), "--name", &name, "--identity", &ident.to_string_lossy()])?;
+    }
+    if let Err(e) = install(home) {
+        eprintln!("Couldn't start the background service: {e:#}");
+        eprintln!("Start it yourself with `bb run`, then run this again for the code.");
+    }
+    // Give a just-started service a moment before handing out tickets it must answer.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    println!("Your server is ready. In the Buddybackup app on your desktop, paste this code:\n\n{}\n", crate::net::make_pair_code(home)?);
+    Ok(())
+}
+
 /// `bb connect`: turn this server or container into a machine your controller manages. It protects
 /// whatever you choose on the controller's page, and sends the encrypted copies to your node.
 pub fn connect(home: &Home, key: String, node_ticket: Option<String>, addr: Option<String>) -> Result<()> {
-    let me = std::env::current_exe()?;
-    let run = |args: &[&str]| -> Result<()> {
-        let out = Command::new(&me).arg("--home").arg(&home.0).args(args).output()?;
-        if !out.status.success() {
-            eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            bail!("`bb {}` failed", args.first().copied().unwrap_or(""));
-        }
-        Ok(())
-    };
+    let run = quiet_runner(home)?;
     if home.config()?.agent.is_none() {
         run(&["agent", "init", "--store", &home.0.join("unused").to_string_lossy(), "--recipient", &key])?;
     }

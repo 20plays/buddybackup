@@ -35,6 +35,12 @@ pub async fn serve(home: Home, port: u16) -> Result<()> {
         write!(f, "http://127.0.0.1:{port}/#{token}")?;
     }
     println!("Open that link in your browser. It only works on this machine. Ctrl-C to stop.");
+    tokio::spawn(async {
+        loop {
+            let _ = update::latest_release().await;
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
     let home = Arc::new(home);
     let token = Arc::new(token);
     loop {
@@ -151,6 +157,7 @@ fn find_kdbx() -> Vec<Value> {
 }
 
 async fn overview(home: &Home) -> Result<Value> {
+    let _ = home.ensure_local_controller();
     let mut machines = vec![];
     for a in home.agents() {
         let info = update::get_info(home, &a.name).await;
@@ -161,7 +168,11 @@ async fn overview(home: &Home) -> Result<Value> {
             Ok(i) => {
                 let has = |r: &str| i.roles.iter().any(|x| x == r);
                 m["info"] = serde_json::to_value(&i)?;
-                m["relation"] = json!(match crate::version::cmp(&i.version, crate::version::current()) {
+                let newest = match update::latest_known() {
+                    Some(l) if crate::version::cmp(&l, crate::version::current()) == std::cmp::Ordering::Greater => l,
+                    _ => crate::version::current().to_string(),
+                };
+                m["relation"] = json!(match crate::version::cmp(&i.version, &newest) {
                     std::cmp::Ordering::Less => "behind",
                     std::cmp::Ordering::Greater => "ahead",
                     _ => "current",
@@ -184,7 +195,7 @@ async fn overview(home: &Home) -> Result<Value> {
         }
         machines.push(m);
     }
-    Ok(json!({"controller": {"version": crate::version::current(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "onboarding": std::fs::read(home.0.join("onboarding.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| json!({})), "welcome_phrase": std::fs::read_to_string(home.0.join("recovery-phrase.txt")).ok().map(|p| p.trim().to_string()), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
+    Ok(json!({"controller": {"version": crate::version::current(), "latest": update::latest_known(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "onboarding": std::fs::read(home.0.join("onboarding.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| json!({})), "install_url": std::env::var("BB_INSTALL_URL").unwrap_or_else(|_| "https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh".into()), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
 }
 
 #[derive(Deserialize)]
@@ -298,28 +309,69 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
         }
         "join" => {
             let (inv, name) = (a.ticket.clone().context("paste the invite")?, a.name.clone().context("what's your name in their group?")?);
-            anyhow::ensure!(home.config()?.node.is_some(), "joining a group is done on the computer that runs your node: open this page there");
-            crate::node::join(home, inv.trim(), name.trim(), a.addr.clone().filter(|x| !x.is_empty())).await?
+            let req = OwnerReq::Join { invite: inv.trim().to_string(), name: name.trim().to_string(), addr: a.addr.clone() };
+            match net::ask_node(home, &need_m()?, req, None).await? {
+                OwnerResp::Ok { note } => note,
+                OwnerResp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer"),
+            }
         }
         "update" | "check" | "update-all" => {
-            let bin: PathBuf = match a.path.as_deref().filter(|p| !p.trim().is_empty()) {
-                Some(p) => PathBuf::from(p.trim()),
-                None => update::own_binary()?,
-            };
-            let b2 = bin.clone();
-            let (ver, tgt) = tokio::task::spawn_blocking(move || update::binary_version(&b2)).await?.context("that file isn't a working bb binary")?;
-            let names: Vec<String> = if a.op == "update-all" { home.agents().into_iter().map(|x| x.name).collect() } else { vec![need_m()?] };
-            let mut lines = vec![];
-            let mut plan = vec![];
-            for n in names {
-                match update::get_info(home, &n).await {
-                    Ok(i) if i.target != tgt => lines.push(format!("{n}: skipped (it is {}, this binary is {tgt})", i.target)),
-                    Ok(i) => plan.push((n, i.roles.iter().any(|r| r == "node"), i.version)),
-                    Err(e) => lines.push(format!("{n}: skipped ({e:#})")),
+            // With no file given, updates come from the newest GitHub release; with a file, from that file.
+            let manual: Option<PathBuf> = a.path.as_deref().filter(|p| !p.trim().is_empty()).map(|p| PathBuf::from(p.trim()));
+            let manual_info = match &manual {
+                Some(p) => {
+                    let b2 = p.clone();
+                    Some(tokio::task::spawn_blocking(move || update::binary_version(&b2)).await?.context("that file isn't a working bb binary")?)
                 }
+                None => None,
+            };
+            let release = if manual.is_none() { Some(update::latest_release().await?) } else { None };
+            let names: Vec<String> = if a.op == "update-all" || (a.op == "check" && a.machine.is_none()) { home.agents().into_iter().map(|x| x.name).collect() } else { vec![need_m()?] };
+            let mut lines = vec![];
+            let mut plan: Vec<(String, bool, String, PathBuf, String)> = vec![];
+            for n in names {
+                let info = match update::get_info(home, &n).await {
+                    Ok(i) => i,
+                    Err(e) => {
+                        lines.push(format!("{n}: skipped ({e:#})"));
+                        continue;
+                    }
+                };
+                let is_node = info.roles.iter().any(|r| r == "node");
+                let (bin, ver) = if let (Some(p), Some((v, t))) = (&manual, &manual_info) {
+                    if &info.target != t {
+                        lines.push(format!("{n}: skipped (it is {}, this binary is {t})", info.target));
+                        continue;
+                    }
+                    (p.clone(), v.clone())
+                } else {
+                    let (ver, tag) = release.clone().unwrap();
+                    if crate::version::cmp(&info.version, &ver) != std::cmp::Ordering::Less {
+                        lines.push(format!("{n}: up to date ({})", info.version));
+                        continue;
+                    }
+                    if !info.target.ends_with("linux-musl") && std::env::var_os("BB_UPDATE_ANY_TARGET").is_none() {
+                        lines.push(format!("{n}: skipped (it was built on this machine, not installed from a release; update it by hand)"));
+                        continue;
+                    }
+                    if a.op == "check" {
+                        lines.push(format!("{n}: would go {} -> {ver}", info.version));
+                        continue;
+                    }
+                    let arch = info.target.split('-').next().unwrap_or("x86_64").to_string();
+                    match update::fetch_release_binary(home, &tag, &arch).await {
+                        Ok(b) => (b, ver),
+                        Err(e) => {
+                            lines.push(format!("{n}: skipped ({e:#})"));
+                            continue;
+                        }
+                    }
+                };
+                plan.push((n, is_node, info.version, bin, ver));
             }
             plan.sort_by_key(|p| p.1); // agents first, nodes last
-            for (n, _, cur) in plan {
+            for (n, _, cur, bin, ver) in plan {
                 if a.op == "check" {
                     lines.push(if crate::version::cmp(&cur, &ver) == std::cmp::Ordering::Equal { format!("{n}: up to date") } else { format!("{n}: would go {cur} -> {ver}") });
                     continue;
@@ -330,6 +382,9 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                     lines.push("Stopped; the rest were not touched.".into());
                     break;
                 }
+            }
+            if lines.is_empty() {
+                lines.push("Everything is up to date.".into());
             }
             lines.join("\n")
         }
@@ -373,8 +428,63 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
             String::new()
         }
+        "pair" => {
+            // Connect this desktop to the server whose code was pasted: an agent here that sends
+            // backups to the server's node, and this controller allowed to manage it.
+            let p = net::parse_pair_code(a.ticket.as_deref().context("paste the code your server printed")?)?;
+            anyhow::ensure!(home.config()?.agent.is_none(), "this computer is already connected to a server");
+            let me = std::env::current_exe()?;
+            let sh = |args: Vec<String>| -> Result<()> {
+                let o = std::process::Command::new(&me).arg("--home").arg(&home.0).args(&args).output()?;
+                anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim().to_string());
+                Ok(())
+            };
+            sh(vec!["agent".into(), "init".into(), "--store".into(), home.0.join("unused").to_string_lossy().into(), "--recipient".into(), p.k.clone()])?;
+            let mut link = vec!["agent".into(), "link-node".into(), p.a.clone()];
+            if let Some(ad) = p.addr.clone().filter(|x| !x.is_empty()) {
+                link.extend(["--addr".into(), ad]);
+            }
+            let linked = sh(link);
+            if let Err(e) = linked {
+                // Leave this computer as it was, so the person can try again with a fresh code.
+                let mut cfg = home.config()?;
+                cfg.agent = None;
+                cfg.roles.retain(|r| r != "agent");
+                home.save_config(&cfg)?;
+                return Err(e.context("couldn't reach your server. Is it on and connected to the internet? Codes also expire after 24 hours; run the install command on the server again for a new one"));
+            }
+            let mut name: String = p.n.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+            if name.is_empty() || name == "this computer" || home.agents().iter().any(|x| x.name == name) {
+                name = format!("{name}-server");
+            }
+            net::enroll(home, &p.c, &name, p.addr.clone().filter(|x| !x.is_empty())).await?;
+            let path = home.0.join("onboarding.json");
+            let mut cur: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+            cur["phrase_pending"] = json!(true);
+            cur["server"] = json!(name);
+            crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
+            for _ in 0..40 {
+                if home.0.join("local-addr").exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            home.ensure_local_controller()?;
+            name
+        }
+        "get-phrase" => match net::ask_node(home, &need_m()?, OwnerReq::Phrase, None).await? {
+            OwnerResp::Ok { note } => note,
+            OwnerResp::Err(e) => anyhow::bail!("{e}"),
+            _ => anyhow::bail!("unexpected answer"),
+        },
         "phrase-saved" => {
-            let _ = std::fs::remove_file(home.0.join("recovery-phrase.txt"));
+            if let Some(m) = a.machine.clone() {
+                let _ = net::ask_node(home, &m, OwnerReq::PhraseDone, None).await;
+            }
+            let path = home.0.join("onboarding.json");
+            let mut cur: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+            cur["phrase_pending"] = json!(false);
+            crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
             String::new()
         }
         "machine-command" => {

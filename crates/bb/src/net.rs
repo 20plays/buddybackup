@@ -188,6 +188,10 @@ struct Enroll {
 
 /// Run every role this install has, on one endpoint (one node ID) until stopped.
 pub async fn run(home: Home) -> Result<()> {
+    // A desktop that isn't connected to a server yet has no role. Wait quietly until pairing gives it one.
+    while home.config()?.roles.is_empty() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
     let cfg = home.config()?;
     let agent = cfg.roles.iter().any(|r| r == "agent");
     let is_node = cfg.roles.iter().any(|r| r == "node");
@@ -791,4 +795,38 @@ pub async fn ask_node(home: &Home, name: &str, req: OwnerReq, download: Option<&
     let r = node::owner_call(&ep, &target(&a)?, &req, None, download, Duration::from_secs(1800)).await;
     ep.close().await;
     r
+}
+
+// ---------------------------------------------------------------- pairing a desktop with a server
+
+const PAIR_PREFIX: &str = "bbpair1-";
+
+#[derive(Serialize, Deserialize)]
+pub struct Pairing {
+    /// The public key everything is encrypted to.
+    pub k: String,
+    /// A one-time ticket for this desktop's agent to use the server's node.
+    pub a: String,
+    /// A one-time ticket for this desktop's controller to manage the server.
+    pub c: String,
+    /// The server's name.
+    pub n: String,
+    /// Where to find the server when it can't be found by itself (LANs).
+    #[serde(default)]
+    pub addr: Option<String>,
+}
+
+/// `bb server`: one code that connects a desktop to this server (valid 24 hours, works once each).
+pub fn make_pair_code(home: &Home) -> Result<String> {
+    let cfg = home.node_cfg()?;
+    let ident = cfg.identity.clone().context("this server has no key; run `bb server` to set it up")?;
+    let k = bb_core::crypto::recipient_from_identity_file(&ident)?;
+    let p = Pairing { k, a: make_ticket(home)?, c: make_ticket(home)?, n: cfg.name.clone(), addr: std::env::var("BB_PAIR_ADDR").ok().filter(|a| !a.is_empty()) };
+    Ok(format!("{PAIR_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&p)?)))
+}
+
+pub fn parse_pair_code(code: &str) -> Result<Pairing> {
+    let body = code.trim().strip_prefix(PAIR_PREFIX).context("that isn't a server code (they start with bbpair1-). Run the install command on your server to get one.")?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body.trim()).context("the code is damaged; copy all of it")?;
+    serde_json::from_slice(&raw).context("the code is damaged; copy all of it")
 }

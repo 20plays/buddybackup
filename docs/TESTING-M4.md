@@ -11,31 +11,19 @@ cargo build --release --target x86_64-unknown-linux-musl
 cp target/x86_64-unknown-linux-musl/release/bb dist/bb
 ```
 
-## 0. A desktop with KeePassXC (agent, node and controller on one computer)
+## 0. A server and a desktop with KeePassXC
 
-On the desktop (Linux):
+1. On an always-on Linux machine (an LXC or VM is fine): `curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh | sh -s -- server`. It prints a `bbpair1-…` code. It runs as a boot service when you are root. `systemctl status buddybackup` should say active; reboot once and check it is back.
+2. On your desktop: the same command without `-- server`. The app opens (and Buddybackup appears in your app menu). Paste the code; write the 24 words on paper when shown.
+3. Protect something, then KeePassXC: it finds your database folder. Save the database in KeePassXC and, a minute or two later, check that a new backup appears (Details shows the time).
+4. Reboot the desktop and check the service came back (`systemctl --user status buddybackup`). `loginctl enable-linger $USER` is only needed if you want it running while logged out.
+5. Updates: Computers, Check for updates. It reads the newest GitHub release and updates the desktop, server and containers one by one.
 
-```bash
-bb setup --name alex                       # first: your own group
-bb setup --name alex --invite <invite>     # or: join a friend's group (they make one under Friends > Invite)
-```
-
-It makes your recovery key (**write the 24 words down**), sets up storage for friends' copies, and
-starts bb in the background at login. Run it again any time; it only does what's missing.
-Then `bb ui`, open the link, choose **Protect something > KeePassXC**. If your database is on this
-computer the page suggests its folder. Check:
-
-* Save the database in KeePassXC: within about 20 seconds a backup runs by itself (Home shows "backed up just now").
-* Restart the computer: bb is running again without you doing anything (`bb ctl status "this computer"`).
-* Details > Restore saves a copy into a folder; open that file in KeePassXC. It never overwrites your database.
-* If the database also uses a key file, keep it in the same folder: it is included.
-* On Linux, to keep it running while logged out: `loginctl enable-linger $USER`.
-
-Stop it starting at login with `bb service uninstall`.
+Automatic checks of everything except the real boot service: `tests/e2e-desktop.sh`, `tests/e2e-container.sh`, `tests/e2e-update.sh`.
 
 ## 0b. Adding a container (Vaultwarden, Forgejo, Gitea in their own LXC)
 
-Needs section 0 done on your desktop first (it gives you the controller page and the storage).
+Needs section 0 done first (your server and desktop).
 
 1. `bb ui`, then Computers, then Add a computer, then Make the command. It shows one line: `bb connect --key age1pq1… --node bbenr1-…`.
 2. Paste it in the container as root (LXC: `lxc exec <container> -- sh`). It downloads `bb` from the GitHub release and installs it. If the container can't reach your desktop by name, add `--addr <desktop-ip>:<port>` at the end (the port is in `<bb home>/local-addr` on the desktop).

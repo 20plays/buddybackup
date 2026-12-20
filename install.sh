@@ -1,8 +1,10 @@
 #!/bin/sh
 # buddybackup installer (Linux). One command, start to finish:
 #
-#   curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh | sh
-#       installs `bb` and sets this computer up (keys, storage for friends, background service)
+#   curl -fsSL .../install.sh | sh   (a desktop: opens the app)
+#       installs `bb`, starts it in the background and opens the app
+#
+#   curl -fsSL .../install.sh | sh -s -- server   (your always-on server: prints the code for the app)
 #
 #   curl -fsSL .../install.sh | sh -s -- connect --key age1pq1... --node bbenr1-...
 #       installs `bb` and connects a server/container to your controller (the page makes this line)

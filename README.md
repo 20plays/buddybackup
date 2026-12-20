@@ -4,19 +4,31 @@ Encrypted backups of your small, critical files (Vaultwarden, Forgejo, Gitea, Ke
 
 ## Install
 
-On your desktop (makes your keys and 24-word recovery phrase, sets up storage for friends, starts in the background):
+You need two kinds of computer:
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh | sh
-```
+- **A server that is always on** (a home server, mini PC, Raspberry Pi, or a small rented Linux server). It keeps your encrypted backups, and later your friends' too. Run this on it:
 
-It prints almost nothing: it opens the control page when it finishes (where your 24 recovery words are shown to write down), and adds **Buddybackup** to your app menu, so from then on you open it with a click and never need a terminal. (`bb open` does the same from a shell.)
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh | sh -s -- server
+  ```
 
-Join a friend's group by adding their invite: `... | sh -s -- setup --invite <their invite>`.
+  It makes your keys, starts at boot, and prints one code.
 
-### A server or container that runs an app
+- **Your desktop**, for choosing what to protect and managing everything. Run:
 
-On the control page: Computers, Add a computer, Make the command. Paste that one line in the container as root. It installs `bb`, links to your storage, starts at boot, and prints a short code to paste back on the page. After that, "Protect something" picks the app.
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh | sh
+  ```
+
+  It opens the Buddybackup app (and adds it to your app menu). Paste the server's code there, write down your 24 recovery words when the app shows them, and choose what to protect. No terminal needed after that.
+
+### An app in a container
+
+In the app: Computers, Add a computer, Make the command. Paste that one line in the container as root. It installs `bb`, links to your server, starts at boot, and prints a short code to paste back in the app.
+
+### Updating
+
+The app's Computers page updates everything you own (desktop, server, containers) from the newest GitHub release, one machine at a time, and rolls back by itself if something goes wrong.
 
 ## What it does
 
