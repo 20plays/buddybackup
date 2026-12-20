@@ -79,7 +79,7 @@ DE="$HOME/.local/share/applications/buddybackup.desktop"
 [ -f "$HOME/.local/share/icons/hicolor/scalable/apps/buddybackup.svg" ] && pass "with an icon" || fail "no icon"
 kill $(cat "$T/ui.pid") 2>/dev/null; rm -f "$H/ui-url"; sleep 0.5
 O1="$("$BB" --home "$H" open)"; echo "$O1" | grep -q "^Control page: http://127.0.0.1:[0-9]*/#" && pass "bb open starts the page by itself" || fail "open: $O1"
-U1="${O1#Control page: }"; PID1="$(pgrep -nx -f "$BB --home $H ui --port 0" || true)"; [ -n "$PID1" ] && PIDS="$PIDS $PID1"
+U1="${O1#Control page: }"; PID1="$(pgrep -f "$H ui --port 0" | head -1 || true)"; [ -n "$PID1" ] && PIDS="$PIDS $PID1"
 O2="$("$BB" --home "$H" open)"; [ "$O1" = "$O2" ] && pass "opening again reuses the running page" || fail "second open differs"
 P="${U1#http://127.0.0.1:}"; P="${P%%/*}"; TK="${U1#*#}"
 curl -s -H "x-bb-token: $TK" "http://127.0.0.1:$P/api/overview" | grep -q machines && pass "and it is the real controller" || fail "page not serving"
