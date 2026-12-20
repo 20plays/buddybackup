@@ -18,21 +18,65 @@ pub struct BackupSummary {
     /// Things worth telling the owner once (skipped files, repos over the cap, ...).
     #[serde(default)]
     pub notes: Vec<String>,
-    /// "backed-up", "unchanged" (nothing sent) or "held" (waiting for the owner).
-    #[serde(default = "backed_up")]
-    pub outcome: String,
+    #[serde(default)]
+    pub outcome: Outcome,
     #[serde(default)]
     pub held: Option<String>,
 }
 
-fn backed_up() -> String {
-    "backed-up".into()
+/// What a backup run did. Sent as "backed-up", "unchanged" or "held".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Outcome {
+    /// A new encrypted copy was made.
+    #[default]
+    BackedUp,
+    /// Nothing changed since the last backup; nothing was sent.
+    Unchanged,
+    /// Waiting for the owner's decision; nothing was sent.
+    Held,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::BackedUp => "backed-up",
+            Outcome::Unchanged => "unchanged",
+            Outcome::Held => "held",
+        }
+    }
 }
 
 impl BackupSummary {
     /// True when there is a new blob to hand to the store or node.
     pub fn has_blob(&self) -> bool {
-        self.outcome == "backed-up"
+        self.outcome == Outcome::BackedUp
+    }
+}
+
+/// Per-item replacements for a plugin's restore commands, e.g. for an app that runs in Docker
+/// (`docker stop <name>`) where the plugin assumes systemd.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct HookOverride {
+    #[serde(default)]
+    pub stop: Option<String>,
+    #[serde(default)]
+    pub start: Option<String>,
+    #[serde(default)]
+    pub health: Option<String>,
+}
+
+impl HookOverride {
+    /// Hooks for an app running in the Docker container `name` (its data on this machine).
+    pub fn docker(name: &str) -> Self {
+        let n = crate::exec::shq(name);
+        HookOverride {
+            stop: Some(format!("docker stop {n}")),
+            start: Some(format!("docker start {n}")),
+            health: Some(format!(
+                "docker inspect -f '{{{{.State.Running}}}}' {n} | grep -q true"
+            )),
+        }
     }
 }
 
@@ -50,6 +94,8 @@ pub struct ItemSpec {
     pub state_dir: PathBuf,
     /// Git servers: `tips` (default) or `full`; overrides the plugin's setting.
     pub repos_mode: Option<String>,
+    /// Restore commands that replace the plugin's (an app in Docker, say).
+    pub hooks: Option<HookOverride>,
 }
 
 impl ItemSpec {
@@ -59,12 +105,50 @@ impl ItemSpec {
         if let Some(r) = &self.repos_mode {
             m.source.repos_mode = Some(r.clone());
         }
+        if let Some(h) = &self.hooks {
+            if h.stop.is_some() {
+                m.restore.stop = h.stop.clone();
+            }
+            if h.start.is_some() {
+                m.restore.start = h.start.clone();
+            }
+            if h.health.is_some() {
+                m.restore.health = h.health.clone();
+            }
+        }
         Ok(m)
     }
 
-
     pub fn simple(plugin: &str, name: &str, data_dir: Option<&Path>) -> Self {
-        ItemSpec { name: name.into(), plugin: plugin.into(), data_dir: data_dir.map(Path::to_path_buf), target: None, files: None, state_dir: std::env::temp_dir(), repos_mode: None }
+        ItemSpec {
+            name: name.into(),
+            plugin: plugin.into(),
+            data_dir: data_dir.map(Path::to_path_buf),
+            target: None,
+            files: None,
+            state_dir: std::env::temp_dir(),
+            repos_mode: None,
+            hooks: None,
+        }
+    }
+
+    /// Whether watching files can notice changes to this item. Not for apps in another
+    /// container (their files aren't here), and not for apps backed up through a dump
+    /// command (a database server, a git server dump): their changes aren't files here.
+    pub fn watchable(&self) -> bool {
+        if self.plugin == "files" {
+            return true;
+        }
+        if !self
+            .target
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty() || t == "host")
+        {
+            return false;
+        }
+        self.manifest().is_ok_and(|m| {
+            m.source.dump.is_none() && (!m.source.sqlite.is_empty() || !m.source.include.is_empty())
+        })
     }
     fn tgt(&self) -> Result<Target> {
         Target::from_opt(self.target.as_deref())
@@ -104,26 +188,56 @@ pub struct CopyStatus {
 
 /// Snapshot to a plain file (no store); used when a node, not a folder, takes the blob.
 /// For a held or unchanged loose-file set the file is not created and `has_blob()` is false.
-pub fn snapshot_file(spec: &ItemSpec, recipient: &age::pq::Recipient, out: &Path) -> Result<BackupSummary> {
+pub fn snapshot_file(
+    spec: &ItemSpec,
+    recipient: &age::pq::Recipient,
+    out: &Path,
+) -> Result<BackupSummary> {
     let item = spec.name.clone();
     let mk = |info: snapshot::SnapshotInfo| BackupSummary {
-        item: item.clone(), sqlite: info.sqlite, files: info.files, size: info.size, sha256: info.sha256, notes: info.warnings, outcome: backed_up(), held: None,
+        item: item.clone(),
+        sqlite: info.sqlite,
+        files: info.files,
+        size: info.size,
+        sha256: info.sha256,
+        notes: info.warnings,
+        outcome: Outcome::BackedUp,
+        held: None,
     };
     if spec.plugin == "files" {
-        let cfg = spec.files.as_ref().context("this item is a file set but has no paths")?;
+        let cfg = spec
+            .files
+            .as_ref()
+            .context("this item is a file set but has no paths")?;
         let run = files::backup(&spec.name, cfg, &spec.state_dir, recipient, out).map_err(|e| {
             let _ = std::fs::remove_file(out);
             e.context("snapshot failed; the previous backup (if any) is untouched")
         })?;
-        let blank = |outcome: &str, held: Option<String>, notes: Vec<String>| BackupSummary { item: item.clone(), sqlite: 0, files: 0, size: 0, sha256: String::new(), notes, outcome: outcome.into(), held };
+        let blank = |outcome: Outcome, held: Option<String>, notes: Vec<String>| BackupSummary {
+            item: item.clone(),
+            sqlite: 0,
+            files: 0,
+            size: 0,
+            sha256: String::new(),
+            notes,
+            outcome,
+            held,
+        };
         return Ok(match run.outcome {
             files::Outcome::BackedUp(info) => mk(info),
-            files::Outcome::Unchanged => blank("unchanged", None, run.notes),
-            files::Outcome::Held(h) => blank("held", Some(h.reason), run.notes),
+            files::Outcome::Unchanged => blank(Outcome::Unchanged, None, run.notes),
+            files::Outcome::Held(h) => blank(Outcome::Held, Some(h.reason), run.notes),
         });
     }
     let manifest = spec.manifest()?;
-    let info = snapshot::create(&manifest, spec.data_dir.as_deref(), &spec.tgt()?, recipient, out).map_err(|e| {
+    let info = snapshot::create(
+        &manifest,
+        spec.data_dir.as_deref(),
+        &spec.tgt()?,
+        recipient,
+        out,
+    )
+    .map_err(|e| {
         let _ = std::fs::remove_file(out);
         e.context("snapshot failed; the previous backup (if any) is untouched")
     })?;
@@ -131,7 +245,11 @@ pub fn snapshot_file(spec: &ItemSpec, recipient: &age::pq::Recipient, out: &Path
 }
 
 /// Back up into a local folder store (safe atomic replace).
-pub fn backup(spec: &ItemSpec, store: &Path, recipient: &age::pq::Recipient) -> Result<BackupSummary> {
+pub fn backup(
+    spec: &ItemSpec,
+    store: &Path,
+    recipient: &age::pq::Recipient,
+) -> Result<BackupSummary> {
     let store = LocalStore::open(store)?;
     let incoming = store.begin(&spec.name)?;
     let sum = snapshot_file(spec, recipient, &incoming.path)?;
@@ -140,17 +258,31 @@ pub fn backup(spec: &ItemSpec, store: &Path, recipient: &age::pq::Recipient) -> 
         return Ok(sum);
     }
     let meta = store.commit(incoming, &sum.sha256, sum.size)?;
-    Ok(BackupSummary { size: meta.size, sha256: meta.sha256, ..sum })
+    Ok(BackupSummary {
+        size: meta.size,
+        sha256: meta.sha256,
+        ..sum
+    })
 }
 
-pub fn restore_item(spec: &ItemSpec, store: &Path, identity: &age::pq::Identity, kind: RestoreKind) -> Result<RestoreSummary> {
+pub fn restore_item(
+    spec: &ItemSpec,
+    store: &Path,
+    identity: &age::pq::Identity,
+    kind: RestoreKind,
+) -> Result<RestoreSummary> {
     let store = LocalStore::open(store)?;
     let (blob, _meta) = store.current_verified(&spec.name)?;
     restore_blob(spec, &blob, identity, kind)
 }
 
 /// Restore from an encrypted blob that is already on disk and hash-checked.
-pub fn restore_blob(spec: &ItemSpec, blob: &Path, identity: &age::pq::Identity, kind: RestoreKind) -> Result<RestoreSummary> {
+pub fn restore_blob(
+    spec: &ItemSpec,
+    blob: &Path,
+    identity: &age::pq::Identity,
+    kind: RestoreKind,
+) -> Result<RestoreSummary> {
     restore_input(spec, restore::Input::Encrypted(blob, identity), kind)
 }
 
@@ -159,18 +291,36 @@ pub fn restore_plain(spec: &ItemSpec, plain: &Path, kind: RestoreKind) -> Result
     restore_input(spec, restore::Input::Plain(plain), kind)
 }
 
-fn restore_input(spec: &ItemSpec, input: restore::Input<'_>, kind: RestoreKind) -> Result<RestoreSummary> {
+fn restore_input(
+    spec: &ItemSpec,
+    input: restore::Input<'_>,
+    kind: RestoreKind,
+) -> Result<RestoreSummary> {
     let mode = match &kind {
         RestoreKind::Verify => restore::Mode::VerifyOnly,
         RestoreKind::Extract(p) => restore::Mode::ExtractTo(p.clone()),
         RestoreKind::InPlace => restore::Mode::InPlace,
     };
     if spec.plugin == "files" {
-        let (n, aside) = files::restore(input, mode)?;
-        return Ok(RestoreSummary { item: spec.name.clone(), kind, files: n, sqlite_checked: 0, healthy: false, aside, warnings: vec![] });
+        let r = files::restore(input, mode)?;
+        return Ok(RestoreSummary {
+            item: spec.name.clone(),
+            kind,
+            files: r.files,
+            sqlite_checked: 0,
+            healthy: false,
+            aside: r.aside,
+            warnings: r.warnings,
+        });
     }
     let manifest = spec.manifest()?;
-    let rep = restore::restore(&manifest, spec.data_dir.as_deref(), &spec.tgt()?, input, mode)?;
+    let rep = restore::restore(
+        &manifest,
+        spec.data_dir.as_deref(),
+        &spec.tgt()?,
+        input,
+        mode,
+    )?;
     Ok(RestoreSummary {
         item: spec.name.clone(),
         kind,
@@ -187,22 +337,42 @@ fn restore_input(spec: &ItemSpec, input: restore::Input<'_>, kind: RestoreKind) 
 pub fn fingerprint(spec: &ItemSpec) -> Result<String> {
     use sha2::{Digest, Sha256};
     if spec.plugin == "files" {
-        return files::current_fingerprint(&spec.name, spec.files.as_ref().context("no paths")?, &spec.state_dir);
+        return files::current_fingerprint(
+            &spec.name,
+            spec.files.as_ref().context("no paths")?,
+            &spec.state_dir,
+        );
     }
     let m = spec.manifest()?;
-    let dir = spec.data_dir.clone().unwrap_or_else(|| m.source.data_dir.clone());
+    let dir = spec
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| m.source.data_dir.clone());
     let (inc, exc) = (m.include_set()?, m.exclude_set()?);
     let mut h = Sha256::new();
-    for e in walkdir::WalkDir::new(&dir).sort_by_file_name().into_iter().filter_map(|e| e.ok()) {
+    for e in walkdir::WalkDir::new(&dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !e.file_type().is_file() {
             continue;
         }
-        let rel = e.path().strip_prefix(&dir)?.to_string_lossy().replace('\\', "/");
+        let rel = e
+            .path()
+            .strip_prefix(&dir)?
+            .to_string_lossy()
+            .replace('\\', "/");
         if exc.is_match(&rel) || !(inc.is_match(&rel) || m.source.sqlite.contains(&rel)) {
             continue;
         }
         let md = e.metadata()?;
-        let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let mt = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         h.update(format!("{rel}:{}:{mt}\n", md.len()).as_bytes());
     }
     // A live SQLite database in WAL mode keeps recent writes in "-wal" until a checkpoint, so the
@@ -210,7 +380,12 @@ pub fn fingerprint(spec: &ItemSpec) -> Result<String> {
     for db in &m.source.sqlite {
         let wal = dir.join(format!("{db}-wal"));
         if let Ok(md) = std::fs::metadata(&wal) {
-            let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            let mt = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             h.update(format!("{db}-wal:{}:{mt}\n", md.len()).as_bytes());
         }
     }
@@ -218,7 +393,13 @@ pub fn fingerprint(spec: &ItemSpec) -> Result<String> {
 }
 
 pub fn copy_status(item: &str, store: &Path) -> CopyStatus {
-    let mut s = CopyStatus { item: item.to_string(), size: None, sha256: None, age_secs: None, error: None };
+    let mut s = CopyStatus {
+        item: item.to_string(),
+        size: None,
+        sha256: None,
+        age_secs: None,
+        error: None,
+    };
     let st = match LocalStore::open(store) {
         Ok(st) => st,
         Err(e) => {
@@ -226,6 +407,9 @@ pub fn copy_status(item: &str, store: &Path) -> CopyStatus {
             return s;
         }
     };
+    if !st.has_current(item) {
+        return s; // no backup yet: a state, not an error
+    }
     match st.current_verified(item) {
         Ok((_p, meta)) => {
             let now = std::time::SystemTime::now()
@@ -236,13 +420,7 @@ pub fn copy_status(item: &str, store: &Path) -> CopyStatus {
             s.sha256 = Some(meta.sha256);
             s.age_secs = Some(now.saturating_sub(meta.created_unix));
         }
-        Err(e) => {
-            // "no backup yet" is a state, not an error; corruption is an error.
-            let m = format!("{e:#}");
-            if !m.contains("no backup of") {
-                s.error = Some(m);
-            }
-        }
+        Err(e) => s.error = Some(format!("{e:#}")),
     }
     s
 }

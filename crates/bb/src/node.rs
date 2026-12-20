@@ -27,6 +27,25 @@ const INVITE_PREFIX: &str = "bbinv1-";
 const MAX_HEADER: u32 = 1024 * 1024;
 const TOMBSTONE_KEEP_SECS: u64 = 7 * 24 * 3600;
 const SYNC_EVERY: Duration = Duration::from_secs(300);
+/// A status younger than this is served from memory; an older one is refreshed in the background.
+const STATUS_FRESH_SECS: u64 = 60;
+/// The encrypted list of item names, kept as an ordinary item so friends hold it too. After a
+/// total loss, `bb recover` gets it back, so items can be found by name again.
+pub const NAMES_ITEM: &str = "__bb_names__";
+
+/// Item names starting with this are bb's own and can't be used by anyone else.
+pub fn is_reserved(item: &str) -> bool {
+    item.starts_with("__bb")
+}
+
+/// A file in the node's scratch space that must be deleted once it has been sent
+/// (decrypted copies and copies fetched from friends).
+pub fn is_scratch_blob(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        n.starts_with("plain.") || n.starts_with("fetched.")
+    })
+}
 
 // -------------------------------------------------------------------- wire
 
@@ -43,25 +62,50 @@ pub enum PeerReq {
         low: bool,
     },
     /// Answered with `PeerResp::Blob` then raw bytes.
-    Get { key: String, slot: String },
-    Delete { key: String },
-    Undelete { key: String },
-    Unpin { key: String },
+    Get {
+        key: String,
+        slot: String,
+    },
+    Delete {
+        key: String,
+    },
+    Undelete {
+        key: String,
+    },
+    Unpin {
+        key: String,
+    },
     List,
     /// The group's signed member list.
     Members,
     /// The creator pushes a new signed list; others adopt it only if it verifies.
-    SetMembers { members: Vec<Member>, meta: crate::group::GroupMeta },
+    SetMembers {
+        members: Vec<Member>,
+        meta: crate::group::GroupMeta,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum PeerResp {
     Ok,
-    Full { used: u64, quota: u64 },
+    Full {
+        used: u64,
+        quota: u64,
+    },
     Err(String),
-    List { items: Vec<(String, ItemState)>, used: u64, quota: u64 },
-    Group { members: Vec<Member>, meta: Option<crate::group::GroupMeta> },
-    Blob { sha256: String, size: u64 },
+    List {
+        items: Vec<(String, ItemState)>,
+        used: u64,
+        quota: u64,
+    },
+    Group {
+        members: Vec<Member>,
+        meta: Option<crate::group::GroupMeta>,
+    },
+    Blob {
+        sha256: String,
+        size: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,10 +118,16 @@ pub enum OwnerReq {
         #[serde(default)]
         low: bool,
     },
-    Get { item: String, pinned: bool },
+    Get {
+        item: String,
+        pinned: bool,
+    },
     /// Like Get, but the node decrypts first (for agents that hold no key). The answer is the
     /// plain snapshot stream, sent over the encrypted connection only to enrolled machines.
-    GetPlain { item: String, pinned: bool },
+    GetPlain {
+        item: String,
+        pinned: bool,
+    },
     Status,
     Pin {
         item: String,
@@ -85,9 +135,15 @@ pub enum OwnerReq {
         #[serde(default)]
         replace: bool,
     },
-    Unpin { item: String },
-    Delete { item: String },
-    Undelete { item: String },
+    Unpin {
+        item: String,
+    },
+    Delete {
+        item: String,
+    },
+    Undelete {
+        item: String,
+    },
     Sync,
     /// A one-time invite for a friend (creator only).
     Invite,
@@ -98,11 +154,17 @@ pub enum OwnerReq {
     /// The owner wrote the words down: delete them from this server.
     PhraseDone,
     /// Join a friend's group with their invite (done by this node, so it can live on the server).
-    Join { invite: String, name: String, addr: Option<String> },
+    Join {
+        invite: String,
+        name: String,
+        addr: Option<String>,
+    },
     /// A one-time ticket so one of the owner's own machines (an agent in a container) can use this node.
     MachineTicket,
     /// Remove a friend from the group (creator only).
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -113,7 +175,10 @@ pub enum OwnerResp {
     Status(NodeStatus),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+/// What one friend holds for us: item states, bytes used, quota.
+type PeerList = (HashMap<String, ItemState>, u64, u64);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub items: Vec<ItemCoverage>,
     pub peers: Vec<PeerInfo>,
@@ -124,7 +189,7 @@ pub struct NodeStatus {
     pub has_key: bool,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub name: String,
     pub reachable: bool,
@@ -134,23 +199,31 @@ pub struct PeerInfo {
     pub holding: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemCoverage {
     pub name: String,
+    /// The opaque store key (so a cached status can be refreshed from the store).
+    #[serde(default)]
+    pub key: String,
     pub state: ItemState,
     /// Friends holding a verified-hash match of the current copy.
     pub holders: Vec<String>,
     pub pin_holders: Vec<String>,
 }
 
-pub(crate) async fn write_msg<T: Serialize>(send: &mut iroh::endpoint::SendStream, m: &T) -> Result<()> {
+pub(crate) async fn write_msg<T: Serialize>(
+    send: &mut iroh::endpoint::SendStream,
+    m: &T,
+) -> Result<()> {
     let b = serde_json::to_vec(m)?;
     send.write_all(&(b.len() as u32).to_be_bytes()).await?;
     send.write_all(&b).await?;
     Ok(())
 }
 
-pub(crate) async fn read_msg<T: for<'a> Deserialize<'a>>(recv: &mut iroh::endpoint::RecvStream) -> Result<T> {
+pub(crate) async fn read_msg<T: for<'a> Deserialize<'a>>(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<T> {
     let mut l = [0u8; 4];
     recv.read_exact(&mut l).await?;
     let n = u32::from_be_bytes(l);
@@ -167,7 +240,11 @@ pub(crate) async fn send_file(send: &mut iroh::endpoint::SendStream, path: &Path
 }
 
 /// Read exactly `size` bytes of body into `dest`.
-pub(crate) async fn recv_file(recv: &mut iroh::endpoint::RecvStream, dest: &Path, size: u64) -> Result<()> {
+pub(crate) async fn recv_file(
+    recv: &mut iroh::endpoint::RecvStream,
+    dest: &Path,
+    size: u64,
+) -> Result<()> {
     let mut f = tokio::fs::File::create(dest).await?;
     let mut limited = recv.take(size);
     let n = tokio::io::copy(&mut limited, &mut f).await?;
@@ -183,6 +260,9 @@ pub struct Node {
     pub home: Arc<Home>,
     pub ep: Endpoint,
     lock: Arc<tokio::sync::Mutex<()>>, // serialises group.json / invites / sync passes
+    /// The last sync's result, so a status request doesn't have to call every friend.
+    last: Arc<std::sync::Mutex<Option<(u64, NodeStatus)>>>,
+    syncing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for Node {
@@ -200,7 +280,13 @@ pub struct JoinHandler(pub Node);
 
 impl Node {
     pub fn new(home: Arc<Home>, ep: Endpoint) -> Self {
-        Node { home, ep, lock: Arc::new(tokio::sync::Mutex::new(())) }
+        Node {
+            home,
+            ep,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+            last: Arc::default(),
+            syncing: Arc::default(),
+        }
     }
 
     fn cfg(&self) -> Result<NodeCfg> {
@@ -212,8 +298,16 @@ impl Node {
     }
 
     fn replicas(&self, owner: &str) -> Result<LocalStore> {
-        ensure!(owner.len() == 64 && owner.bytes().all(|b| b.is_ascii_hexdigit()), "bad owner id");
-        LocalStore::open(self.cfg()?.store.join("replicas").join(owner.to_ascii_lowercase()))
+        ensure!(
+            owner.len() == 64 && owner.bytes().all(|b| b.is_ascii_hexdigit()),
+            "bad owner id"
+        );
+        LocalStore::open(
+            self.cfg()?
+                .store
+                .join("replicas")
+                .join(owner.to_ascii_lowercase()),
+        )
     }
 
     fn me(&self) -> String {
@@ -225,7 +319,11 @@ impl Node {
     }
 
     fn names(&self) -> HashMap<String, String> {
-        self.names_path().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        self.names_path()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     fn putters_path(&self) -> Result<PathBuf> {
@@ -234,16 +332,28 @@ impl Node {
 
     /// Which linked agent (node ID) put this item here, if one did.
     pub fn putter(&self, item: &str) -> Option<String> {
-        let m: HashMap<String, String> = self.putters_path().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let m: HashMap<String, String> = self
+            .putters_path()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
         m.get(item).cloned()
     }
 
     fn set_putter(&self, item: &str, id: &str) -> Result<()> {
         let p = self.putters_path()?;
-        let mut m: HashMap<String, String> = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        m.insert(item.to_string(), id.to_string());
-        std::fs::write(&p, serde_json::to_vec(&m)?)?;
-        Ok(())
+        self.home.locked(|| {
+            let mut m: HashMap<String, String> = std::fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            if m.get(item).map(String::as_str) == Some(id) {
+                return Ok(());
+            }
+            m.insert(item.to_string(), id.to_string());
+            home::write_private(&p, &serde_json::to_string(&m)?)
+        })
     }
 
     fn low_path(&self) -> Result<PathBuf> {
@@ -251,7 +361,11 @@ impl Node {
     }
 
     fn low_keys(&self) -> Vec<String> {
-        self.low_path().ok().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        self.low_path()
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
     }
 
     fn set_low(&self, item: &str, low: bool) -> Result<()> {
@@ -271,12 +385,34 @@ impl Node {
     }
 
     fn remember_name(&self, item: &str) -> Result<()> {
+        if item == NAMES_ITEM {
+            return Ok(());
+        }
         let mut n = self.names();
         if n.insert(store::item_key(item), item.to_string()).is_none() {
             let p = self.names_path()?;
             std::fs::create_dir_all(p.parent().unwrap())?;
             home::write_private(&p, &serde_json::to_string_pretty(&n)?)?;
+            self.publish_names(&n)?;
         }
+        Ok(())
+    }
+
+    /// Store the name list, encrypted to the owner's key, as an item friends keep too.
+    /// Needs this node to hold the key (a server always does); otherwise it is skipped.
+    fn publish_names(&self, names: &HashMap<String, String>) -> Result<()> {
+        let Some(idp) = self.cfg()?.identity else {
+            return Ok(());
+        };
+        let rec = bb_core::crypto::parse_recipient(
+            &bb_core::crypto::recipient_from_identity_file(&idp)?,
+        )?;
+        let blob = bb_core::crypto::encrypt_bytes(&rec, serde_json::to_string(names)?.as_bytes())?;
+        let own = self.own()?;
+        let inc = own.begin(NAMES_ITEM)?;
+        std::fs::write(&inc.path, &blob)?;
+        let (sha, size) = store::sha256_file(&inc.path)?;
+        own.commit(inc, &sha, size)?;
         Ok(())
     }
 
@@ -289,7 +425,10 @@ impl Node {
     }
 
     fn save_tombstones(&self, t: &HashMap<String, u64>) -> Result<()> {
-        home::write_private(&self.cfg()?.store.join("tombstones.json"), &serde_json::to_string(t)?)
+        home::write_private(
+            &self.cfg()?.store.join("tombstones.json"),
+            &serde_json::to_string(t)?,
+        )
     }
 
     fn member_addr(&self, m: &Member) -> Result<EndpointAddr> {
@@ -304,7 +443,12 @@ impl Node {
     /// Other members, in this item's deterministic placement order.
     pub fn placement(&self, key: &str) -> Vec<Member> {
         let me = self.me();
-        let mut v: Vec<Member> = self.home.members().into_iter().filter(|m| m.id != me).collect();
+        let mut v: Vec<Member> = self
+            .home
+            .members()
+            .into_iter()
+            .filter(|m| m.id != me)
+            .collect();
         v.sort_by_key(|m| {
             let mut h = Sha256::new();
             h.update(key.as_bytes());
@@ -327,7 +471,13 @@ impl Node {
 
     /// One request to a friend. `upload` streams a file after the header; `download`
     /// receives the raw body that follows a `Blob` answer.
-    async fn call(&self, m: &Member, req: &PeerReq, upload: Option<&Path>, download: Option<&Path>) -> Result<PeerResp> {
+    async fn call(
+        &self,
+        m: &Member,
+        req: &PeerReq,
+        upload: Option<&Path>,
+        download: Option<&Path>,
+    ) -> Result<PeerResp> {
         let conn = self.connect(m, PEER_ALPN).await?;
         let r = tokio::time::timeout(Duration::from_secs(600), async {
             let (mut send, mut recv) = conn.open_bi().await?;
@@ -347,7 +497,7 @@ impl Node {
         r.map_err(|_| anyhow::anyhow!("{} took too long", m.name))?
     }
 
-    async fn peer_list(&self, m: &Member) -> Result<(HashMap<String, ItemState>, u64, u64)> {
+    async fn peer_list(&self, m: &Member) -> Result<PeerList> {
         match self.call(m, &PeerReq::List, None, None).await? {
             PeerResp::List { items, used, quota } => Ok((items.into_iter().collect(), used, quota)),
             PeerResp::Err(e) => bail!("{e}"),
@@ -379,11 +529,17 @@ impl Node {
         let me = self.me();
         let friends: Vec<Member> = members.into_iter().filter(|m| m.id != me).collect();
         let names = self.names();
+        if !names.is_empty() && own.state(NAMES_ITEM).current.is_none() {
+            if let Err(e) = self.publish_names(&names) {
+                eprintln!("couldn't save the list of item names: {e:#}");
+            }
+        }
+        let names_key = store::item_key(NAMES_ITEM);
         let keys: Vec<String> = own.keys();
         let mut warnings = vec![];
 
         // What each friend holds for us.
-        let mut views: HashMap<String, Option<(HashMap<String, ItemState>, u64, u64)>> = HashMap::new();
+        let mut views: HashMap<String, Option<PeerList>> = HashMap::new();
         for m in &friends {
             match self.peer_list(m).await {
                 Ok(v) => {
@@ -410,62 +566,139 @@ impl Node {
             if let Some(cur) = &st.current {
                 let mut have = 0usize;
                 for m in &order {
-                    let Some(Some((theirs, _, _))) = views.get(&m.id) else { continue };
+                    let Some(Some((theirs, _, _))) = views.get(&m.id) else {
+                        continue;
+                    };
                     let t = theirs.get(key);
-                    let holds = t.and_then(|t| t.current.as_ref()).is_some_and(|c| c.sha256 == cur.sha256);
+                    let holds = t
+                        .and_then(|t| t.current.as_ref())
+                        .is_some_and(|c| c.sha256 == cur.sha256);
                     if holds {
                         have += 1;
                         cur_holders.push(m.name.clone());
-                    } else if have + (0) < want && st.pending_delete.is_none() {
+                    } else if have < want && st.pending_delete.is_none() {
                         // placement spill: a failed friend is skipped, the next one is tried
                         match own.current_verified(&item_ref) {
                             Ok((blob, _)) => {
-                                match self.call(m, &PeerReq::Put { key: key.clone(), slot: "current".into(), sha256: cur.sha256.clone(), size: cur.size, low: low_keys.contains(key) }, Some(&blob), None).await {
+                                match self
+                                    .call(
+                                        m,
+                                        &PeerReq::Put {
+                                            key: key.clone(),
+                                            slot: "current".into(),
+                                            sha256: cur.sha256.clone(),
+                                            size: cur.size,
+                                            low: low_keys.contains(key),
+                                        },
+                                        Some(&blob),
+                                        None,
+                                    )
+                                    .await
+                                {
                                     Ok(PeerResp::Ok) => {
                                         have += 1;
                                         cur_holders.push(m.name.clone());
                                     }
-                                    Ok(PeerResp::Full { used, quota }) => warnings.push(format!("{} is full ({} of {} bytes); using another friend", m.name, used, quota)),
-                                    Ok(PeerResp::Err(e)) => warnings.push(format!("{} refused a copy: {e}", m.name)),
+                                    Ok(PeerResp::Full { used, quota }) => warnings.push(format!(
+                                        "{} is full ({} of {} bytes); using another friend",
+                                        m.name, used, quota
+                                    )),
+                                    Ok(PeerResp::Err(e)) => {
+                                        warnings.push(format!("{} refused a copy: {e}", m.name))
+                                    }
                                     Ok(_) => {}
-                                    Err(e) => warnings.push(format!("copy to {} failed: {e:#}", m.name)),
+                                    Err(e) => {
+                                        warnings.push(format!("copy to {} failed: {e:#}", m.name))
+                                    }
                                 }
                             }
                             Err(e) => {
-                                warnings.push(format!("local copy of {} is unusable: {e:#}", names.get(key).unwrap_or(key)));
+                                warnings.push(format!(
+                                    "local copy of {} is unusable: {e:#}",
+                                    names.get(key).unwrap_or(key)
+                                ));
                                 break;
                             }
                         }
                     }
-                    if have >= want {
-                        // keep going only to sync deletes below
+                }
+                // Friends past the ones that are needed, still holding an older copy: it would
+                // never be refreshed, so let it go (after the usual 6 hours).
+                if have >= want {
+                    for m in &order {
+                        if cur_holders.contains(&m.name) {
+                            continue;
+                        }
+                        let Some(Some((theirs, _, _))) = views.get(&m.id) else {
+                            continue;
+                        };
+                        let stale = theirs.get(key).is_some_and(|t| {
+                            t.pending_delete.is_none()
+                                && t.current.as_ref().is_some_and(|c| c.sha256 != cur.sha256)
+                        });
+                        if stale {
+                            let _ = self
+                                .call(m, &PeerReq::Delete { key: key.clone() }, None, None)
+                                .await;
+                        }
                     }
                 }
             }
             // Pin, delete countdown, tombstones: apply to every friend that holds something.
             for m in &order {
-                let Some(Some((theirs, _, _))) = views.get(&m.id) else { continue };
-                let t = theirs.get(key).cloned().unwrap_or(ItemState { current: None, pinned: None, pending_delete: None });
+                let Some(Some((theirs, _, _))) = views.get(&m.id) else {
+                    continue;
+                };
+                let t = theirs.get(key).cloned().unwrap_or(ItemState {
+                    current: None,
+                    pinned: None,
+                    pending_delete: None,
+                });
                 // pin
                 match (&st.pinned, &t.pinned) {
-                    (Some(p), tp) if tp.as_ref().map(|x| x.sha256.as_str()) != Some(p.sha256.as_str()) => {
+                    (Some(p), tp)
+                        if tp.as_ref().map(|x| x.sha256.as_str()) != Some(p.sha256.as_str()) =>
+                    {
                         // only the friends chosen for the current copy hold the pin, plus any who already do
                         let chosen = cur_holders.contains(&m.name) || tp.is_some();
                         if chosen {
                             if let Ok((blob, _)) = own.pinned_verified(&item_ref) {
-                                match self.call(m, &PeerReq::Put { key: key.clone(), slot: "pinned".into(), sha256: p.sha256.clone(), size: p.size, low: low_keys.contains(key) }, Some(&blob), None).await {
+                                match self
+                                    .call(
+                                        m,
+                                        &PeerReq::Put {
+                                            key: key.clone(),
+                                            slot: "pinned".into(),
+                                            sha256: p.sha256.clone(),
+                                            size: p.size,
+                                            low: low_keys.contains(key),
+                                        },
+                                        Some(&blob),
+                                        None,
+                                    )
+                                    .await
+                                {
                                     Ok(PeerResp::Ok) => pin_holders.push(m.name.clone()),
-                                    Ok(PeerResp::Full { .. }) => warnings.push(format!("{} has no room for the pinned copy", m.name)),
-                                    Ok(PeerResp::Err(e)) => warnings.push(format!("{} refused the pin: {e}", m.name)),
+                                    Ok(PeerResp::Full { .. }) => warnings.push(format!(
+                                        "{} has no room for the pinned copy",
+                                        m.name
+                                    )),
+                                    Ok(PeerResp::Err(e)) => {
+                                        warnings.push(format!("{} refused the pin: {e}", m.name))
+                                    }
                                     Ok(_) => {}
-                                    Err(e) => warnings.push(format!("pin to {} failed: {e:#}", m.name)),
+                                    Err(e) => {
+                                        warnings.push(format!("pin to {} failed: {e:#}", m.name))
+                                    }
                                 }
                             }
                         }
                     }
                     (Some(_), Some(_)) => pin_holders.push(m.name.clone()),
                     (None, Some(_)) => {
-                        let _ = self.call(m, &PeerReq::Unpin { key: key.clone() }, None, None).await;
+                        let _ = self
+                            .call(m, &PeerReq::Unpin { key: key.clone() }, None, None)
+                            .await;
                     }
                     _ => {}
                 }
@@ -473,17 +706,25 @@ impl Node {
                 if t.current.is_some() {
                     match (st.pending_delete.is_some(), t.pending_delete.is_some()) {
                         (true, false) => {
-                            let _ = self.call(m, &PeerReq::Delete { key: key.clone() }, None, None).await;
+                            let _ = self
+                                .call(m, &PeerReq::Delete { key: key.clone() }, None, None)
+                                .await;
                         }
-                        (false, true) if st.current.is_some() => {
-                            let _ = self.call(m, &PeerReq::Undelete { key: key.clone() }, None, None).await;
+                        (false, true) if cur_holders.contains(&m.name) => {
+                            let _ = self
+                                .call(m, &PeerReq::Undelete { key: key.clone() }, None, None)
+                                .await;
                         }
                         _ => {}
                     }
                 }
             }
+            if *key == names_key {
+                continue; // bb's own name list: replicated like the rest, never shown
+            }
             coverage.push(ItemCoverage {
                 name: names.get(key).cloned().unwrap_or_else(|| key.clone()),
+                key: key.clone(),
                 state: st,
                 holders: cur_holders,
                 pin_holders,
@@ -493,8 +734,13 @@ impl Node {
         for key in tombs.keys() {
             for m in &friends {
                 if let Some(Some((theirs, _, _))) = views.get(&m.id) {
-                    if theirs.get(key).is_some_and(|t| t.current.is_some() && t.pending_delete.is_none()) {
-                        let _ = self.call(m, &PeerReq::Delete { key: key.clone() }, None, None).await;
+                    if theirs
+                        .get(key)
+                        .is_some_and(|t| t.current.is_some() && t.pending_delete.is_none())
+                    {
+                        let _ = self
+                            .call(m, &PeerReq::Delete { key: key.clone() }, None, None)
+                            .await;
                     }
                 }
             }
@@ -503,27 +749,112 @@ impl Node {
         for m in &friends {
             match views.get(&m.id) {
                 Some(Some((theirs, used, quota))) => {
-                    let holding = theirs.values().filter(|t| t.current.is_some() || t.pinned.is_some()).count();
-                    peers.push(PeerInfo { name: m.name.clone(), reachable: true, used: *used, quota: *quota, holding });
+                    let holding = theirs
+                        .values()
+                        .filter(|t| t.current.is_some() || t.pinned.is_some())
+                        .count();
+                    peers.push(PeerInfo {
+                        name: m.name.clone(),
+                        reachable: true,
+                        used: *used,
+                        quota: *quota,
+                        holding,
+                    });
                 }
-                _ => peers.push(PeerInfo { name: m.name.clone(), reachable: false, used: 0, quota: 0, holding: 0 }),
+                _ => peers.push(PeerInfo {
+                    name: m.name.clone(),
+                    reachable: false,
+                    used: 0,
+                    quota: 0,
+                    holding: 0,
+                }),
             }
         }
-        let reachable = peers.iter().filter(|p| p.reachable).count();
-        if reachable < cfg.copies {
-            warnings.insert(0, format!("Only {reachable} friend(s) reachable; {} copies wanted", cfg.copies));
-        }
-        for c in &coverage {
-            if c.state.current.is_some() && c.state.pending_delete.is_none() && c.holders.len() < cfg.copies {
-                warnings.push(format!("`{}` has {} of {} friend copies", c.name, c.holders.len(), cfg.copies));
+        // With no friends in the group yet, missing friend copies are expected, not a warning.
+        if !friends.is_empty() {
+            let reachable = peers.iter().filter(|p| p.reachable).count();
+            if reachable < cfg.copies {
+                warnings.insert(
+                    0,
+                    format!(
+                        "Only {reachable} friend(s) reachable; {} copies wanted",
+                        cfg.copies
+                    ),
+                );
+            }
+            for c in &coverage {
+                if c.state.current.is_some()
+                    && c.state.pending_delete.is_none()
+                    && c.holders.len() < cfg.copies
+                {
+                    warnings.push(format!(
+                        "`{}` has {} of {} friend copies",
+                        c.name,
+                        c.holders.len(),
+                        cfg.copies
+                    ));
+                }
             }
         }
         for p in &peers {
             if p.reachable && p.quota > 0 && p.used * 5 >= p.quota * 4 {
-                warnings.push(format!("{} is {}% full for you", p.name, p.used * 100 / p.quota));
+                warnings.push(format!(
+                    "{} is {}% full for you",
+                    p.name,
+                    p.used * 100 / p.quota
+                ));
             }
         }
-        Ok(NodeStatus { items: coverage, peers, wanted_copies: cfg.copies, warnings, has_key: cfg.identity.is_some() })
+        let status = NodeStatus {
+            items: coverage,
+            peers,
+            wanted_copies: cfg.copies,
+            warnings,
+            has_key: cfg.identity.is_some(),
+        };
+        *self.last.lock().unwrap() = Some((home::now(), status.clone()));
+        Ok(status)
+    }
+
+    /// What friends hold, without calling them all every time: the last sync's answer with
+    /// this node's own item states read fresh. A stale answer is refreshed in the background.
+    pub async fn status(&self) -> Result<NodeStatus> {
+        let cached = self.last.lock().unwrap().clone();
+        let Some((at, mut s)) = cached else {
+            return self.sync().await;
+        };
+        if home::now().saturating_sub(at) > STATUS_FRESH_SECS
+            && !self.syncing.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let n = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = n.sync().await {
+                    eprintln!("sync failed: {e:#}");
+                }
+                n.syncing.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        let own = self.own()?;
+        for c in &mut s.items {
+            if !c.key.is_empty() {
+                c.state = own.state(&format!("key:{}", c.key));
+            }
+        }
+        // Items stored since that sync aren't in it yet.
+        let names = self.names();
+        for k in own.keys() {
+            if k != store::item_key(NAMES_ITEM) && !s.items.iter().any(|c| c.key == k) {
+                let state = own.state(&format!("key:{k}"));
+                s.items.push(ItemCoverage {
+                    name: names.get(&k).cloned().unwrap_or_else(|| k.clone()),
+                    key: k,
+                    state,
+                    holders: vec![],
+                    pin_holders: vec![],
+                });
+            }
+        }
+        Ok(s)
     }
 
     /// Pull the member list from other members; adopt the newest one the creator signed.
@@ -533,7 +864,11 @@ impl Node {
             if m.id == me {
                 continue;
             }
-            if let Ok(PeerResp::Group { members, meta: Some(meta) }) = self.call(&m, &PeerReq::Members, None, None).await {
+            if let Ok(PeerResp::Group {
+                members,
+                meta: Some(meta),
+            }) = self.call(&m, &PeerReq::Members, None, None).await
+            {
                 let _ = crate::group::adopt(&self.home, members, meta);
             }
         }
@@ -542,7 +877,14 @@ impl Node {
     // ------------------------------------------------------- owner requests
 
     /// Take a finished encrypted blob from `src`, make it the current copy, replicate.
-    async fn owner_put(&self, item: &str, sha: &str, size: u64, low: bool, src: &Path) -> Result<String> {
+    async fn owner_put(
+        &self,
+        item: &str,
+        sha: &str,
+        size: u64,
+        low: bool,
+        src: &Path,
+    ) -> Result<String> {
         let own = self.own()?;
         let inc = own.begin(item)?;
         if let Err(e) = std::fs::copy(src, &inc.path) {
@@ -554,15 +896,27 @@ impl Node {
         self.set_low(item, low)?;
         // Replicate now rather than waiting for the timer.
         let st = self.sync().await?;
-        let held = st.items.iter().find(|c| c.name == item).map(|c| c.holders.len()).unwrap_or(0);
-        let mut note = format!("stored; {held} of {} friend copies in place", st.wanted_copies);
+        let held = st
+            .items
+            .iter()
+            .find(|c| c.name == item)
+            .map(|c| c.holders.len())
+            .unwrap_or(0);
+        let mut note = format!(
+            "stored; {held} of {} friend copies in place",
+            st.wanted_copies
+        );
         for w in st.warnings.iter().take(3) {
             note.push_str(&format!("\nwarning: {w}"));
         }
         Ok(note)
     }
 
-    async fn owner_op(&self, item: &str, f: impl FnOnce(&LocalStore, &str) -> Result<String>) -> Result<String> {
+    async fn owner_op(
+        &self,
+        item: &str,
+        f: impl FnOnce(&LocalStore, &str) -> Result<String>,
+    ) -> Result<String> {
         let own = self.own()?;
         let mut note = f(&own, item)?;
         let st = self.sync().await?;
@@ -591,21 +945,27 @@ impl ProtocolHandler for OwnerHandler {
             conn.close(1u32.into(), b"not one of your machines");
             return Ok(());
         };
-        let caller = if who.is_agent() { Caller::Agent(peer.clone()) } else { Caller::Controller };
+        let caller = if who.is_agent() {
+            Caller::Agent(peer.clone())
+        } else {
+            Caller::Controller
+        };
         let node = self.0.clone();
         let r: Result<()> = async {
             let (mut send, mut recv) = conn.accept_bi().await?;
             let req: OwnerReq = read_msg(&mut recv).await?;
             let mut blob_to_send: Option<PathBuf> = None;
-            let resp = match handle_owner(&node, req, &mut recv, &mut blob_to_send, caller.clone()).await {
+            let resp = match handle_owner(&node, req, &mut recv, &mut blob_to_send, caller.clone())
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => OwnerResp::Err(format!("{e:#}")),
             };
             write_msg(&mut send, &resp).await?;
             if let Some(p) = blob_to_send {
                 let sent = send_file(&mut send, &p).await;
-                if p.file_name().map_or(false, |n| n.to_string_lossy().starts_with("plain.")) {
-                    let _ = std::fs::remove_file(&p); // decrypted scratch copy: never leave it behind, even if the link dropped
+                if is_scratch_blob(&p) {
+                    let _ = std::fs::remove_file(&p); // decrypted or fetched scratch copy: never leave it behind, even if the link dropped
                 }
                 sent?;
             }
@@ -621,38 +981,70 @@ impl ProtocolHandler for OwnerHandler {
     }
 }
 
-async fn handle_owner(node: &Node, req: OwnerReq, recv: &mut iroh::endpoint::RecvStream, out: &mut Option<PathBuf>, caller: Caller) -> Result<OwnerResp> {
+async fn handle_owner(
+    node: &Node,
+    req: OwnerReq,
+    recv: &mut iroh::endpoint::RecvStream,
+    out: &mut Option<PathBuf>,
+    caller: Caller,
+) -> Result<OwnerResp> {
     if let OwnerReq::Put { size, .. } = req {
         // Receive the body to a scratch file first, so a dropped connection never half-writes.
         let scratch = node.cfg()?.store.join("scratch");
         std::fs::create_dir_all(&scratch)?;
-        let tmp = scratch.join(format!("put.{}.{}.tmp", std::process::id(), home::now()));
-        let r = async {
-            recv_file(recv, &tmp, size).await?;
-            owner_local(node, req, Some(&tmp), out, caller).await
-        }
-        .await;
-        let _ = std::fs::remove_file(&tmp);
-        return r;
+        let tmp = home::TempFile::new(scratch.join(format!("put.{}.tmp", home::unique())));
+        recv_file(recv, tmp.path(), size).await?;
+        return owner_local(node, req, Some(tmp.path()), out, caller).await;
     }
     owner_local(node, req, None, out, caller).await
 }
 
 /// Every owner operation, with a Put body given as a finished file. The network handler
 /// and an agent on the same install both end up here.
-pub async fn owner_local(node: &Node, req: OwnerReq, body: Option<&Path>, out: &mut Option<PathBuf>, caller: Caller) -> Result<OwnerResp> {
+pub async fn owner_local(
+    node: &Node,
+    req: OwnerReq,
+    body: Option<&Path>,
+    out: &mut Option<PathBuf>,
+    caller: Caller,
+) -> Result<OwnerResp> {
+    let named = match &req {
+        OwnerReq::Put { item, .. }
+        | OwnerReq::Get { item, .. }
+        | OwnerReq::GetPlain { item, .. }
+        | OwnerReq::Pin { item, .. }
+        | OwnerReq::Unpin { item }
+        | OwnerReq::Delete { item }
+        | OwnerReq::Undelete { item } => Some(item.as_str()),
+        _ => None,
+    };
+    if named.is_some_and(is_reserved) {
+        bail!("names starting with __bb are bb's own; pick another name");
+    }
     if let Caller::Agent(id) = &caller {
         // A linked agent may only touch what it put here itself, and can't administer the node.
         let item = match &req {
-            OwnerReq::Invite | OwnerReq::RecoveryTicket | OwnerReq::MachineTicket | OwnerReq::Phrase | OwnerReq::PhraseDone | OwnerReq::Join { .. } | OwnerReq::Remove { .. } => bail!("only your controller can do that, not an agent"),
-            OwnerReq::Put { item, .. } | OwnerReq::Get { item, .. } | OwnerReq::GetPlain { item, .. } | OwnerReq::Pin { item, .. } | OwnerReq::Unpin { item } | OwnerReq::Delete { item } | OwnerReq::Undelete { item } => Some(item.clone()),
+            OwnerReq::Invite
+            | OwnerReq::RecoveryTicket
+            | OwnerReq::MachineTicket
+            | OwnerReq::Phrase
+            | OwnerReq::PhraseDone
+            | OwnerReq::Join { .. }
+            | OwnerReq::Remove { .. } => bail!("only your controller can do that, not an agent"),
+            OwnerReq::Put { item, .. }
+            | OwnerReq::Get { item, .. }
+            | OwnerReq::GetPlain { item, .. }
+            | OwnerReq::Pin { item, .. }
+            | OwnerReq::Unpin { item }
+            | OwnerReq::Delete { item }
+            | OwnerReq::Undelete { item } => Some(item.clone()),
             OwnerReq::Status | OwnerReq::Sync => None,
         };
         if let Some(item) = item {
             match node.putter(&item) {
-                Some(p) if &p != id => bail!("`{item}` belongs to another machine; an agent can only use its own items"),
+                Some(p) if &p != id => bail!("another computer already backs up something called `{item}` here. Give this one a different name"),
                 None if !matches!(req, OwnerReq::Put { .. }) => bail!("`{item}` isn't one of this agent's items"),
-                None if node.names().contains_key(&item) => bail!("`{item}` already exists and isn't this agent's"),
+                None if node.names().contains_key(&store::item_key(&item)) => bail!("another computer already backs up something called `{item}` here. Give this one a different name"),
                 _ => {}
             }
         }
@@ -668,14 +1060,20 @@ pub async fn owner_local(node: &Node, req: OwnerReq, body: Option<&Path>, out: &
     Ok(match (resp, &caller) {
         // An agent sees only its own items in status.
         (OwnerResp::Status(mut s), Caller::Agent(id)) => {
-            s.items.retain(|c| node.putter(&c.name).as_deref() == Some(id.as_str()));
+            s.items
+                .retain(|c| node.putter(&c.name).as_deref() == Some(id.as_str()));
             OwnerResp::Status(s)
         }
         (r, _) => r,
     })
 }
 
-async fn owner_local_inner(node: &Node, req: OwnerReq, body: Option<&Path>, out: &mut Option<PathBuf>) -> Result<OwnerResp> {
+async fn owner_local_inner(
+    node: &Node,
+    req: OwnerReq,
+    body: Option<&Path>,
+    out: &mut Option<PathBuf>,
+) -> Result<OwnerResp> {
     Ok(match req {
         OwnerReq::Put { item, sha256, size, low } => {
             let src = body.context("put without a body")?;
@@ -686,7 +1084,7 @@ async fn owner_local_inner(node: &Node, req: OwnerReq, body: Option<&Path>, out:
             let local = if pinned { own.pinned_verified(&item) } else { own.current_verified(&item) };
             let (path, meta) = match local {
                 Ok(x) => x,
-                Err(_) => fetch_from_friends(node, &item, pinned).await?,
+                Err(_) => fetch_from_friends(node, &item, pinned).await?, // a scratch copy, deleted once sent
             };
             *out = Some(path);
             OwnerResp::Blob { sha256: meta.sha256, size: meta.size }
@@ -699,16 +1097,18 @@ async fn owner_local_inner(node: &Node, req: OwnerReq, body: Option<&Path>, out:
                 Ok(x) => x,
                 Err(_) => fetch_from_friends(node, &item, pinned).await?,
             };
+            let _fetched = is_scratch_blob(&blob).then(|| home::TempFile::new(blob.clone()));
             let scratch = node.cfg()?.store.join("scratch");
             std::fs::create_dir_all(&scratch)?;
-            let plain = scratch.join(format!("plain.{}.{}.tmp", std::process::id(), home::now()));
-            let p2 = plain.clone();
+            // Decrypted data: deleted on any error here, and by the sender once it has gone out.
+            let plain = home::TempFile::new(scratch.join(format!("plain.{}.tmp", home::unique())));
+            let p2 = plain.path().to_path_buf();
             tokio::task::spawn_blocking(move || bb_core::restore::decrypt_to(&blob, &bb_core::ops::load_identity(&idp)?, &p2)).await??;
-            let (sha256, size) = store::sha256_file(&plain)?;
-            *out = Some(plain);
+            let (sha256, size) = store::sha256_file(plain.path())?;
+            *out = Some(plain.keep());
             OwnerResp::Blob { sha256, size }
         }
-        OwnerReq::Status => OwnerResp::Status(node.sync().await?),
+        OwnerReq::Status => OwnerResp::Status(node.status().await?),
         OwnerReq::Invite => OwnerResp::Ok { note: make_invite(&node.home)? },
         OwnerReq::Phrase => OwnerResp::Ok { note: std::fs::read_to_string(node.home.0.join("recovery-phrase.txt")).map(|t| t.trim().to_string()).unwrap_or_default() },
         OwnerReq::PhraseDone => {
@@ -717,7 +1117,7 @@ async fn owner_local_inner(node: &Node, req: OwnerReq, body: Option<&Path>, out:
         }
         OwnerReq::Join { invite, name, addr } => OwnerResp::Ok { note: join(&node.home, &invite, &name, addr.filter(|a| !a.is_empty())).await? },
         OwnerReq::RecoveryTicket => OwnerResp::Ok { note: make_recovery_ticket(&node.home)? },
-        OwnerReq::MachineTicket => OwnerResp::Ok { note: crate::net::make_ticket(&node.home)? },
+        OwnerReq::MachineTicket => OwnerResp::Ok { note: crate::net::make_ticket(&node.home, crate::net::TicketFor::Agent)? },
         OwnerReq::Remove { name } => OwnerResp::Ok { note: remove_member(node, &name).await? },
         OwnerReq::Sync => {
             let s = node.sync().await?;
@@ -726,7 +1126,7 @@ async fn owner_local_inner(node: &Node, req: OwnerReq, body: Option<&Path>, out:
         OwnerReq::Pin { item, replace } => OwnerResp::Ok {
             note: node.owner_op(&item, move |own, i| {
                 if let Some(p) = own.state(i).pinned {
-                    ensure!(replace, "`{i}` is already pinned (from {} ago). Pinning again replaces that pin and it can't be brought back; confirm with --replace", fmt_secs(home::now().saturating_sub(p.created_unix)));
+                    ensure!(replace, "`{i}` already has a safety copy (from {} ago). Replacing it loses that copy for good, so it has to be asked for on purpose", fmt_secs(home::now().saturating_sub(p.created_unix)));
                 }
                 own.pin(i)?;
                 Ok("pinned the current verified copy".into())
@@ -759,20 +1159,42 @@ fn fmt_secs(s: u64) -> String {
 
 /// The local copy is missing or unusable: ask friends in placement order; skip any copy
 /// whose bytes do not match the hash it advertises.
-async fn fetch_from_friends(node: &Node, item: &str, pinned: bool) -> Result<(PathBuf, store::BlobMeta)> {
+async fn fetch_from_friends(
+    node: &Node,
+    item: &str,
+    pinned: bool,
+) -> Result<(PathBuf, store::BlobMeta)> {
     let key = store::item_key(item);
     let cfg = node.cfg()?;
-    let tmp_dir = cfg.store.join("fetch");
+    let tmp_dir = cfg.store.join("scratch");
     std::fs::create_dir_all(&tmp_dir)?;
     let mut last = String::from("no friends in the group yet");
     for m in node.placement(&key) {
-        let dest = tmp_dir.join(format!("{key}.{}.tmp", home::now()));
+        let dest = tmp_dir.join(format!("fetched.{key}.{}.tmp", home::unique()));
         let slot = if pinned { "pinned" } else { "current" };
-        match node.call(&m, &PeerReq::Get { key: key.clone(), slot: slot.into() }, None, Some(&dest)).await {
+        match node
+            .call(
+                &m,
+                &PeerReq::Get {
+                    key: key.clone(),
+                    slot: slot.into(),
+                },
+                None,
+                Some(&dest),
+            )
+            .await
+        {
             Ok(PeerResp::Blob { sha256, size }) => {
                 let (sha, n) = store::sha256_file(&dest)?;
                 if sha == sha256 && n == size {
-                    return Ok((dest, store::BlobMeta { sha256: sha, size: n, created_unix: home::now() }));
+                    return Ok((
+                        dest,
+                        store::BlobMeta {
+                            sha256: sha,
+                            size: n,
+                            created_unix: home::now(),
+                        },
+                    ));
                 }
                 last = format!("{} sent a copy whose hash did not match; skipped", m.name);
                 let _ = std::fs::remove_file(&dest);
@@ -781,6 +1203,7 @@ async fn fetch_from_friends(node: &Node, item: &str, pinned: bool) -> Result<(Pa
             Ok(_) => {}
             Err(e) => last = format!("{e:#}"),
         }
+        let _ = std::fs::remove_file(&dest);
     }
     bail!("couldn't get `{item}` from any friend: {last}")
 }
@@ -825,22 +1248,44 @@ fn check_key(k: &str) -> Result<String> {
     Ok(format!("key:{k}"))
 }
 
-async fn handle_peer(node: &Node, peer: &str, req: PeerReq, recv: &mut iroh::endpoint::RecvStream, out: &mut Option<PathBuf>) -> Result<PeerResp> {
+async fn handle_peer(
+    node: &Node,
+    peer: &str,
+    req: PeerReq,
+    recv: &mut iroh::endpoint::RecvStream,
+    out: &mut Option<PathBuf>,
+) -> Result<PeerResp> {
     let cfg = node.cfg()?;
     let st = node.replicas(peer)?; // this friend's own folder, nobody else's
     Ok(match req {
-        PeerReq::Put { key, slot, sha256, size, low } => {
+        PeerReq::Put {
+            key,
+            slot,
+            sha256,
+            size,
+            low,
+        } => {
             ensure!(slot == "current" || slot == "pinned", "bad slot");
             let item = check_key(&key)?;
             // Quota: only growth counts; replacing a copy frees its old bytes.
-            let old = if slot == "pinned" { st.pinned_size(&item) } else { st.current_size(&item) };
+            let old = if slot == "pinned" {
+                st.pinned_size(&item)
+            } else {
+                st.current_size(&item)
+            };
             let used = st.usage();
             if used.saturating_sub(old) + size > cfg.quota_bytes {
-                return Ok(PeerResp::Full { used, quota: cfg.quota_bytes });
+                return Ok(PeerResp::Full {
+                    used,
+                    quota: cfg.quota_bytes,
+                });
             }
             // Low-priority data (loose files) doesn't take the last 10%: it waits, so app data never has to.
             if low && old == 0 && used + size > cfg.quota_bytes / 10 * 9 {
-                return Ok(PeerResp::Full { used, quota: cfg.quota_bytes });
+                return Ok(PeerResp::Full {
+                    used,
+                    quota: cfg.quota_bytes,
+                });
             }
             let inc = st.begin(&item)?;
             if let Err(e) = recv_file(recv, &inc.path, size).await {
@@ -852,11 +1297,18 @@ async fn handle_peer(node: &Node, peer: &str, req: PeerReq, recv: &mut iroh::end
         }
         PeerReq::Get { key, slot } => {
             let item = check_key(&key)?;
-            let r = if slot == "pinned" { st.pinned_verified(&item) } else { st.current_verified(&item) };
+            let r = if slot == "pinned" {
+                st.pinned_verified(&item)
+            } else {
+                st.current_verified(&item)
+            };
             match r {
                 Ok((p, m)) => {
                     *out = Some(p);
-                    PeerResp::Blob { sha256: m.sha256, size: m.size }
+                    PeerResp::Blob {
+                        sha256: m.sha256,
+                        size: m.size,
+                    }
                 }
                 Err(e) => PeerResp::Err(format!("{e:#}")),
             }
@@ -874,11 +1326,21 @@ async fn handle_peer(node: &Node, peer: &str, req: PeerReq, recv: &mut iroh::end
             PeerResp::Ok
         }
         PeerReq::List => PeerResp::List {
-            items: st.keys().into_iter().map(|k| { let s = st.state(&format!("key:{k}")); (k, s) }).collect(),
+            items: st
+                .keys()
+                .into_iter()
+                .map(|k| {
+                    let s = st.state(&format!("key:{k}"));
+                    (k, s)
+                })
+                .collect(),
             used: st.usage(),
             quota: cfg.quota_bytes,
         },
-        PeerReq::Members => PeerResp::Group { members: node.home.members(), meta: node.home.group_meta() },
+        PeerReq::Members => PeerResp::Group {
+            members: node.home.members(),
+            meta: node.home.group_meta(),
+        },
         PeerReq::SetMembers { members, meta } => {
             let _g = node.lock.lock().await;
             match crate::group::adopt(&node.home, members, meta) {
@@ -889,17 +1351,38 @@ async fn handle_peer(node: &Node, peer: &str, req: PeerReq, recv: &mut iroh::end
     })
 }
 
-/// Friends' replicas expire on their own clock: run this every minute.
+/// Friends' replicas expire on their own clock: run this every minute. Copies held for
+/// someone who is no longer in the group start their 6-hour countdown, and half-received
+/// uploads older than a day are removed.
 pub fn sweep_replicas(node: &Node) {
     let Ok(cfg) = node.cfg() else { return };
+    let now = home::now();
+    let members: Vec<String> = node
+        .home
+        .members()
+        .into_iter()
+        .map(|m| m.id.to_ascii_lowercase())
+        .collect();
     let dir = cfg.store.join("replicas");
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        if let Ok(st) = LocalStore::open(e.path()) {
-            let _ = st.sweep(home::now());
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let Ok(st) = LocalStore::open(e.path()) else {
+                continue;
+            };
+            let owner = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if !members.is_empty() && !members.contains(&owner) {
+                for k in st.keys() {
+                    let _ = st.mark_delete(&format!("key:{k}"), now);
+                }
+            }
+            let _ = st.sweep(now);
+            st.clean_stale_temp(24 * 3600);
         }
     }
-    let _ = node.own().map(|o| o.sweep(home::now()));
+    if let Ok(o) = node.own() {
+        let _ = o.sweep(now);
+        o.clean_stale_temp(24 * 3600);
+    }
 }
 
 pub fn spawn_background(node: Node) {
@@ -931,7 +1414,11 @@ struct JoinReq {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum JoinResp {
-    Ok { inviter: Member, members: Vec<Member>, meta: crate::group::GroupMeta },
+    Ok {
+        inviter: Member,
+        members: Vec<Member>,
+        meta: crate::group::GroupMeta,
+    },
     Err(String),
 }
 
@@ -971,7 +1458,11 @@ async fn join_redeem(node: &Node, peer: &str, req: JoinReq) -> Result<JoinResp> 
         };
         inv.remove(pos);
         node.home.save_invites(&inv)?;
-        new_member = Member { id: peer.to_string(), name: req.name, addr: None };
+        new_member = Member {
+            id: peer.to_string(),
+            name: req.name,
+            addr: None,
+        };
         // Only the creator can add people, and the list it sends is signed.
         let (m, g) = crate::group::change(&node.home, |v| {
             if !v.iter().any(|x| x.id == peer) {
@@ -985,79 +1476,149 @@ async fn join_redeem(node: &Node, peer: &str, req: JoinReq) -> Result<JoinResp> 
     eprintln!("`{}` joined the group", new_member.name);
     push_members(node, &members, &meta, Some(peer)).await;
     let inviter = members.iter().find(|m| m.id == node.me()).cloned().unwrap();
-    Ok(JoinResp::Ok { inviter, members, meta })
+    Ok(JoinResp::Ok {
+        inviter,
+        members,
+        meta,
+    })
 }
 
 /// Tell every other member about a new signed list (best effort; they also pull it on sync).
-async fn push_members(node: &Node, members: &[Member], meta: &crate::group::GroupMeta, skip: Option<&str>) {
+async fn push_members(
+    node: &Node,
+    members: &[Member],
+    meta: &crate::group::GroupMeta,
+    skip: Option<&str>,
+) {
     let me = node.me();
-    for m in members.iter().filter(|m| m.id != me && Some(m.id.as_str()) != skip) {
-        let _ = node.call(m, &PeerReq::SetMembers { members: members.to_vec(), meta: meta.clone() }, None, None).await;
+    for m in members
+        .iter()
+        .filter(|m| m.id != me && Some(m.id.as_str()) != skip)
+    {
+        let _ = node
+            .call(
+                m,
+                &PeerReq::SetMembers {
+                    members: members.to_vec(),
+                    meta: meta.clone(),
+                },
+                None,
+                None,
+            )
+            .await;
     }
 }
 
 /// Creator only: drop a member. They are refused from the next request on.
 pub async fn remove_member(node: &Node, name: &str) -> Result<String> {
     let me = node.me();
-    let victim = node.home.members().into_iter().find(|m| m.name == name).with_context(|| format!("no member called `{name}`"))?;
-    ensure!(victim.id != me, "you can't remove yourself from your own group");
+    let victim = node
+        .home
+        .members()
+        .into_iter()
+        .find(|m| m.name == name)
+        .with_context(|| format!("no member called `{name}`"))?;
+    ensure!(
+        victim.id != me,
+        "you can't remove yourself from your own group"
+    );
     let _g = node.lock.lock().await;
     let (members, meta) = crate::group::change(&node.home, |v| {
         v.retain(|m| m.id != victim.id);
         Ok(())
     })?;
     push_members(node, &members, &meta, Some(&victim.id)).await;
-    Ok(format!("Removed {name}. Others learn it now or on their next sync."))
+    Ok(format!(
+        "Removed {name}. Others learn it now or on their next sync."
+    ))
 }
 
 pub fn make_invite(home: &Home) -> Result<String> {
     home.node_cfg()?;
     let id = home.secret_key()?.public();
     let meta = home.group_meta().context("this node has no group yet")?;
-    ensure!(meta.creator == id.to_string(), "only the group's creator can invite people; ask them for an invite");
+    ensure!(
+        meta.creator == id.to_string(),
+        "only the group's creator can invite people; ask them for an invite"
+    );
     let token = home::random_token()?;
     let mut inv = home.invites();
-    inv.push(home::Ticket { token: hex::encode(token), expires_unix: home::now() + 24 * 3600 });
+    inv.push(home::Ticket {
+        token: hex::encode(token),
+        expires_unix: home::now() + 24 * 3600,
+        kind: None,
+    });
     home.save_invites(&inv)?;
     let mut raw = id.as_bytes().to_vec();
     raw.extend_from_slice(&token);
-    Ok(format!("{INVITE_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)))
+    Ok(format!(
+        "{INVITE_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    ))
 }
 
 /// `bb node join <invite>`: become a member; learn the group.
-pub async fn join(home: &Home, invite: &str, my_name: &str, inviter_addr: Option<String>) -> Result<String> {
-    let cfg = home.node_cfg()?;
-    let _ = cfg;
-    let body = invite.trim().strip_prefix(INVITE_PREFIX).context("not a buddybackup invite (they start with bbinv1-)")?;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).context("the invite is damaged")?;
+pub async fn join(
+    home: &Home,
+    invite: &str,
+    my_name: &str,
+    inviter_addr: Option<String>,
+) -> Result<String> {
+    home.node_cfg()?;
+    let body = invite
+        .trim()
+        .strip_prefix(INVITE_PREFIX)
+        .context("not a buddybackup invite (they start with bbinv1-)")?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .context("the invite is damaged")?;
     ensure!(raw.len() == 48, "the invite is incomplete; copy all of it");
-    let id = EndpointId::from_bytes(raw[..32].try_into().unwrap()).context("the invite is damaged")?;
+    let id =
+        EndpointId::from_bytes(raw[..32].try_into().unwrap()).context("the invite is damaged")?;
     let token = hex::encode(&raw[32..]);
     let ep = crate::net::endpoint(home, vec![]).await?;
     let mut addr = EndpointAddr::new(id);
     if let Some(a) = &inviter_addr {
         addr = addr.with_ip_addr(a.parse().with_context(|| format!("bad address {a}"))?);
     }
-    let conn = match tokio::time::timeout(Duration::from_secs(15), ep.connect(addr, JOIN_ALPN)).await {
-        Err(_) => bail!("the inviter didn't answer; is their node running?"),
-        Ok(Err(e)) => bail!("couldn't reach the inviter: {e:#}"),
-        Ok(Ok(c)) => c,
-    };
+    let conn =
+        match tokio::time::timeout(Duration::from_secs(15), ep.connect(addr, JOIN_ALPN)).await {
+            Err(_) => bail!("the inviter didn't answer; is their node running?"),
+            Ok(Err(e)) => bail!("couldn't reach the inviter: {e:#}"),
+            Ok(Ok(c)) => c,
+        };
     let (mut send, mut recv) = conn.open_bi().await?;
-    write_msg(&mut send, &JoinReq { token, name: my_name.to_string() }).await?;
+    write_msg(
+        &mut send,
+        &JoinReq {
+            token,
+            name: my_name.to_string(),
+        },
+    )
+    .await?;
     send.finish()?;
     let resp: JoinResp = read_msg(&mut recv).await?;
     conn.close(0u32.into(), b"done");
     ep.close().await;
     match resp {
         JoinResp::Err(e) => bail!("{e}"),
-        JoinResp::Ok { mut inviter, members, meta } => {
+        JoinResp::Ok {
+            mut inviter,
+            members,
+            meta,
+        } => {
             // The invite came from the creator; their key signs the list, and we pin it.
-            ensure!(meta.creator == id.to_string(), "the invite wasn't from the group's creator; refusing");
+            ensure!(
+                meta.creator == id.to_string(),
+                "the invite wasn't from the group's creator; refusing"
+            );
             crate::group::verify(&meta, &members)?;
             inviter.addr = inviter_addr;
             let me = home.secret_key()?.public().to_string();
-            ensure!(members.iter().any(|m| m.id == me), "the creator's list doesn't include this node");
+            ensure!(
+                members.iter().any(|m| m.id == me),
+                "the creator's list doesn't include this node"
+            );
             let v: Vec<Member> = members
                 .into_iter()
                 .map(|mut m| {
@@ -1086,7 +1647,12 @@ pub async fn owner_call(
     download: Option<&Path>,
     timeout: Duration,
 ) -> Result<OwnerResp> {
-    let conn = match tokio::time::timeout(Duration::from_secs(15), ep.connect(node.clone(), OWNER_ALPN)).await {
+    let conn = match tokio::time::timeout(
+        Duration::from_secs(15),
+        ep.connect(node.clone(), OWNER_ALPN),
+    )
+    .await
+    {
         Err(_) => bail!("the node didn't answer; it may be off or unreachable"),
         Ok(Err(e)) => bail!("couldn't reach the node: {e:#}"),
         Ok(Ok(c)) => c,
@@ -1109,12 +1675,13 @@ pub async fn owner_call(
     match r {
         Err(_) => bail!("the node took too long to answer"),
         Ok(Err(e)) if format!("{e:#}").contains("not one of your machines") => {
-            bail!("the node doesn't know this machine. Enroll it with a ticket from `bb node ticket`")
+            bail!(
+                "the node doesn't know this machine. Enroll it with a ticket from `bb node ticket`"
+            )
         }
         Ok(r) => r,
     }
 }
-
 
 // ----------------------------------------------------------------- recovery
 
@@ -1130,17 +1697,24 @@ pub fn make_recovery_ticket(home: &Home) -> Result<String> {
     let creator: EndpointId = meta.creator.parse()?;
     let mut raw = me.as_bytes().to_vec();
     raw.extend_from_slice(creator.as_bytes());
-    Ok(format!("{RECOVERY_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)))
+    Ok(format!(
+        "{RECOVERY_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    ))
 }
 
 /// `bb recover`: with the node key restored from the phrase, re-learn the group from one
 /// friend, then pull back every encrypted copy friends hold for us.
 pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> Result<String> {
     let body = ticket.trim().strip_prefix(RECOVERY_PREFIX).context("not a recovery ticket (they start with bbrec1-). Ask a friend to run `bb node recovery-ticket`")?;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).context("the ticket is damaged")?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .context("the ticket is damaged")?;
     ensure!(raw.len() == 64, "the ticket is incomplete; copy all of it");
-    let friend = EndpointId::from_bytes(raw[..32].try_into().unwrap()).context("the ticket is damaged")?;
-    let creator = EndpointId::from_bytes(raw[32..].try_into().unwrap()).context("the ticket is damaged")?;
+    let friend =
+        EndpointId::from_bytes(raw[..32].try_into().unwrap()).context("the ticket is damaged")?;
+    let creator =
+        EndpointId::from_bytes(raw[32..].try_into().unwrap()).context("the ticket is damaged")?;
     let ep = crate::net::endpoint(home, vec![]).await?;
     let node = Node::new(Arc::new(Home(home.0.clone())), ep.clone());
     let r = async {
@@ -1172,7 +1746,7 @@ pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> 
                     }
                     let tmp = node.cfg()?.store.join("scratch");
                     std::fs::create_dir_all(&tmp)?;
-                    let dest = tmp.join(format!("recover.{key}.{slot}.tmp"));
+                    let dest = tmp.join(format!("recover.{key}.{slot}.{}.tmp", home::unique()));
                     match node.call(&m, &PeerReq::Get { key: key.clone(), slot: slot.into() }, None, Some(&dest)).await {
                         Ok(PeerResp::Blob { sha256, size }) => {
                             let (sha, n) = store::sha256_file(&dest)?;
@@ -1191,7 +1765,24 @@ pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> 
                 }
             }
         }
-        Ok(format!("Rejoined the group ({} members). Recovered {got} encrypted copies from friends{}.", home.members().len(), if skipped > 0 { format!("; {skipped} unusable copies skipped") } else { String::new() }))
+        // Get the item names back, so items can be restored by name again.
+        let mut listed = String::new();
+        if let Ok((blob, _)) = own.current_verified(NAMES_ITEM) {
+            let idp = node.cfg()?.identity.context("this node has no key")?;
+            let names: Option<HashMap<String, String>> = std::fs::read(&blob)
+                .ok()
+                .and_then(|b| bb_core::crypto::decrypt_bytes(&bb_core::ops::load_identity(&idp).ok()?, &b).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            if let Some(n) = names {
+                let p = node.names_path()?;
+                std::fs::create_dir_all(p.parent().unwrap())?;
+                home::write_private(&p, &serde_json::to_string_pretty(&n)?)?;
+                let mut v: Vec<&String> = n.values().collect();
+                v.sort();
+                listed = format!("\nYour items: {}. Add each one again with the same name (in the app, or `bb agent add-item`) and restore it.", v.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "));
+            }
+        }
+        Ok(format!("Rejoined the group ({} members). Recovered {got} encrypted copies from friends{}.{listed}", home.members().len(), if skipped > 0 { format!("; {skipped} unusable copies skipped") } else { String::new() }))
     }
     .await;
     ep.close().await;

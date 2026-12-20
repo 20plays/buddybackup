@@ -5,7 +5,7 @@ set -euo pipefail
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-ctr.XXXXXX)"
 PIDS=""
-trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
+trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; for p in $PIDS; do i=0; while kill -0 $p 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export BB_NO_OPEN=1 BB_FORCE_DESKTOP=1 BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2
@@ -27,7 +27,7 @@ TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.
 get() { curl -s -H "x-bb-token: $TOK" "$U$1"; }
 post() { curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d "$1" $U/api/do; }
 post "{\"op\":\"pair\",\"ticket\":\"$PAIR\"}" | grep -q '"text":"srv"' && pass "desktop connected to the server from the page" || fail "pair"
-get /api/overview | grep -q '"have_key":true' && pass "page knows the public key" || fail "have_key"
+get /api/overview | grep -q '"has_agent":true' && pass "page knows the public key" || fail "has_agent"
 
 echo "== the page makes the container command"
 CMDJ="$(post '{"op":"machine-command","machine":"srv"}')"
@@ -35,6 +35,10 @@ CMD="$(printf '%s' "$CMDJ" | python3 -c 'import json,sys; print(json.load(sys.st
 case "$CMD" in "curl -fsSL "*"install.sh | sh -s -- connect --key age1pq1"*" --node bbenr1-"*) pass "command has the key and a one-time code";; *) echo "$CMDJ"; fail "bad command";; esac
 KEY="$(echo "$CMD" | sed -n 's/.*--key \([^ ]*\) .*/\1/p')"; CODE="$(echo "$CMD" | sed -n 's/.*--node \([^ ]*\).*/\1/p')"
 post '{"op":"machine-command","machine":"srv","arg":"not-a-key"}' | grep -qi "public key" && pass "a wrong key is refused" || fail "bad key accepted"
+# A container's code only lets it back up: it can't be turned into control of the server.
+EVIL="$(post '{"op":"machine-command","machine":"srv"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])' | sed -n 's/.*--node \([^ ]*\).*/\1/p')"
+R="$(HOME="$T/h3" "$BB" --home "$T/evil" ctl enroll "$EVIL" --name evil --addr 127.0.0.1:47890 2>&1 || true)"
+echo "$R" | grep -qi "only lets a machine back up" && pass "a container's code can't enroll a controller" || { echo "$R"; fail "container code became a controller"; }
 
 echo "== inside the container: run that command"
 ADDR="127.0.0.1:47890"
@@ -64,5 +68,5 @@ f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && p
 post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "app protected from the page" || fail "add item"
 R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
 rm -rf "$T/vw"
-R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"srv","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "restored" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }
+R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"srv","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "saved .* files into" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }
 echo ALL PASSED

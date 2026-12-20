@@ -27,5 +27,14 @@ pub fn builtin_plugin(name: &str) -> Option<&'static str> {
 }
 
 pub fn builtin_plugin_names() -> &'static [&'static str] {
-    &["vaultwarden", "vaultwarden-postgres", "vaultwarden-mysql", "keepassxc", "forgejo", "gitea", "onepassword", "files"]
+    &[
+        "vaultwarden",
+        "vaultwarden-postgres",
+        "vaultwarden-mysql",
+        "keepassxc",
+        "forgejo",
+        "gitea",
+        "onepassword",
+        "files",
+    ]
 }

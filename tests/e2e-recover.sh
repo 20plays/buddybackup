@@ -6,7 +6,7 @@ BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d -t bb-rec.XXXXXX)"
 declare -A PID
-trap 'for p in "${PID[@]}"; do kill $p 2>/dev/null || true; done; rm -rf "$T"' EXIT
+trap 'for p in "${PID[@]}"; do kill $p 2>/dev/null || true; done; for p in "${PID[@]}"; do i=0; while kill -0 $p 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; done; rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export BB_LOCAL=1

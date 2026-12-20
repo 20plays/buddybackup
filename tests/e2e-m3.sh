@@ -5,7 +5,7 @@
 set -euo pipefail
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-m3.XXXXXX)"; PIDS=()
-trap 'for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; rm -rf "$T"' EXIT
+trap 'for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; for p in "${PIDS[@]:-}"; do i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; done; rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export BB_LOCAL=1
@@ -50,7 +50,7 @@ b C ctl enroll "$(b O node ticket 2>/dev/null)" --name node --addr "$(addr O)" >
 # --- backup replicates to friends ---------------------------------------------------------
 b C ctl backup vault vaultwarden | tee "$T/o"
 KEY="$(ls "$T/O-store/own" | grep -E '^[0-9a-f]{32}$' | head -1)"
-n=0; for f in F1 F2 F3; do ls "$T"/$f-store/replicas/*/"$KEY"/current.bb >/dev/null 2>&1 && n=$((n+1)); done
+n=0; for f in F1 F2 F3; do ls "$T"/$f-store/replicas/*/"$KEY"/current.json >/dev/null 2>&1 && n=$((n+1)); done
 [ "$n" = 2 ] && pass "exactly 2 friends hold the item (F3 quota never exceeded)" || fail "expected 2 friend copies, got $n"
 b C ctl status vault | tee "$T/o"; grep -q "friend copies 2/2" "$T/o" && pass "status shows 2/2 friend copies"
 grep -rq "bank" "$T"/F?-store "$T/O-store" 2>/dev/null && fail "plaintext found" || pass "nodes hold ciphertext only"
@@ -59,9 +59,9 @@ grep -rq "bank" "$T"/F?-store "$T/O-store" 2>/dev/null && fail "plaintext found"
 b C ctl pin node vaultwarden | grep -q pinned && pass "pinned"
 sqlite3 "$D/db.sqlite3" "INSERT INTO c(n) VALUES ('new-after-pin')"
 b C ctl backup vault vaultwarden >/dev/null
-PINNED=$(ls "$T"/F?-store/replicas/*/"$KEY"/pinned.bb 2>/dev/null | wc -l)
+PINNED=$(ls "$T"/F?-store/replicas/*/"$KEY"/pinned.json 2>/dev/null | wc -l)
 [ "$PINNED" = 2 ] && pass "pin held by 2 friends" || fail "pin holders: $PINNED"
-for f in F1 F2 F3; do for d in "$T"/$f-store/replicas/*/"$KEY"; do [ -f "$d/pinned.bb" ] && ! cmp -s "$d/pinned.bb" "$d/current.bb" && pass "$f: pinned copy differs from the newer current copy"; done; done
+for f in F1 F2 F3; do for d in "$T"/$f-store/replicas/*/"$KEY"; do [ -f "$d/pinned.json" ] && ! cmp -s "$d"/pinned-*.bb "$d"/current-*.bb && pass "$f: pinned copy differs from the newer current copy"; done; done
 b C ctl status vault | grep -q "pinned on" && pass "status shows the pin"
 
 # --- delete with undo ----------------------------------------------------------------------
@@ -71,11 +71,11 @@ ls "$T"/F?-store/replicas/*/"$KEY"/pending_delete.json 2>/dev/null | wc -l | gre
 b C ctl restore vault vaultwarden --verify >/dev/null && pass "restore works during the window"
 b C ctl undelete node vaultwarden | grep -q undeleted && pass "undelete"
 ls "$T"/F?-store/replicas/*/"$KEY"/pending_delete.json 2>/dev/null && fail "friends still pending" || pass "undelete reached friends"
-b C ctl unpin node vaultwarden >/dev/null; ls "$T"/F?-store/replicas/*/"$KEY"/pinned.bb 2>/dev/null && fail "pin remained" || pass "unpin removed it from friends"
+b C ctl unpin node vaultwarden >/dev/null; ls "$T"/F?-store/replicas/*/"$KEY"/pinned.json 2>/dev/null && fail "pin remained" || pass "unpin removed it from friends"
 
 # --- fetch survives losing the local copy and a corrupt friend ----------------------------
-rm -f "$T/O-store/own/$KEY/current.bb" "$T/O-store/own/$KEY/current.json"
-FIRST="$(ls "$T"/F?-store/replicas/*/"$KEY"/current.bb | head -1)"; printf 'corrupt' >> "$FIRST"
+rm -f "$T/O-store/own/$KEY"/current-*.bb "$T/O-store/own/$KEY/current.json"
+FIRST="$(ls "$T"/F?-store/replicas/*/"$KEY"/current-*.bb | head -1)"; printf 'corrupt' >> "$FIRST"
 b C ctl fetch node vaultwarden --out "$T/got.bb" | grep -q checked && pass "fetched from the remaining good friend; corrupt copy skipped"
 b C ctl restore vault vaultwarden --to "$T/out" | grep -q Extracted && [ "$(sqlite3 "$T/out/db.sqlite3" 'select count(*) from c')" = 3 ] && pass "restore through node + friends returned the latest data"
 
@@ -95,4 +95,11 @@ b A2 ctl fetch n vaultwarden --out "$T/steal.bb" 2>/dev/null && fail "a second a
 [ -f "$T/steal.bb" ] && fail "stolen blob written"
 b A ctl fetch n vaultwarden --out "$T/own.bb" >/dev/null 2>&1 && pass "an agent can still use its own items"
 ls "$T"/O-store/scratch/plain.* 2>/dev/null && fail "plaintext scratch left on the node" || pass "no decrypted scratch left on the node"
+# --- a second agent can't overwrite the first one's backup ------------------------------------
+sqlite3 "$T/A2-db.sqlite3" "CREATE TABLE c(n TEXT); INSERT INTO c VALUES ('attacker')"; mkdir -p "$T/A2-vw"; mv "$T/A2-db.sqlite3" "$T/A2-vw/db.sqlite3"
+b A2 agent add-item vaultwarden --plugin "$T/vw.toml" --data-dir "$T/A2-vw" >/dev/null
+start A2
+b C ctl enroll "$(b A2 agent ticket 2>/dev/null)" --name thief --addr "$(addr A2)" >/dev/null
+R="$(b C ctl backup thief vaultwarden 2>&1 || true)"; echo "$R" | grep -qi "another computer already backs up" && pass "a second agent can't overwrite the first agent's item" || { echo "$R"; fail "agent overwrite not refused"; }
+b C ctl restore vault vaultwarden --to "$T/out2" >/dev/null && [ "$(sqlite3 "$T/out2/db.sqlite3" 'select count(*) from c')" = 3 ] && pass "...and the first agent's data is untouched" || fail "first agent's data changed"
 echo "ALL PASSED"

@@ -3,6 +3,7 @@
 //!   * the age post-quantum identity that decrypts the backups, and
 //!   * the node key (the node ID friends recognise), so a rebuilt node is the *same* node
 //!     and nobody has to re-invite it.
+//!
 //! Both are derived from the phrase's 256 bits with separate, labelled hashes.
 
 use anyhow::{anyhow, Context, Result};
@@ -35,15 +36,27 @@ pub fn new_phrase() -> Result<String> {
 
 pub fn derive(phrase: &str) -> Result<Derived> {
     let words: Vec<&str> = phrase.split_whitespace().collect();
-    anyhow::ensure!(words.len() == 24, "a recovery phrase has 24 words (you gave {})", words.len());
-    let m = bip39::Mnemonic::parse_normalized(&words.join(" "))
-        .map_err(|e| anyhow!("that isn't a valid recovery phrase ({e}). Check each word and its order"))?;
+    anyhow::ensure!(
+        words.len() == 24,
+        "a recovery phrase has 24 words (you gave {})",
+        words.len()
+    );
+    let m = bip39::Mnemonic::parse_normalized(&words.join(" ")).map_err(|e| {
+        anyhow!("that isn't a valid recovery phrase ({e}). Check each word and its order")
+    })?;
     let entropy = m.to_entropy();
     let seed = label(&entropy, "age-identity");
     let hrp = bech32::Hrp::parse("AGE-SECRET-KEY-PQ-").context("hrp")?;
-    let identity = bech32::encode_upper::<bech32::Bech32>(hrp, &seed).context("encoding the identity")?;
-    let id: age::pq::Identity = identity.parse().map_err(|e| anyhow!("derived identity rejected: {e}"))?;
-    Ok(Derived { identity, recipient: id.to_public().to_string(), node_key: label(&seed, "node-from-identity") })
+    let identity =
+        bech32::encode_upper::<bech32::Bech32>(hrp, &seed).context("encoding the identity")?;
+    let id: age::pq::Identity = identity
+        .parse()
+        .map_err(|e| anyhow!("derived identity rejected: {e}"))?;
+    Ok(Derived {
+        identity,
+        recipient: id.to_public().to_string(),
+        node_key: label(&seed, "node-from-identity"),
+    })
 }
 
 /// Derive the node key from an identity string (so `node init --identity` gives the same
@@ -78,11 +91,15 @@ mod tests {
         let rec: age::pq::Recipient = d.recipient.parse().unwrap();
         let id: age::pq::Identity = d.identity.parse().unwrap();
         let mut out = vec![];
-        let enc = age::Encryptor::with_recipients(std::iter::once(&rec as &dyn age::Recipient)).unwrap();
+        let enc =
+            age::Encryptor::with_recipients(std::iter::once(&rec as &dyn age::Recipient)).unwrap();
         let mut w = enc.wrap_output(&mut out).unwrap();
         w.write_all(b"hello").unwrap();
         w.finish().unwrap();
-        let mut r = age::Decryptor::new(&out[..]).unwrap().decrypt(std::iter::once(&id as &dyn age::Identity)).unwrap();
+        let mut r = age::Decryptor::new(&out[..])
+            .unwrap()
+            .decrypt(std::iter::once(&id as &dyn age::Identity))
+            .unwrap();
         let mut s = String::new();
         r.read_to_string(&mut s).unwrap();
         assert_eq!(s, "hello");

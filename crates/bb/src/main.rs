@@ -1,9 +1,9 @@
+mod detect;
 mod group;
 mod home;
 mod net;
 mod node;
 mod sched;
-mod detect;
 mod service;
 mod ui;
 mod update;
@@ -44,20 +44,20 @@ enum Cmd {
     /// Rebuild after losing everything: restore your keys from the 24-word phrase, rejoin the
     /// group through one friend, and pull your encrypted backups back.
     Recover {
-        /// The 24 words (quote them), or use --phrase-file.
+        /// The 24 words (quote them), or use --phrase-file. Leave both out to type them in.
         #[arg(long)]
         phrase: Option<String>,
         #[arg(long)]
         phrase_file: Option<PathBuf>,
-        /// A ticket from a friend's `bb node recovery-ticket`.
+        /// A ticket from a friend's `bb node recovery-ticket` (Friends > More > recovery ticket).
         #[arg(long)]
         ticket: String,
-        /// Where this node keeps its data.
+        /// Where this node keeps its data (default: inside the bb folder).
         #[arg(long)]
-        store: PathBuf,
-        /// Name friends see for you.
+        store: Option<PathBuf>,
+        /// Name friends see for you (default: this computer's name).
         #[arg(long)]
-        name: String,
+        name: Option<String>,
         /// The friend's direct address (ip:port) for LANs; normally not needed.
         #[arg(long)]
         addr: Option<String>,
@@ -308,6 +308,9 @@ enum CtlCmd {
     Delete { node: String, item: String },
     /// Cancel a pending delete.
     Undelete { node: String, item: String },
+    /// Start backing up an item again that you stopped protecting (within the 6 hours).
+    /// Run `bb ctl undelete` on the node too, so friends keep their copies.
+    Resume { agent: String, item: String },
     /// Download the encrypted copy of an item from the node (or its friends).
     Fetch {
         node: String,
@@ -408,9 +411,19 @@ fn restore_kind(verify: bool, to: Option<PathBuf>) -> RestoreKind {
 fn print_health(h: &[sched::ItemHealth]) {
     for i in h {
         let when = i.last_ok_age.map(ago).unwrap_or_else(|| "never".into());
-        let every = i.every_secs.map(|e| format!(", every {}", ago_span(e))).unwrap_or_default();
-        let ver = i.last_verified_age.map(|a| format!(", restore last verified {}", ago(a))).unwrap_or_else(|| ", restore never verified".into());
-        println!("{:<16} {:<8} last good backup {when}{every}{ver}", i.name, i.status.to_uppercase());
+        let every = i
+            .every_secs
+            .map(|e| format!(", every {}", ago_span(e)))
+            .unwrap_or_default();
+        let ver = i
+            .last_verified_age
+            .map(|a| format!(", restore last verified {}", ago(a)))
+            .unwrap_or_else(|| ", restore never verified".into());
+        println!(
+            "{:<16} {:<8} last good backup {when}{every}{ver}",
+            i.name,
+            i.status.to_uppercase()
+        );
         if let Some(e) = &i.last_err {
             println!("    error: {e}");
         }
@@ -432,13 +445,26 @@ fn ago_span(s: u64) -> String {
 }
 
 fn print_backup(r: &ops::BackupSummary) {
-    match r.outcome.as_str() {
-        "unchanged" => println!("`{}`: nothing changed since the last backup; nothing was sent.", r.item),
-        "held" => println!("`{}` is HELD, nothing was sent and friends' copies are untouched: {}", r.item, r.held.clone().unwrap_or_default()),
-        _ => print_backup_done(r),
+    match r.outcome {
+        ops::Outcome::Unchanged => println!(
+            "`{}`: nothing changed since the last backup; nothing was sent.",
+            r.item
+        ),
+        ops::Outcome::Held => println!(
+            "`{}` is HELD, nothing was sent and friends' copies are untouched: {}",
+            r.item,
+            r.held.clone().unwrap_or_default()
+        ),
+        ops::Outcome::BackedUp => print_backup_done(r),
     }
     for n in &r.notes {
         println!("note: {n}");
+    }
+    if r.notes.iter().any(|n| n.starts_with("skipped")) {
+        println!(
+            "Decide about skipped files with `bb ctl files <agent> {} allow|never|limit`.",
+            r.item
+        );
     }
 }
 
@@ -466,7 +492,10 @@ fn print_restore(r: &ops::RestoreSummary) {
         println!("warning: {w}");
     }
     if let Some(a) = &r.aside {
-        println!("Previous data moved aside to {} (delete it once you're happy).", a.display());
+        println!(
+            "Previous data moved aside to {} (delete it once you're happy).",
+            a.display()
+        );
     }
 }
 
@@ -477,7 +506,9 @@ pub(crate) fn parse_every(s: &str) -> Result<Option<u64>> {
         return Ok(None);
     }
     let (n, unit) = s.split_at(s.len().saturating_sub(1));
-    let n: u64 = n.parse().with_context(|| format!("`{s}` isn't a time like 30m, 6h or 1d"))?;
+    let n: u64 = n
+        .parse()
+        .with_context(|| format!("`{s}` isn't a time like 30m, 6h or 1d"))?;
     let secs = match unit {
         "s" => n,
         "m" => n * 60,
@@ -513,14 +544,34 @@ fn main() -> Result<()> {
             println!("{}", service::uninstall()?);
             Ok(())
         }
-        Cmd::Connect { key, node, addr } => service::connect(&Home::resolve(cli.home)?, key, node, addr),
+        Cmd::Connect { key, node, addr } => {
+            service::connect(&Home::resolve(cli.home)?, key, node, addr)
+        }
         Cmd::Setup => service::setup(&Home::resolve(cli.home)?),
         Cmd::Server { name, store } => service::server(&Home::resolve(cli.home)?, name, store),
         Cmd::Open => service::open_ui(&Home::resolve(cli.home)?),
         Cmd::Ui { port } => rt()?.block_on(ui::serve(Home::resolve(cli.home)?, port)),
-        Cmd::Recover { phrase, phrase_file, ticket, store, name, addr } => recover(Home::resolve(cli.home)?, phrase, phrase_file, ticket, store, name, addr),
+        Cmd::Recover {
+            phrase,
+            phrase_file,
+            ticket,
+            store,
+            name,
+            addr,
+        } => recover(
+            Home::resolve(cli.home)?,
+            phrase,
+            phrase_file,
+            ticket,
+            store,
+            name,
+            addr,
+        ),
         Cmd::Selftest => {
-            println!("{}", serde_json::json!({"ok": true, "version": version::current(), "target": version::target()}));
+            println!(
+                "{}",
+                serde_json::json!({"ok": true, "version": version::current(), "target": version::target()})
+            );
             Ok(())
         }
         Cmd::Ctl(c) => ctl_cmd(Home::resolve(cli.home)?, c),
@@ -528,45 +579,106 @@ fn main() -> Result<()> {
     }
 }
 
-fn recover(home: Home, phrase: Option<String>, file: Option<PathBuf>, ticket: String, store: PathBuf, name: String, addr: Option<String>) -> Result<()> {
+/// Read the 24 words from the terminal (works under `curl ... | sh`, where stdin is the script).
+fn ask_phrase() -> Result<String> {
+    use std::io::{BufRead, Write};
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .context("no terminal to type the words into; use --phrase-file")?;
+    let mut w = tty.try_clone()?;
+    write!(
+        w,
+        "Type your 24 recovery words, separated by spaces, then press Enter:\n> "
+    )?;
+    w.flush()?;
+    let mut line = String::new();
+    std::io::BufReader::new(tty).read_line(&mut line)?;
+    Ok(line)
+}
+
+fn recover(
+    home: Home,
+    phrase: Option<String>,
+    file: Option<PathBuf>,
+    ticket: String,
+    store: Option<PathBuf>,
+    name: Option<String>,
+    addr: Option<String>,
+) -> Result<()> {
     let words = match (phrase, file) {
         (Some(p), _) => p,
-        (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?,
-        (None, None) => anyhow::bail!("give the 24 words with --phrase \"...\" or --phrase-file <file>"),
+        (None, Some(f)) => {
+            std::fs::read_to_string(&f).with_context(|| format!("reading {}", f.display()))?
+        }
+        (None, None) => ask_phrase()?,
     };
     let d = bb_core::recovery::derive(&words)?;
-    anyhow::ensure!(home.config()?.node.is_none(), "this install already has a node; recover into a fresh --home");
+    anyhow::ensure!(
+        home.config()?.node.is_none(),
+        "this install already has a node; recover into a fresh --home"
+    );
     home.set_secret_key(&d.node_key)?;
     let idp = home.0.join("identity.txt");
     if !idp.exists() {
-        crypto::write_identity_file(&idp, &crypto::KeyPair { identity: d.identity, recipient: d.recipient.clone() })?;
+        crypto::write_identity_file(
+            &idp,
+            &crypto::KeyPair {
+                identity: d.identity,
+                recipient: d.recipient.clone(),
+            },
+        )?;
     }
-    let mut cfg = home.config()?;
-    cfg.node = Some(home::NodeCfg { store, quota_bytes: 2_000_000_000, copies: 2, name, identity: Some(idp) });
-    if !cfg.roles.iter().any(|r| r == "node") {
-        cfg.roles.push("node".into());
-    }
-    home.save_config(&cfg)?;
-    println!("Keys restored. This node's ID is {} (the same as before).", home.secret_key()?.public());
+    let store = store.unwrap_or_else(|| home.0.join("store"));
+    let name = name.unwrap_or_else(service::machine_name);
+    home.edit_config(|cfg| {
+        cfg.node = Some(home::NodeCfg {
+            store,
+            quota_bytes: home::default_quota(),
+            copies: 2,
+            name,
+            identity: Some(idp.clone()),
+        });
+        if !cfg.roles.iter().any(|r| r == "node") {
+            cfg.roles.push("node".into());
+        }
+        Ok(())
+    })?;
+    println!(
+        "Keys restored. This server's ID is {} (the same as before).",
+        home.secret_key()?.public()
+    );
     println!("{}", rt()?.block_on(node::recover(&home, &ticket, addr))?);
-    println!("Next: `bb run`, then re-create your agents (`bb agent init --identity {}`) and restore with `bb ctl restore`.", home.0.join("identity.txt").display());
+    match service::install(&home) {
+        Ok(msg) => println!("{msg}"),
+        Err(e) => println!(
+            "Couldn't start the background service ({e:#}). Start it yourself with `bb run`."
+        ),
+    }
+    println!("\nIn the Buddybackup app on your desktop, paste this code to connect to this server again:\n\n{}\n", net::make_pair_code(&home)?);
     Ok(())
 }
 
 fn rt() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?)
 }
 
 fn run(home: Home) -> Result<()> {
-    let cfg = home.config()?;
-    let _ = cfg; // with no role yet, `bb run` waits until the desktop is connected to a server
+    // With no role yet, `bb run` waits until the desktop is connected to a server.
     update::on_start(&home);
     rt()?.block_on(net::run(home))
 }
 
 fn agent_cmd(home: Home, c: AgentCmd) -> Result<()> {
     match c {
-        AgentCmd::Init { store, recipient, identity } => {
+        AgentCmd::Init {
+            store,
+            recipient,
+            identity,
+        } => {
             let recipient = match (recipient, &identity) {
                 (Some(r), _) => {
                     crypto::parse_recipient(&r)?;
@@ -575,71 +687,148 @@ fn agent_cmd(home: Home, c: AgentCmd) -> Result<()> {
                 (None, Some(p)) => crypto::recipient_from_identity_file(p)?,
                 (None, None) => anyhow::bail!("give --recipient or --identity"),
             };
-            let mut cfg = home.config()?;
-            let items = cfg.agent.take().map(|a| a.items).unwrap_or_default();
-            let node = cfg.agent.as_ref().and_then(|a| a.node.clone());
-            cfg.agent = Some(home::AgentCfg { store, recipient, node, identity, items });
-            if !cfg.roles.iter().any(|r| r == "agent") {
-                cfg.roles.push("agent".into());
-            }
-            home.save_config(&cfg)?;
-            println!("Agent role enabled. Node id: {}", home.secret_key()?.public());
-            println!("Next: `bb agent add-item <name> --plugin <plugin>`, then `bb agent ticket` and `bb run`.");
+            home.edit_config(|cfg| {
+                // Keep what an earlier `agent init` set up: its items and its link to a node.
+                let (items, node) = cfg
+                    .agent
+                    .take()
+                    .map(|a| (a.items, a.node))
+                    .unwrap_or_default();
+                cfg.agent = Some(home::AgentCfg {
+                    store,
+                    recipient,
+                    node,
+                    identity,
+                    items,
+                });
+                if !cfg.roles.iter().any(|r| r == "agent") {
+                    cfg.roles.push("agent".into());
+                }
+                Ok(())
+            })?;
+            println!(
+                "Agent role enabled. Node id: {}",
+                home.secret_key()?.public()
+            );
+            println!("Next: `bb agent add-item <name> --plugin <plugin>`, then `bb agent ticket` and `bb run` (or `bb service install`).");
         }
-        AgentCmd::AddItem { name, plugin, data_dir, target, every, watch, repos } => {
+        AgentCmd::AddItem {
+            name,
+            plugin,
+            data_dir,
+            target,
+            every,
+            watch,
+            repos,
+        } => {
+            net::check_item_name(&name)?;
             Manifest::load(&plugin)?; // reject typos now, not at 3am
             check_repos_mode(repos.as_deref())?;
             bb_core::exec::Target::from_opt(target.as_deref())?;
             let every_secs = every.as_deref().map(parse_every).transpose()?.flatten();
-            let mut cfg = home.config()?;
-            let a = cfg.agent.as_mut().context("run `bb agent init` first")?;
-            anyhow::ensure!(!a.items.iter().any(|i| i.name == name), "there is already an item called `{name}`");
-            a.items.push(home::ItemCfg { name: name.clone(), plugin, data_dir, target, files: None, every_secs, watch, repos_mode: repos });
-            home.save_config(&cfg)?;
-            println!("Added `{name}`. Restart `bb run` for it to appear.");
+            home.edit_config(|cfg| {
+                let a = cfg.agent.as_mut().context("run `bb agent init` first")?;
+                anyhow::ensure!(
+                    !a.items.iter().any(|i| i.name == name),
+                    "there is already an item called `{name}`"
+                );
+                let mut it = home::ItemCfg::new(&name, &plugin);
+                (
+                    it.data_dir,
+                    it.target,
+                    it.every_secs,
+                    it.watch,
+                    it.repos_mode,
+                ) = (data_dir, target, every_secs, watch, repos);
+                a.items.push(it);
+                Ok(())
+            })?;
+            println!("Added `{name}`. A running `bb run` picks it up by itself.");
         }
-        AgentCmd::AddFiles { name, paths, exclude, max_mb, every, watch } => {
+        AgentCmd::AddFiles {
+            name,
+            paths,
+            exclude,
+            max_mb,
+            every,
+            watch,
+        } => {
+            net::check_item_name(&name)?;
             let every_secs = every.as_deref().map(parse_every).transpose()?.flatten();
-            let mut cfg = home.config()?;
-            let a = cfg.agent.as_mut().context("run `bb agent init` first")?;
-            anyhow::ensure!(!a.items.iter().any(|i| i.name == name), "there is already an item called `{name}`");
-            anyhow::ensure!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "set names use letters, digits, - and _");
-            let fc = bb_core::files::FileSetCfg { paths, exclude, max_file_mb: max_mb, priority: 0 };
-            a.items.push(home::ItemCfg { name: name.clone(), plugin: "files".into(), data_dir: None, target: None, files: Some(fc), every_secs, watch, repos_mode: None });
-            home.save_config(&cfg)?;
-            println!("Added file set `{name}`. Preview it first: `bb ctl files <agent> {name} preview`. Restart `bb run`.");
+            let paths = absolute_paths(paths)?;
+            home.edit_config(|cfg| {
+                let a = cfg.agent.as_mut().context("run `bb agent init` first")?;
+                anyhow::ensure!(
+                    !a.items.iter().any(|i| i.name == name),
+                    "there is already an item called `{name}`"
+                );
+                let mut it = home::ItemCfg::new(&name, "files");
+                it.files = Some(bb_core::files::FileSetCfg {
+                    paths,
+                    exclude,
+                    max_file_mb: max_mb,
+                    priority: 0,
+                });
+                (it.every_secs, it.watch) = (every_secs, watch);
+                a.items.push(it);
+                Ok(())
+            })?;
+            println!(
+                "Added file set `{name}`. Preview it first: `bb ctl files <agent> {name} preview`."
+            );
         }
         AgentCmd::Schedule { item, every, watch } => {
-            let mut cfg = home.config()?;
-            let a = cfg.agent.as_mut().context("run `bb agent init` first")?;
-            let it = a.items.iter_mut().find(|i| i.name == item).with_context(|| format!("no item `{item}`"))?;
-            if let Some(e) = every {
-                it.every_secs = parse_every(&e)?;
-            }
-            if let Some(w) = watch {
-                it.watch = w;
-            }
-            home.save_config(&cfg)?;
-            println!("Saved. Restart `bb run` to apply.");
+            let every = every.as_deref().map(parse_every).transpose()?;
+            home.edit_config(|cfg| {
+                let a = cfg.agent.as_mut().context("run `bb agent init` first")?;
+                let it = a
+                    .items
+                    .iter_mut()
+                    .find(|i| i.name == item)
+                    .with_context(|| format!("no item `{item}`"))?;
+                if let Some(e) = every {
+                    it.every_secs = e;
+                }
+                if let Some(w) = watch {
+                    it.watch = w;
+                }
+                Ok(())
+            })?;
+            println!("Saved. A running `bb run` uses it from now on.");
         }
-        AgentCmd::LinkNode { ticket, local, addr } => {
-            let mut cfg = home.config()?;
+        AgentCmd::LinkNode {
+            ticket,
+            local,
+            addr,
+        } => {
+            let cfg = home.config()?;
             anyhow::ensure!(cfg.agent.is_some(), "run `bb agent init` first");
             let link = if local {
-                anyhow::ensure!(cfg.roles.iter().any(|r| r == "node"), "this install has no node role; run `bb node init`");
-                home::NodeRef { id: home.secret_key()?.public().to_string(), addr: None }
+                anyhow::ensure!(
+                    cfg.roles.iter().any(|r| r == "node"),
+                    "this install has no node role; run `bb node init`"
+                );
+                home::NodeRef {
+                    id: home.secret_key()?.public().to_string(),
+                    addr: None,
+                }
             } else {
                 let t = ticket.context("give a ticket from `bb node ticket`, or --local")?;
                 let id = rt()?.block_on(net::enroll_raw(&home, &t, addr.clone()))?;
                 home::NodeRef { id, addr }
             };
-            cfg.agent.as_mut().unwrap().node = Some(link);
-            home.save_config(&cfg)?;
-            println!("Backups now go to your node. Restart `bb run`.");
+            home.edit_config(|cfg| {
+                cfg.agent
+                    .as_mut()
+                    .context("run `bb agent init` first")?
+                    .node = Some(link);
+                Ok(())
+            })?;
+            println!("Backups now go to your node.");
         }
         AgentCmd::Ticket => {
             home.agent_cfg()?;
-            println!("{}", net::make_ticket(&home)?);
+            println!("{}", net::make_ticket(&home, net::TicketFor::Controller)?);
             eprintln!("One use, valid for 24 hours. On your controller: bb ctl enroll <ticket> --name <name>");
         }
         AgentCmd::Controllers => {
@@ -648,11 +837,27 @@ fn agent_cmd(home: Home, c: AgentCmd) -> Result<()> {
             }
         }
         AgentCmd::Revoke { name_or_id } => {
-            let mut cs = home.controllers();
-            let before = cs.len();
-            cs.retain(|c| c.name != name_or_id && !c.id.starts_with(&name_or_id));
-            anyhow::ensure!(cs.len() < before, "no such controller");
-            home.save_controllers(&cs)?;
+            let n = name_or_id.trim();
+            anyhow::ensure!(
+                n.len() >= 4,
+                "give a controller's name, or at least 4 characters of its id"
+            );
+            home.locked(|| {
+                let mut cs = home.controllers();
+                let matches: Vec<String> = cs
+                    .iter()
+                    .filter(|c| c.name == n || c.id.starts_with(n))
+                    .map(|c| c.name.clone())
+                    .collect();
+                anyhow::ensure!(!matches.is_empty(), "no such controller");
+                anyhow::ensure!(
+                    matches.len() == 1,
+                    "that matches more than one controller ({}); be more specific",
+                    matches.join(", ")
+                );
+                cs.retain(|c| c.name != n && !c.id.starts_with(n));
+                home.save_controllers(&cs)
+            })?;
             println!("Revoked. It takes effect on its next request.");
         }
     }
@@ -661,24 +866,41 @@ fn agent_cmd(home: Home, c: AgentCmd) -> Result<()> {
 
 fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
     match c {
-        NodeCmd::Init { store, name, quota_gb, copies, identity } => {
+        NodeCmd::Init {
+            store,
+            name,
+            quota_gb,
+            copies,
+            identity,
+        } => {
             anyhow::ensure!(copies >= 1, "copies must be at least 1");
-            let mut cfg = home.config()?;
             let identity = match identity {
                 Some(p) => {
                     ops::load_identity(&p)?;
                     let text = std::fs::read_to_string(&p)?;
-                    let line = text.lines().map(str::trim).find(|l| l.starts_with("AGE-SECRET-KEY-PQ-")).context("no key in the identity file")?;
+                    let line = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| l.starts_with("AGE-SECRET-KEY-PQ-"))
+                        .context("no key in the identity file")?;
                     home.set_secret_key(&bb_core::recovery::node_key_from_identity(line)?)?;
                     Some(std::fs::canonicalize(&p)?)
                 }
                 None => None,
             };
-            cfg.node = Some(home::NodeCfg { store, quota_bytes: (quota_gb * 1e9) as u64, copies, name: name.clone(), identity });
-            if !cfg.roles.iter().any(|r| r == "node") {
-                cfg.roles.push("node".into());
-            }
-            home.save_config(&cfg)?;
+            home.edit_config(|cfg| {
+                cfg.node = Some(home::NodeCfg {
+                    store,
+                    quota_bytes: (quota_gb * 1e9) as u64,
+                    copies,
+                    name: name.clone(),
+                    identity,
+                });
+                if !cfg.roles.iter().any(|r| r == "node") {
+                    cfg.roles.push("node".into());
+                }
+                Ok(())
+            })?;
             let me = home.secret_key()?.public().to_string();
             if home.group_meta().is_none() {
                 // This node starts a group and signs its member list; only it can invite.
@@ -689,15 +911,20 @@ fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
         }
         NodeCmd::Ticket => {
             home.node_cfg()?;
-            println!("{}", net::make_ticket(&home)?);
+            println!("{}", net::make_ticket(&home, net::TicketFor::Controller)?);
             eprintln!("One use, 24 hours. On your agent: bb agent link-node <ticket>. On your controller: bb ctl enroll <ticket> --name node");
         }
         NodeCmd::Invite => {
             println!("{}", node::make_invite(&home)?);
-            eprintln!("One use, 24 hours. Your friend runs: bb node join <invite> --name <their name>");
+            eprintln!(
+                "One use, 24 hours. Your friend runs: bb node join <invite> --name <their name>"
+            );
         }
         NodeCmd::Join { invite, name, addr } => {
-            println!("{}", rt()?.block_on(node::join(&home, &invite, &name, addr))?);
+            println!(
+                "{}",
+                rt()?.block_on(node::join(&home, &invite, &name, addr))?
+            );
         }
         NodeCmd::Remove { name } => {
             let msg = rt()?.block_on(async {
@@ -711,10 +938,15 @@ fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
         }
         NodeCmd::Key { identity } => {
             ops::load_identity(&identity)?; // must be a valid identity file
-            let mut cfg = home.config()?;
-            cfg.node.as_mut().context("run `bb node init` first")?.identity = Some(std::fs::canonicalize(&identity)?);
-            home.save_config(&cfg)?;
-            println!("This node can now decrypt for your agents. Restart `bb run`.");
+            let p = std::fs::canonicalize(&identity)?;
+            home.edit_config(|cfg| {
+                cfg.node
+                    .as_mut()
+                    .context("run `bb node init` first")?
+                    .identity = Some(p);
+                Ok(())
+            })?;
+            println!("This node can now decrypt for your agents. Restart `bb run` to use it.");
         }
         NodeCmd::RecoveryTicket => {
             println!("{}", node::make_recovery_ticket(&home)?);
@@ -723,14 +955,25 @@ fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
         NodeCmd::Members => {
             let me = home.secret_key()?.public().to_string();
             for m in home.members() {
-                println!("{:<14} {}{}{}", m.name, &m.id[..12], if m.id == me { "  (you)" } else { "" }, m.addr.map(|a| format!("  {a}")).unwrap_or_default());
+                println!(
+                    "{:<14} {}{}{}",
+                    m.name,
+                    &m.id[..12],
+                    if m.id == me { "  (you)" } else { "" },
+                    m.addr.map(|a| format!("  {a}")).unwrap_or_default()
+                );
             }
         }
         NodeCmd::MemberAddr { name, addr } => {
-            let mut m = home.members();
-            let x = m.iter_mut().find(|x| x.name == name).with_context(|| format!("no member called `{name}`"))?;
-            x.addr = Some(addr);
-            home.save_members(&m)?;
+            home.locked(|| {
+                let mut m = home.members();
+                let x = m
+                    .iter_mut()
+                    .find(|x| x.name == name)
+                    .with_context(|| format!("no member called `{name}`"))?;
+                x.addr = Some(addr);
+                home.save_members(&m)
+            })?;
             println!("Saved.");
         }
     }
@@ -744,9 +987,18 @@ fn node_resp(r: node::OwnerResp) -> Result<()> {
         node::OwnerResp::Blob { .. } => {}
         node::OwnerResp::Status(s) => {
             println!("wanted friend copies: {}", s.wanted_copies);
+            if s.peers.is_empty() {
+                println!("  no friends in your group yet; invite one with `bb node invite`");
+            }
             for p in &s.peers {
                 if p.reachable {
-                    println!("  friend {:<12} holds {} of your items, {} of {} MB used", p.name, p.holding, p.used / 1_000_000, p.quota / 1_000_000);
+                    println!(
+                        "  friend {:<12} holds {} of your items, {} of {} MB used",
+                        p.name,
+                        p.holding,
+                        p.used / 1_000_000,
+                        p.quota / 1_000_000
+                    );
                 } else {
                     println!("  friend {:<12} UNREACHABLE", p.name);
                 }
@@ -758,7 +1010,12 @@ fn node_resp(r: node::OwnerResp) -> Result<()> {
                 }
                 if let Some(d) = i.state.pending_delete {
                     let left = d.saturating_sub(home::now());
-                    extra.push_str(&format!(", PENDING DELETE, leaves friends in {}:{:02}:{:02}", left / 3600, left % 3600 / 60, left % 60));
+                    extra.push_str(&format!(
+                        ", PENDING DELETE, leaves friends in {}:{:02}:{:02}",
+                        left / 3600,
+                        left % 3600 / 60,
+                        left % 60
+                    ));
                 }
                 println!("  {:<16} on [{}]{extra}", i.name, i.holders.join(", "));
             }
@@ -776,16 +1033,62 @@ fn ctl_cmd(home: Home, c: CtlCmd) -> Result<()> {
     let short = Duration::from_secs(60);
     let long = Duration::from_secs(30 * 60);
     match c {
-        CtlCmd::Invite { node } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Invite, None))?)?,
-        CtlCmd::RecoveryTicket { node } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::RecoveryTicket, None))?)?,
-        CtlCmd::NodeStatus { node } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Status, None))?)?,
-        CtlCmd::Pin { node, item, replace } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Pin { item, replace }, None))?)?,
-        CtlCmd::Unpin { node, item } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Unpin { item }, None))?)?,
-        CtlCmd::Delete { node, item } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Delete { item }, None))?)?,
-        CtlCmd::Undelete { node, item } => node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Undelete { item }, None))?)?,
-        CtlCmd::Fetch { node, item, out, pinned } => {
-            match rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Get { item, pinned }, Some(&out)))? {
-                node::OwnerResp::Blob { sha256, size } => println!("Fetched {size} bytes to {} (sha256 {sha256}, checked).", out.display()),
+        CtlCmd::Invite { node } => {
+            node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Invite, None))?)?
+        }
+        CtlCmd::RecoveryTicket { node } => node_resp(rt.block_on(net::ask_node(
+            &home,
+            &node,
+            node::OwnerReq::RecoveryTicket,
+            None,
+        ))?)?,
+        CtlCmd::NodeStatus { node } => {
+            node_resp(rt.block_on(net::ask_node(&home, &node, node::OwnerReq::Status, None))?)?
+        }
+        CtlCmd::Pin {
+            node,
+            item,
+            replace,
+        } => node_resp(rt.block_on(net::ask_node(
+            &home,
+            &node,
+            node::OwnerReq::Pin { item, replace },
+            None,
+        ))?)?,
+        CtlCmd::Unpin { node, item } => node_resp(rt.block_on(net::ask_node(
+            &home,
+            &node,
+            node::OwnerReq::Unpin { item },
+            None,
+        ))?)?,
+        CtlCmd::Delete { node, item } => node_resp(rt.block_on(net::ask_node(
+            &home,
+            &node,
+            node::OwnerReq::Delete { item },
+            None,
+        ))?)?,
+        CtlCmd::Undelete { node, item } => node_resp(rt.block_on(net::ask_node(
+            &home,
+            &node,
+            node::OwnerReq::Undelete { item },
+            None,
+        ))?)?,
+        CtlCmd::Fetch {
+            node,
+            item,
+            out,
+            pinned,
+        } => {
+            match rt.block_on(net::ask_node(
+                &home,
+                &node,
+                node::OwnerReq::Get { item, pinned },
+                Some(&out),
+            ))? {
+                node::OwnerResp::Blob { sha256, size } => println!(
+                    "Fetched {size} bytes to {} (sha256 {sha256}, checked).",
+                    out.display()
+                ),
                 node::OwnerResp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer from the node"),
             }
@@ -817,13 +1120,25 @@ fn ctl_cmd(home: Home, c: CtlCmd) -> Result<()> {
                         if !i.can_update {
                             extra.push_str("  [cannot self-update: binary not writable]");
                         }
-                        println!("{:<16} {:<14} {:<8} {}{flag}{extra}", a.name, i.roles.join("+"), i.version, i.target);
+                        println!(
+                            "{:<16} {:<14} {:<8} {}{flag}{extra}",
+                            a.name,
+                            i.roles.join("+"),
+                            i.version,
+                            i.target
+                        );
                     }
                     Err(e) => println!("{:<16} UNREACHABLE: {e:#}", a.name),
                 }
             }
         }
-        CtlCmd::Update { target, all, binary, check, force } => {
+        CtlCmd::Update {
+            target,
+            all,
+            binary,
+            check,
+            force,
+        } => {
             anyhow::ensure!(target.is_some() || all, "name one agent/node, or use --all");
             let bin = match binary {
                 Some(b) => b,
@@ -833,71 +1148,144 @@ fn ctl_cmd(home: Home, c: CtlCmd) -> Result<()> {
             println!("pushing bb {ver} ({tgt}) from {}", bin.display());
             let mut names: Vec<(String, bool)> = vec![];
             for a in home.agents() {
-                if target.as_deref().map_or(true, |t| t == a.name) {
+                if target.as_deref().is_none_or(|t| t == a.name) {
                     let info = rt.block_on(update::get_info(&home, &a.name));
-                    let is_node = info.as_ref().map(|i| i.roles.iter().any(|r| r == "node")).unwrap_or(false);
+                    let is_node = info
+                        .as_ref()
+                        .map(|i| i.roles.iter().any(|r| r == "node"))
+                        .unwrap_or(false);
                     match info {
-                        Ok(i) if i.target != tgt => println!("{:<16} skipped: it is {} and this binary is {tgt}", a.name, i.target),
+                        Ok(i) if i.target != tgt => println!(
+                            "{:<16} skipped: it is {} and this binary is {tgt}",
+                            a.name, i.target
+                        ),
                         Ok(_) => names.push((a.name.clone(), is_node)),
                         Err(e) => println!("{:<16} skipped: {e:#}", a.name),
                     }
                 }
             }
-            anyhow::ensure!(target.is_none() || !names.is_empty(), "nothing to do for `{}`", target.unwrap_or_default());
+            anyhow::ensure!(
+                target.is_none() || !names.is_empty(),
+                "nothing to do for `{}`",
+                target.unwrap_or_default()
+            );
             // Agents first, nodes last, one at a time: if something is wrong, stop early.
             names.sort_by_key(|(_, n)| *n);
             for (name, _) in names {
                 if check {
                     let i = rt.block_on(update::get_info(&home, &name))?;
-                    let what = if version::cmp(&i.version, &ver) == std::cmp::Ordering::Equal { "up to date".to_string() } else { format!("would go {} -> {ver}", i.version) };
+                    let what = if version::cmp(&i.version, &ver) == std::cmp::Ordering::Equal {
+                        "up to date".to_string()
+                    } else {
+                        format!("would go {} -> {ver}", i.version)
+                    };
                     println!("{name:<16} {what}");
                     continue;
                 }
-                let o = rt.block_on(update::update_one(&home, &name, &bin, &ver, force, Duration::from_secs(90)));
-                println!("{:<16} {}{}", o.agent, if o.ok { "" } else { "FAILED: " }, o.text);
-                anyhow::ensure!(o.ok, "stopped after `{}` failed; the rest were not touched", o.agent);
+                let o = rt.block_on(update::update_one(
+                    &home,
+                    &name,
+                    &bin,
+                    &ver,
+                    force,
+                    Duration::from_secs(90),
+                ));
+                println!(
+                    "{:<16} {}{}",
+                    o.agent,
+                    if o.ok { "" } else { "FAILED: " },
+                    o.text
+                );
+                anyhow::ensure!(
+                    o.ok,
+                    "stopped after `{}` failed; the rest were not touched",
+                    o.agent
+                );
             }
         }
-        CtlCmd::Rollback { target } => println!("{target}: {}", rt.block_on(update::rollback_one(&home, &target))?),
-        CtlCmd::Status { agent } => match rt.block_on(net::ask(&home, &agent, net::Req::Status, short))? {
-            net::Resp::Status { version, can_restore, items, warnings, attention, health } => {
-                println!("{agent}: bb {version}{}", if can_restore { "" } else { ", holds no decryption key" });
-                for i in items {
-                    let c = i.copy;
-                    match (c.error, c.age_secs, c.size) {
-                        (Some(e), _, _) => println!("  {:<16} PROBLEM: {e}", i.name),
-                        (None, Some(a), Some(sz)) => println!("  {:<16} {} bytes, verified {}", i.name, sz, ago(a)),
-                        _ => println!("  {:<16} no backup yet", i.name),
-                    }
-                    if let Some(n) = i.node {
-                        println!("    friend copies {}/{} on [{}]", n.holders.len(), n.wanted, n.holders.join(", "));
-                        if n.pinned {
-                            println!("    pinned on [{}]", n.pin_holders.join(", "));
+        CtlCmd::Rollback { target } => println!(
+            "{target}: {}",
+            rt.block_on(update::rollback_one(&home, &target))?
+        ),
+        CtlCmd::Status { agent } => {
+            match rt.block_on(net::ask(&home, &agent, net::Req::Status, short))? {
+                net::Resp::Status {
+                    version,
+                    can_restore,
+                    items,
+                    warnings,
+                    attention,
+                    ..
+                } => {
+                    println!(
+                        "{agent}: bb {version}{}",
+                        if can_restore {
+                            ""
+                        } else {
+                            ", holds no decryption key"
                         }
-                        if let Some(d) = n.pending_delete_secs {
-                            println!("    PENDING DELETE, leaves friends in {}:{:02}:{:02}", d / 3600, d % 3600 / 60, d % 60);
+                    );
+                    for i in items {
+                        let c = i.copy;
+                        if i.stopped {
+                            println!("  {:<16} STOPPED (being removed from friends; undo with `bb ctl undelete <node> {}` and `bb ctl resume {agent} {}`)", i.name, i.name, i.name);
+                            continue;
+                        }
+                        match (c.error, c.age_secs, c.size) {
+                            (Some(e), _, _) => println!("  {:<16} PROBLEM: {e}", i.name),
+                            (None, Some(a), Some(sz)) => {
+                                println!("  {:<16} {} bytes, verified {}", i.name, sz, ago(a))
+                            }
+                            _ => println!("  {:<16} no backup yet", i.name),
+                        }
+                        if let Some(n) = i.node {
+                            println!(
+                                "    friend copies {}/{} on [{}]",
+                                n.holders.len(),
+                                n.wanted,
+                                n.holders.join(", ")
+                            );
+                            if n.pinned {
+                                println!("    pinned on [{}]", n.pin_holders.join(", "));
+                            }
+                            if let Some(d) = n.pending_delete_secs {
+                                println!(
+                                    "    PENDING DELETE, leaves friends in {}:{:02}:{:02}",
+                                    d / 3600,
+                                    d % 3600 / 60,
+                                    d % 60
+                                );
+                            }
+                        }
+                    }
+                    for w in warnings {
+                        println!("warning: {w}");
+                    }
+                    if !attention.is_empty() {
+                        println!("needs attention:");
+                        for a in attention {
+                            println!("  - {a}");
                         }
                     }
                 }
-                for w in warnings {
-                    println!("warning: {w}");
-                }
-                if !attention.is_empty() {
-                    println!("needs attention:");
-                    for a in attention {
-                        println!("  - {a}");
-                    }
-                }
-                let _ = health;
+                net::Resp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer from the agent"),
             }
-            net::Resp::Err(e) => anyhow::bail!("{e}"),
-            _ => anyhow::bail!("unexpected answer from the agent"),
-        },
-        CtlCmd::Health { agent } => match rt.block_on(net::ask(&home, &agent, net::Req::Health, short))? {
-            net::Resp::Health(h) => print_health(&h),
-            net::Resp::Err(e) => anyhow::bail!("{e}"),
-            _ => anyhow::bail!("unexpected answer from the agent"),
-        },
+        }
+        CtlCmd::Resume { agent, item } => {
+            match rt.block_on(net::ask(&home, &agent, net::Req::Resume { item }, short))? {
+                net::Resp::Text(t) => println!("{t}"),
+                net::Resp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer from the agent"),
+            }
+        }
+        CtlCmd::Health { agent } => {
+            match rt.block_on(net::ask(&home, &agent, net::Req::Health, short))? {
+                net::Resp::Health(h) => print_health(&h),
+                net::Resp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer from the agent"),
+            }
+        }
         CtlCmd::Files { agent, set, op } => {
             let op = match op {
                 FilesCmd::Preview => net::FilesOp::Preview,
@@ -906,21 +1294,46 @@ fn ctl_cmd(home: Home, c: CtlCmd) -> Result<()> {
                 FilesCmd::Limit { mb } => net::FilesOp::Limit(mb),
                 FilesCmd::Confirm => net::FilesOp::Confirm,
             };
-            match rt.block_on(net::ask(&home, &agent, net::Req::Files { item: set, op }, short))? {
+            match rt.block_on(net::ask(
+                &home,
+                &agent,
+                net::Req::Files { item: set, op },
+                short,
+            ))? {
                 net::Resp::Text(t) => println!("{}", t.trim_end()),
                 net::Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer from the agent"),
             }
         }
-        CtlCmd::Backup { agent, item } => match rt.block_on(net::ask(&home, &agent, net::Req::Backup { item }, long))? {
-            net::Resp::Backup(r) => print_backup(&r),
-            net::Resp::Err(e) => anyhow::bail!("{e}"),
-            _ => anyhow::bail!("unexpected answer from the agent"),
-        },
-        CtlCmd::Restore { agent, item, verify, to, pinned, deleted } => {
+        CtlCmd::Backup { agent, item } => {
+            match rt.block_on(net::ask(&home, &agent, net::Req::Backup { item }, long))? {
+                net::Resp::Backup(r) => print_backup(&r),
+                net::Resp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer from the agent"),
+            }
+        }
+        CtlCmd::Restore {
+            agent,
+            item,
+            verify,
+            to,
+            pinned,
+            deleted,
+        } => {
             let kind = restore_kind(verify, to);
-            let which = if pinned { net::Which::Pinned } else if deleted { net::Which::Deleted } else { net::Which::Current };
-            match rt.block_on(net::ask(&home, &agent, net::Req::Restore { item, kind, which }, long))? {
+            let which = if pinned {
+                net::Which::Pinned
+            } else if deleted {
+                net::Which::Deleted
+            } else {
+                net::Which::Current
+            };
+            match rt.block_on(net::ask(
+                &home,
+                &agent,
+                net::Req::Restore { item, kind, which },
+                long,
+            ))? {
                 net::Resp::Restore(r) => print_restore(&r),
                 net::Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer from the agent"),
@@ -932,20 +1345,34 @@ fn ctl_cmd(home: Home, c: CtlCmd) -> Result<()> {
 
 fn local(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Keygen { out, phrase, save_phrase } => {
+        Cmd::Keygen {
+            out,
+            phrase,
+            save_phrase,
+        } => {
             let kp = if phrase {
                 let words = bb_core::recovery::new_phrase()?;
                 let d = bb_core::recovery::derive(&words)?;
                 if let Some(f) = &save_phrase {
                     use std::io::Write;
                     use std::os::unix::fs::OpenOptionsExt;
-                    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(f)?.write_all(words.to_string().as_bytes())?;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(f)?
+                        .write_all(words.to_string().as_bytes())?;
                 } else {
-                    println!("YOUR RECOVERY PHRASE. Write it on paper now; it is shown only once.\n");
+                    println!(
+                        "YOUR RECOVERY PHRASE. Write it on paper now; it is shown only once.\n"
+                    );
                     println!("    {words}\n");
                     println!("Anyone with these words can read your backups. With them (and a friend) you can rebuild everything.");
                 }
-                crypto::KeyPair { identity: d.identity, recipient: d.recipient }
+                crypto::KeyPair {
+                    identity: d.identity,
+                    recipient: d.recipient,
+                }
             } else {
                 crypto::generate()
             };
@@ -966,11 +1393,20 @@ fn local(cmd: Cmd) -> Result<()> {
                 println!("{n:<14} {}", m.plugin.description);
             }
         }
-        Cmd::Backup { plugin, store, recipient, identity, data_dir, target } => {
+        Cmd::Backup {
+            plugin,
+            store,
+            recipient,
+            identity,
+            data_dir,
+            target,
+        } => {
             let manifest = Manifest::load(&plugin)?;
             let recipient = match (recipient, identity) {
                 (Some(r), _) => crypto::parse_recipient(&r)?,
-                (None, Some(p)) => crypto::parse_recipient(&crypto::recipient_from_identity_file(&p)?)?,
+                (None, Some(p)) => {
+                    crypto::parse_recipient(&crypto::recipient_from_identity_file(&p)?)?
+                }
                 (None, None) => anyhow::bail!("give --recipient or --identity"),
             };
             let name = &manifest.plugin.name;
@@ -979,11 +1415,20 @@ fn local(cmd: Cmd) -> Result<()> {
             let r = ops::backup(&spec, &store, &recipient)?;
             print_backup(&r);
         }
-        Cmd::Restore { plugin, store, identity, data_dir, target, verify, to } => {
+        Cmd::Restore {
+            plugin,
+            store,
+            identity,
+            data_dir,
+            target,
+            verify,
+            to,
+        } => {
             let manifest = Manifest::load(&plugin)?;
             let id = ops::load_identity(&identity)?;
             let kind = restore_kind(verify, to);
-            let mut spec = ops::ItemSpec::simple(&plugin, &manifest.plugin.name, data_dir.as_deref());
+            let mut spec =
+                ops::ItemSpec::simple(&plugin, &manifest.plugin.name, data_dir.as_deref());
             spec.target = target;
             let r = ops::restore_item(&spec, &store, &id, kind)?;
             print_restore(&r);
@@ -991,7 +1436,9 @@ fn local(cmd: Cmd) -> Result<()> {
         Cmd::Status { plugin, store } => {
             let manifest = Manifest::load(&plugin)?;
             let store = LocalStore::open(&store)?;
-            let (_blob, meta) = store.current_verified(&manifest.plugin.name).context("status")?;
+            let (_blob, meta) = store
+                .current_verified(&manifest.plugin.name)
+                .context("status")?;
             println!(
                 "`{}`: verified copy, {} bytes, sha256 {}, created {}s ago",
                 manifest.plugin.name,
@@ -1006,6 +1453,21 @@ fn local(cmd: Cmd) -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+/// Make file-set paths absolute, so they don't depend on where `bb run` happens to start.
+fn absolute_paths(paths: Vec<String>) -> Result<Vec<String>> {
+    let cwd = std::env::current_dir()?;
+    Ok(paths
+        .into_iter()
+        .map(|p| {
+            if p.starts_with('/') || p.starts_with('~') {
+                p
+            } else {
+                cwd.join(&p).to_string_lossy().into_owned()
+            }
+        })
+        .collect())
 }
 
 pub(crate) fn check_repos_mode(r: Option<&str>) -> Result<()> {

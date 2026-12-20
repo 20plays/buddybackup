@@ -5,7 +5,7 @@ set -euo pipefail
 BB0="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-upd.XXXXXX)"
 PIDS=""
-trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
+trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; for p in $PIDS; do i=0; while kill -0 $p 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export BB_LOCAL=1 BB_SETTLE_SECS=2

@@ -36,7 +36,7 @@ This is a redundancy system, not a history or archive system.
   - [x] ~~A pin doesn't expire, but `bb ctl status` reminds the owner of pins older than 30 days.~~
   - [x] ~~Pinned copies count against the owner's quota.~~
   - [x] ~~Restore can use either copy: `bb restore <item> --pinned`.~~
-- [x] ~~**Deletes propagate fast, with a 6-hour undo.** When the owner deletes something (or it disappears from a backup set), friends keep their copy for 6 hours, then remove it.~~
+- [x] ~~**Deletes propagate fast, with a 6-hour undo.** When the owner stops protecting an item, friends keep their copy for 6 hours, then remove it.~~
   - [x] ~~During the window the item is "pending delete": still held, still restorable, and marked in `bb ctl status` and the UI with the time left.~~
   - [x] ~~`bb restore <item> --deleted` (or "Undelete" in the UI) brings it back at any point in the window and cancels the pending delete on all peers.~~
   - [x] ~~After 6 hours, peers permanently remove it; unless it is pinned, it can't be recovered.~~
@@ -75,7 +75,7 @@ Example setups that must work (each runs on loopback in the automated tests; the
 
 - [ ] **Owner's homelab:** an agent in each app LXC (Forgejo, Vaultwarden) (or one agent on the host reaching them with `--target lxc:<name>`), a node LXC (which also runs an agent for anything local), and the controller on the desktop.
 - [ ] **Everything on one bare-metal box:** `bb` with agent and node roles together. Plugins use `host` targets; the agent hands ciphertext to the node role in-process.
-- [ ] **Desktop-only friend (KeePassXC):** one install on the desktop with agent, node and controller together: `bb setup` (keys, storage for friends, optional `--invite`, background service at login), then `bb ui` on that same computer. Automated on loopback (`tests/e2e-desktop.sh`); the real desktops are yours to try.
+- [ ] **A friend with a desktop and a small always-on box (KeePassXC):** `bb server` on the always-on box (keys, storage for friends, boot service, prints a code), `bb setup` on the desktop (the app; paste the code). A desktop on its own can't be a node any more: it holds no keys and needn't stay on. Automated on loopback (`tests/e2e-desktop.sh`); the real machines are yours to try.
 
 Design intent:
 
@@ -86,7 +86,7 @@ Design intent:
 ### Desktops (KeePassXC, game saves)
 
 - [x] ~~A computer that is agent + node + controller at once can manage itself: the controller side uses its own identity (`controller.key`) because an install can't connect to itself, and "this computer" is listed in the UI automatically (no tickets).~~
-- [x] ~~`bb setup [--invite ...]`: one command for a desktop: recovery phrase and keys, storage for friends, link to the local node, join a friend's group, start at login. Safe to run again.~~
+- [x] ~~`bb setup`: one command for a desktop: background service at login, app-menu entry, and the app (which connects it to your server). Safe to run again.~~
 - [x] ~~`bb service install|uninstall`: starts `bb run` at login (a systemd user unit) so scheduled and watched backups happen without anyone launching anything. Missed backups catch up when the computer is back on.~~
 - [x] ~~The page finds a KeePass database folder by itself (on the same computer), includes a key file kept beside the database, and never restores over the live file (a restore saves a copy into a folder to open in KeePassXC).~~
 - [x] ~~Platform: Linux (your friend group's platform). Windows and macOS are not supported and not claimed.~~
@@ -135,7 +135,7 @@ For things that aren't an app: game saves, notes, text files that might matter. 
   - [x] ~~A per-file default of 100 MB is only a sanity check that triggers the skip-and-ask behavior.~~
   - [x] ~~If one friend's disk is full, the node places the replica on another peer and warns instead of failing.~~
   - [x] ~~Loose-file sets count against the same per-owner quota, and sets are low priority so they are first to wait when the quota is tight.~~
-- [x] ~~**Current copy only:** deleted files are removed from friends after 6 hours, with the mass-delete guard (a set that loses half its files is held, nothing is sent).~~
+- [x] ~~**Current copy only:** a set is one snapshot, so a file deleted from it is gone from the backup after the next run (pin first to keep one). The mass-delete guard holds a set that loses half its files, or all of them however small it is; nothing is sent until the owner says go ahead.~~
 - [x] ~~**Consistency:** files are copied then re-checked, and a file that changes mid-copy is retried, so a half-written save isn't captured. Restore checks archive integrity.~~
 - [x] ~~**Restore:** `bb ctl restore <agent> <set>` puts files back to their original paths, or `--to <dir>` to extract elsewhere. Existing files are moved aside, never overwritten silently.~~
 - [x] ~~Desktop agents may be offline, so schedules (`--every`) catch up when online rather than running on a strict cron.~~
@@ -262,8 +262,12 @@ buddybackup is never given access to your servers. Each of these has an automate
 - [x] ~~First-run guide in the app (how it works, the node must stay on, invite two friends, protect something) plus a "Getting set up" card on Home; slow buttons gray out the box and show a spinner; backups default to "shortly after something changes" (30s quiet, at most one per 2 minutes, plus a daily safety net, and SQLite WAL changes are noticed); Protect something finds the app's folder on your computers (Vaultwarden, Forgejo, Gitea, KeePassXC) instead of asking. Tested by the end-to-end scripts; the look of the new screens is yours to check.~~
 - [x] ~~The node lives on an always-on server (`bb server`, prints one code); the desktop is an agent plus the app (`bb setup`) and holds no keys, so it can't be asked to stay on. The app's first screen connects the server (paste the code); the 24 words are shown after that, fetched from the server and deleted there once confirmed. Friends are invited whenever the person is ready (a quiet note on Home, not a step). Slow buttons keep their box open and gray until the result replaces it (no vanishing popup).~~
 - [x] ~~Update management works from GitHub releases: the app checks the newest release and updates every machine you own (desktop, server, containers), one at a time, with checksum verification and rollback. Releases stamp their real version from the git tag.~~
-- [ ] Partial (incremental) backups: not built. Each backup is one encrypted snapshot of the whole item; unchanged items are skipped. See the note in the README before deciding.
+- [ ] Partial (incremental) backups: not built. Each backup is one encrypted snapshot of the whole item; unchanged items are skipped. Worth it only if items get big; decide when that happens.
 - [ ] M4: `--target lxc:` / `docker:` against a real container; the Forgejo and Gitea dumps against the real apps; KeePassXC on a desktop (including the app-menu launcher); 1Password export folder; recovery on a spare machine; updating real machines; the UI (`docs/TESTING-M4.md`).
+
+## Review fixes (2026-12-20)
+
+A full review (`REVIEW.md`) found security, data-safety and polish problems. All are fixed, except the four decisions listed at the end of `REVIEW.md`, which are yours. Highlights: tickets carry their purpose (a container's code can't become a controller); agents can't touch other machines' items; the store never loses the last good copy in a crash; small file sets on an unmounted drive are held, not wiped; the 6-hour undo works from the app; the item name list is replicated (encrypted) so recovery finds items by name; Git-server dumps no longer need the `git` user to write into bb's scratch folder; apps in containers get a consistent SQLite copy; status no longer calls every friend; the app handles an offline server and restarts itself after an update.
 
 ## Open decisions
 

@@ -5,7 +5,7 @@ set -euo pipefail
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-m2.XXXXXX)"
 AGENT_PID=""
-trap '[ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null; rm -rf "$T"' EXIT
+trap '[ -n "$AGENT_PID" ] && kill "$AGENT_PID" 2>/dev/null && { i=0; while kill -0 "$AGENT_PID" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; }; rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export BB_LOCAL=1

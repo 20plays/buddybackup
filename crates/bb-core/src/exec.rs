@@ -19,9 +19,14 @@ impl Target {
         if s.is_empty() || s == "host" {
             return Ok(Target::Host);
         }
-        let (kind, name) = s.split_once(':').with_context(|| format!("target `{s}` should be host, lxc:<name> or docker:<name>"))?;
+        let (kind, name) = s
+            .split_once(':')
+            .with_context(|| format!("target `{s}` should be host, lxc:<name> or docker:<name>"))?;
         anyhow::ensure!(
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
             "bad container name `{name}`"
         );
         match kind {
@@ -61,7 +66,10 @@ impl Target {
     }
 
     pub fn run(&self, what: &str, cmd: &str) -> Result<()> {
-        let st = self.shell(cmd).status().with_context(|| format!("running {what} command"))?;
+        let st = self
+            .shell(cmd)
+            .status()
+            .with_context(|| format!("running {what} command"))?;
         anyhow::ensure!(st.success(), "{what} command failed ({st}): {cmd}");
         Ok(())
     }
@@ -72,14 +80,30 @@ impl Target {
         match self {
             Target::Host => bail!("pull_dir is only for containers"),
             Target::Docker(n) => {
-                let st = Command::new("docker").arg("cp").arg(format!("{n}:{r}/.")).arg(local).status().context("running docker cp")?;
-                anyhow::ensure!(st.success(), "docker cp from `{n}` failed: is the container running and the path right?");
+                let st = Command::new("docker")
+                    .arg("cp")
+                    .arg(format!("{n}:{r}/."))
+                    .arg(local)
+                    .status()
+                    .context("running docker cp")?;
+                anyhow::ensure!(
+                    st.success(),
+                    "docker cp from `{n}` failed: is the container running and the path right?"
+                );
             }
             Target::Lxc(n) => {
                 // lxc creates <local>/<basename>; pull into a holder and move the contents up.
                 let holder = tempfile::tempdir_in(local)?;
-                let st = Command::new("lxc").args(["file", "pull", "-r"]).arg(format!("{n}{r}")).arg(holder.path()).status().context("running lxc file pull")?;
-                anyhow::ensure!(st.success(), "lxc file pull from `{n}` failed: is the container running and the path right?");
+                let st = Command::new("lxc")
+                    .args(["file", "pull", "-r"])
+                    .arg(format!("{n}{r}"))
+                    .arg(holder.path())
+                    .status()
+                    .context("running lxc file pull")?;
+                anyhow::ensure!(
+                    st.success(),
+                    "lxc file pull from `{n}` failed: is the container running and the path right?"
+                );
                 let base = remote.file_name().context("remote path has no name")?;
                 let inner = holder.path().join(base);
                 for e in std::fs::read_dir(&inner)? {
@@ -97,13 +121,23 @@ impl Target {
         match self {
             Target::Host => bail!("push_dir is only for containers"),
             Target::Docker(n) => {
-                let st = Command::new("docker").arg("cp").arg(local.join(".")).arg(format!("{n}:{r}")).status().context("running docker cp")?;
+                let st = Command::new("docker")
+                    .arg("cp")
+                    .arg(local.join("."))
+                    .arg(format!("{n}:{r}"))
+                    .status()
+                    .context("running docker cp")?;
                 anyhow::ensure!(st.success(), "docker cp into `{n}` failed");
             }
             Target::Lxc(n) => {
                 for e in std::fs::read_dir(local)? {
                     let e = e?;
-                    let st = Command::new("lxc").args(["file", "push", "-r", "-p"]).arg(e.path()).arg(format!("{n}{r}/")).status().context("running lxc file push")?;
+                    let st = Command::new("lxc")
+                        .args(["file", "push", "-r", "-p"])
+                        .arg(e.path())
+                        .arg(format!("{n}{r}/"))
+                        .status()
+                        .context("running lxc file push")?;
                     anyhow::ensure!(st.success(), "lxc file push into `{n}` failed");
                 }
             }
@@ -111,10 +145,25 @@ impl Target {
         Ok(())
     }
 
-    /// A scratch directory name inside the target, for dumps.
+    /// A fresh scratch directory name inside the target, for dumps (unique per call, so two
+    /// backups at once never share one).
     pub fn scratch_name() -> PathBuf {
-        PathBuf::from(format!("/tmp/bb-stage-{}", std::process::id()))
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        PathBuf::from(format!(
+            "/tmp/bb-stage-{}-{nanos}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
     }
+}
+
+/// Quote a string for `sh`.
+pub fn shq(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -124,7 +173,10 @@ mod tests {
     fn parses_targets() {
         assert_eq!(Target::parse("").unwrap(), Target::Host);
         assert_eq!(Target::parse("lxc:vw").unwrap(), Target::Lxc("vw".into()));
-        assert_eq!(Target::parse("docker:forgejo-1").unwrap(), Target::Docker("forgejo-1".into()));
+        assert_eq!(
+            Target::parse("docker:forgejo-1").unwrap(),
+            Target::Docker("forgejo-1".into())
+        );
         assert!(Target::parse("lxc:bad name").is_err());
         assert!(Target::parse("ssh:box").is_err());
     }

@@ -10,7 +10,7 @@ pub struct Home(pub PathBuf);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Config {
-    /// Roles this install runs with `bb run`. M2: "agent". (M3 adds "node".)
+    /// Roles this install runs with `bb run`: "agent" and/or "node".
     #[serde(default)]
     pub roles: Vec<String>,
     pub agent: Option<AgentCfg>,
@@ -34,8 +34,8 @@ pub struct NodeCfg {
     pub identity: Option<PathBuf>,
 }
 
-fn default_quota() -> u64 {
-    2 * 1024 * 1024 * 1024
+pub fn default_quota() -> u64 {
+    2_000_000_000
 }
 fn default_copies() -> usize {
     2
@@ -57,14 +57,14 @@ pub struct NodeRef {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentCfg {
-    /// Where backups go (a directory standing in for the node until M3).
+    /// Where backups go when this agent isn't linked to a node (a local folder).
     pub store: PathBuf,
     /// Public key to encrypt to. The agent never needs the private half to back up.
     pub recipient: String,
     /// Send backups to this node instead of a local folder (the node replicates them).
     pub node: Option<NodeRef>,
     /// Optional identity file, only for single-box setups that restore locally.
-    /// Without it this agent refuses restores (the node does the decrypting, from M3).
+    /// Without it the node does the decrypting for restores.
     pub identity: Option<PathBuf>,
     #[serde(default, rename = "item")]
     pub items: Vec<ItemCfg>,
@@ -90,6 +90,34 @@ pub struct ItemCfg {
     /// Back up soon after the files change (debounced), e.g. a KeePassXC database.
     #[serde(default)]
     pub watch: bool,
+    /// Restore commands that replace the plugin's (an app in Docker, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<bb_core::ops::HookOverride>,
+    /// When the owner stopped protecting it. The item stays listed (not backed up) for the
+    /// 6-hour undo window, so it can be brought back; then it is dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<u64>,
+}
+
+impl ItemCfg {
+    pub fn new(name: &str, plugin: &str) -> Self {
+        ItemCfg {
+            name: name.into(),
+            plugin: plugin.into(),
+            data_dir: None,
+            target: None,
+            files: None,
+            every_secs: None,
+            repos_mode: None,
+            watch: false,
+            hooks: None,
+            stopped_at: None,
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped_at.is_some()
+    }
 }
 
 impl ItemCfg {
@@ -102,6 +130,7 @@ impl ItemCfg {
             files: self.files.clone(),
             state_dir: home.0.join("files"),
             repos_mode: self.repos_mode.clone(),
+            hooks: self.hooks.clone(),
         }
     }
 }
@@ -131,6 +160,17 @@ impl Controller {
 pub struct Ticket {
     pub token: String,
     pub expires_unix: u64,
+    /// What the ticket may be used for, decided when it is made: "agent" (back up to this
+    /// machine only) or "controller" (manage it; may also be redeemed as an agent).
+    /// Tickets without one (older files) count as "agent", the less powerful kind.
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+impl Ticket {
+    pub fn allows_controller(&self) -> bool {
+        self.kind.as_deref() == Some("controller")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,14 +182,33 @@ pub struct AgentRef {
 }
 
 pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Home {
+    /// Run `f` while holding this install's lock, so `bb run`, `bb ui` and the CLI never
+    /// lose each other's changes to the same file (read, change, write).
+    pub fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let lf = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.p(".lock"))?;
+        lf.lock()?;
+        let r = f();
+        let _ = lf.unlock();
+        r
+    }
+
     pub fn resolve(flag: Option<PathBuf>) -> Result<Home> {
         let p = match flag.or_else(|| std::env::var_os("BB_HOME").map(PathBuf::from)) {
             Some(p) => p,
-            None => PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).context("no HOME; pass --home")?).join(".bb"),
+            None => {
+                PathBuf::from(std::env::var_os("HOME").context("no HOME; pass --home")?).join(".bb")
+            }
         };
         fs::create_dir_all(&p)?;
         Ok(Home(p))
@@ -163,8 +222,12 @@ impl Home {
     pub fn secret_key(&self) -> Result<iroh::SecretKey> {
         let path = self.p("secret.key");
         if path.exists() {
-            let b = hex::decode(fs::read_to_string(&path)?.trim()).context("secret.key is not hex")?;
-            let arr: [u8; 32] = b.as_slice().try_into().map_err(|_| anyhow::anyhow!("secret.key must be 32 bytes"))?;
+            let b =
+                hex::decode(fs::read_to_string(&path)?.trim()).context("secret.key is not hex")?;
+            let arr: [u8; 32] = b
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("secret.key must be 32 bytes"))?;
             return Ok(iroh::SecretKey::from_bytes(&arr));
         }
         let key = iroh::SecretKey::generate();
@@ -182,8 +245,12 @@ impl Home {
         }
         let path = self.p("controller.key");
         if path.exists() {
-            let b = hex::decode(fs::read_to_string(&path)?.trim()).context("controller.key is not hex")?;
-            let arr: [u8; 32] = b.as_slice().try_into().map_err(|_| anyhow::anyhow!("controller.key must be 32 bytes"))?;
+            let b = hex::decode(fs::read_to_string(&path)?.trim())
+                .context("controller.key is not hex")?;
+            let arr: [u8; 32] = b
+                .as_slice()
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("controller.key must be 32 bytes"))?;
             return Ok(iroh::SecretKey::from_bytes(&arr));
         }
         let key = iroh::SecretKey::generate();
@@ -203,10 +270,17 @@ impl Home {
         let me = self.secret_key()?.public().to_string();
         let mut cs = self.controllers();
         if !cs.iter().any(|c| c.id == cid) {
-            cs.push(Controller { id: cid, name: "this computer".into(), kind: "controller".into() });
+            cs.push(Controller {
+                id: cid,
+                name: "this computer".into(),
+                kind: "controller".into(),
+            });
             self.save_controllers(&cs)?;
         }
-        let addr = fs::read_to_string(self.p("local-addr")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let addr = fs::read_to_string(self.p("local-addr"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let mut ags = self.agents();
         match ags.iter_mut().find(|a| a.id == me) {
             Some(a) => {
@@ -216,7 +290,11 @@ impl Home {
                 }
             }
             None => {
-                ags.push(AgentRef { name: "this computer".into(), id: me, addr });
+                ags.push(AgentRef {
+                    name: "this computer".into(),
+                    id: me,
+                    addr,
+                });
                 self.save_agents(&ags)?;
             }
         }
@@ -248,8 +326,21 @@ impl Home {
         write_private(&self.p("config.toml"), &toml::to_string_pretty(c)?)
     }
 
+    /// Change the config under the install lock (read, change, write), so concurrent
+    /// changes from `bb run`, `bb ui` and the CLI are never lost.
+    pub fn edit_config<T>(&self, f: impl FnOnce(&mut Config) -> Result<T>) -> Result<T> {
+        self.locked(|| {
+            let mut c = self.config()?;
+            let r = f(&mut c)?;
+            self.save_config(&c)?;
+            Ok(r)
+        })
+    }
+
     pub fn agent_cfg(&self) -> Result<AgentCfg> {
-        self.config()?.agent.context("this install has no agent role yet: run `bb agent init` first")
+        self.config()?
+            .agent
+            .context("this install has no agent role yet: run `bb agent init` first")
     }
 
     pub fn controllers(&self) -> Vec<Controller> {
@@ -257,7 +348,10 @@ impl Home {
     }
 
     pub fn save_controllers(&self, v: &[Controller]) -> Result<()> {
-        write_private(&self.p("controllers.json"), &serde_json::to_string_pretty(v)?)
+        write_private(
+            &self.p("controllers.json"),
+            &serde_json::to_string_pretty(v)?,
+        )
     }
 
     pub fn tickets(&self) -> Vec<Ticket> {
@@ -271,7 +365,9 @@ impl Home {
     }
 
     pub fn node_cfg(&self) -> Result<NodeCfg> {
-        self.config()?.node.context("this install has no node role yet: run `bb node init` first")
+        self.config()?
+            .node
+            .context("this install has no node role yet: run `bb node init` first")
     }
 
     pub fn members(&self) -> Vec<Member> {
@@ -287,7 +383,10 @@ impl Home {
     }
 
     pub fn save_group_meta(&self, m: &crate::group::GroupMeta) -> Result<()> {
-        write_private(&self.p("group.meta.json"), &serde_json::to_string_pretty(m)?)
+        write_private(
+            &self.p("group.meta.json"),
+            &serde_json::to_string_pretty(m)?,
+        )
     }
 
     pub fn invites(&self) -> Vec<Ticket> {
@@ -317,25 +416,98 @@ impl Home {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
-    serde_json::from_slice(&fs::read(p).ok()?).ok()
+    let bytes = fs::read(p).ok()?;
+    match serde_json::from_slice(&bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            // Don't fail silently: an unreadable file reads as empty, which can lock people out.
+            eprintln!("warning: {} is damaged and was ignored ({e})", p.display());
+            None
+        }
+    }
+}
+
+/// A name no other temp file in this process (or another process) will get.
+pub fn unique() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}.{nanos}.{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// A scratch file that is deleted when it goes out of scope, unless `keep` is called.
+/// Used for anything that may hold decrypted data, so an error never leaves it behind.
+pub struct TempFile(Option<PathBuf>);
+
+impl TempFile {
+    pub fn new(p: PathBuf) -> Self {
+        TempFile(Some(p))
+    }
+    pub fn path(&self) -> &Path {
+        self.0.as_deref().expect("temp file already kept")
+    }
+    /// Hand the file over to the caller, who now cleans it up.
+    pub fn keep(mut self) -> PathBuf {
+        self.0.take().expect("temp file already kept")
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Delete everything in a scratch folder (left over from a crash). Run at start-up.
+pub fn clear_dir(dir: &Path) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let _ = if p.is_dir() {
+                fs::remove_dir_all(&p)
+            } else {
+                fs::remove_file(&p)
+            };
+        }
+    }
 }
 
 /// Write a file only this user can read, replacing it atomically.
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
-    let _ = fs::remove_file(&tmp);
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        unique()
+    ));
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut f = opts.open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let mut f = opts
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Some(d) = path.parent() {
+        if let Ok(d) = fs::File::open(d) {
+            let _ = d.sync_all();
+        }
+    }
     Ok(())
 }
 

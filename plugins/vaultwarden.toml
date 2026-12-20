@@ -26,7 +26,8 @@ version_cmd = "vaultwarden --version"
 required = ["db.sqlite3"]
 
 [restore]
-# Run through `sh -c`. Adjust for your install (Docker, OpenRC, ...).
+# Run through `sh -c`; adjust for your install (OpenRC, ...). A Vaultwarden the app found in
+# Docker gets `docker stop/start <container>` instead.
 stop = "systemctl stop vaultwarden"
 start = "systemctl start vaultwarden"
 # Optional: must exit 0 after start for the restore to count as done. Retried for ~30s.

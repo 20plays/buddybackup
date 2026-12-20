@@ -34,13 +34,26 @@ pub fn current() -> &'static str {
 
 /// "x86_64-linux-musl" style label; an update must come from a binary for the same target.
 pub fn target() -> String {
-    let env = if cfg!(target_env = "musl") { "musl" } else { "gnu" };
-    format!("{}-{}-{}", std::env::consts::ARCH, std::env::consts::OS, env)
+    let env = if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "gnu"
+    };
+    format!(
+        "{}-{}-{}",
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        env
+    )
 }
 
 /// Compare "1.2.3" style versions. Unparseable parts count as 0.
 pub fn cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let p = |s: &str| -> Vec<u64> { s.split('.').map(|x| x.trim_start_matches('v').parse().unwrap_or(0)).collect() };
+    let p = |s: &str| -> Vec<u64> {
+        s.split('.')
+            .map(|x| x.trim_start_matches('v').parse().unwrap_or(0))
+            .collect()
+    };
     let (mut x, mut y) = (p(a), p(b));
     let n = x.len().max(y.len());
     x.resize(n, 0);

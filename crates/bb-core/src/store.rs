@@ -1,14 +1,16 @@
-//! Local store: a directory standing in for a peer/node until M2/M3.
+//! The store: a directory of encrypted blobs, used by a node for its own copies and for each
+//! friend's replicas (and by a stand-alone agent as its backup folder).
 //!
 //! Layout (one directory per item, named by an opaque key so the store reveals no app names):
-//!   <root>/<item_key>/current.bb     the encrypted snapshot
-//!   <root>/<item_key>/current.json   { sha256, size, created_unix }
-//!   <root>/<item_key>/pinned.bb/.json  the owner's one frozen safety copy (optional)
-//!   <root>/<item_key>/pending_delete.json  { deadline_unix }: current copy leaves at that time
+//!   <root>/<item_key>/current-<sha256>.bb   the encrypted snapshot
+//!   <root>/<item_key>/current.json          { sha256, size, created_unix }
+//!   <root>/<item_key>/pinned-<sha256>.bb/pinned.json  the owner's one frozen safety copy (optional)
+//!   <root>/<item_key>/pending_delete.json   { deadline_unix }: current copy leaves at that time
 //!
-//! A new snapshot is received to a temp file, fully hash-checked, fsynced, and only then
-//! atomically renamed over `current.bb`. A failed or corrupt upload never touches the last
-//! good copy.
+//! A new snapshot is received to a temp file, hash-checked and fsynced, then renamed to its own
+//! content-named file. Only then is the metadata switched over (atomically), and only after
+//! that is the old blob removed. At every moment the metadata names a complete blob, so a crash
+//! or a failed upload never loses the last good copy.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -54,7 +56,9 @@ pub fn item_key(item: &str) -> String {
 }
 
 pub fn is_key(k: &str) -> bool {
-    k.len() == 32 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    k.len() == 32
+        && k.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
@@ -71,6 +75,77 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
         n_total += n as u64;
     }
     Ok((hex::encode(h.finalize()), n_total))
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Write a small file so a crash leaves either the old or the new contents, never half.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    fs::write(&tmp, bytes)?;
+    sync_file(&tmp)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Some(d) = path.parent() {
+        sync_dir(d);
+    }
+    Ok(())
+}
+
+fn read_meta(dir: &Path, slot: &str) -> Option<BlobMeta> {
+    serde_json::from_slice(&fs::read(dir.join(format!("{slot}.json"))).ok()?).ok()
+}
+
+/// The blob file `meta` describes (also finds the older fixed-name layout).
+fn blob_path(dir: &Path, slot: &str, meta: &BlobMeta) -> PathBuf {
+    let named = dir.join(format!("{slot}-{}.bb", meta.sha256));
+    let legacy = dir.join(format!("{slot}.bb"));
+    if !named.exists() && legacy.exists() {
+        legacy
+    } else {
+        named
+    }
+}
+
+/// Also keep the blob under the older fixed name (`current.bb`), as a hardlink: no extra
+/// space, and an older bb (after an automatic rollback) still finds the copy.
+fn legacy_link(dir: &Path, slot: &str, blob: &Path) {
+    let tmp = dir.join(format!(
+        ".{slot}.bb.{}.link",
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if fs::hard_link(blob, &tmp).is_ok()
+        && fs::rename(&tmp, dir.join(format!("{slot}.bb"))).is_err()
+    {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Every blob file of a slot except `keep`.
+fn other_blobs(dir: &Path, slot: &str, keep: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            p != keep
+                && n.ends_with(".bb")
+                && (n == format!("{slot}.bb") || n.starts_with(&format!("{slot}-")))
+        })
+        .collect()
 }
 
 impl LocalStore {
@@ -96,37 +171,76 @@ impl LocalStore {
         fs::create_dir_all(&dir)?;
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = dir.join(format!("incoming.{}.{n}.tmp", std::process::id()));
-        Ok(Incoming { path, item_dir: dir })
+        Ok(Incoming {
+            path,
+            item_dir: dir,
+        })
     }
 
-    /// Verify the received blob matches what the sender says it wrote, then atomically replace
-    /// the current copy. On any failure the temp file is removed and the old copy is untouched.
-    pub fn commit(&self, incoming: Incoming, expect_sha256: &str, expect_size: u64) -> Result<BlobMeta> {
+    /// Verify the received blob matches what the sender says it wrote, then make it the
+    /// current copy. On any failure the temp file is removed and the old copy is untouched.
+    /// A new current copy also cancels a pending delete: the item is wanted again.
+    pub fn commit(
+        &self,
+        incoming: Incoming,
+        expect_sha256: &str,
+        expect_size: u64,
+    ) -> Result<BlobMeta> {
         self.commit_slot(incoming, expect_sha256, expect_size, "current")
     }
 
     /// Same as `commit`, into the `current` or `pinned` slot.
-    pub fn commit_slot(&self, incoming: Incoming, expect_sha256: &str, expect_size: u64, slot: &str) -> Result<BlobMeta> {
-        assert!(slot == "current" || slot == "pinned");
+    pub fn commit_slot(
+        &self,
+        incoming: Incoming,
+        expect_sha256: &str,
+        expect_size: u64,
+        slot: &str,
+    ) -> Result<BlobMeta> {
+        self.commit_slot_at(incoming, expect_sha256, expect_size, slot, None)
+    }
+
+    /// Same as `commit_slot`, keeping a known creation time (a copy brought back from a friend).
+    pub fn commit_slot_at(
+        &self,
+        incoming: Incoming,
+        expect_sha256: &str,
+        expect_size: u64,
+        slot: &str,
+        created: Option<u64>,
+    ) -> Result<BlobMeta> {
+        anyhow::ensure!(slot == "current" || slot == "pinned", "bad slot `{slot}`");
         let result = (|| -> Result<BlobMeta> {
             let (sha, size) = sha256_file(&incoming.path)?;
             if sha != expect_sha256 || size != expect_size {
                 bail!("received blob does not match: expected {expect_sha256} ({expect_size} bytes), got {sha} ({size} bytes)");
             }
             sync_file(&incoming.path)?;
-            let created_unix = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            let meta = BlobMeta { sha256: sha, size, created_unix };
-
-            // Metadata first (to a temp name), blob rename last: current.json always describes
-            // a blob that is complete. A crash between the two renames is detected by `verify`.
-            let meta_tmp = incoming.path.with_extension("json.tmp");
-            fs::write(&meta_tmp, serde_json::to_vec_pretty(&meta)?)?;
-            sync_file(&meta_tmp)?;
-            fs::rename(&incoming.path, incoming.item_dir.join(format!("{slot}.bb")))?;
-            fs::rename(&meta_tmp, incoming.item_dir.join(format!("{slot}.json")))?;
-            sync_dir(&incoming.item_dir);
+            let meta = BlobMeta {
+                sha256: sha,
+                size,
+                created_unix: created.unwrap_or_else(now),
+            };
+            let dir = &incoming.item_dir;
+            // 1. the blob under its own name (the old one is untouched), 2. switch the metadata,
+            // 3. only then remove the old blob.
+            let blob = dir.join(format!("{slot}-{}.bb", meta.sha256));
+            fs::rename(&incoming.path, &blob)?;
+            sync_dir(dir);
+            write_atomic(
+                &dir.join(format!("{slot}.json")),
+                &serde_json::to_vec_pretty(&meta)?,
+            )?;
+            if slot == "current" {
+                let _ = fs::remove_file(dir.join("pending_delete.json"));
+            }
+            legacy_link(dir, slot, &blob);
+            let legacy = dir.join(format!("{slot}.bb"));
+            for old in other_blobs(dir, slot, &blob) {
+                if old != legacy {
+                    let _ = fs::remove_file(old);
+                }
+            }
             Ok(meta)
         })();
         if result.is_err() {
@@ -135,40 +249,72 @@ impl LocalStore {
         result
     }
 
-    /// Path to the current blob, after re-verifying its hash against the stored metadata.
-    pub fn current_verified(&self, item: &str) -> Result<(PathBuf, BlobMeta)> {
+    fn verified(&self, item: &str, slot: &str) -> Result<(PathBuf, BlobMeta)> {
         let dir = self.item_dir(item);
-        let blob = dir.join("current.bb");
-        let meta_path = dir.join("current.json");
-        let meta: BlobMeta = serde_json::from_slice(
-            &fs::read(&meta_path).with_context(|| format!("no backup of `{item}` in this store"))?,
-        )?;
+        let what = if slot == "pinned" {
+            "pinned copy"
+        } else {
+            "backup"
+        };
+        let meta = read_meta(&dir, slot)
+            .with_context(|| format!("no {what} of `{item}` in this store"))?;
+        let blob = blob_path(&dir, slot, &meta);
         let (sha, size) = sha256_file(&blob)?;
         if sha != meta.sha256 || size != meta.size {
-            bail!(
-                "stored copy of `{item}` is corrupt (hash/size mismatch); it must not be used"
-            );
+            bail!("stored {what} of `{item}` is corrupt (hash/size mismatch); it must not be used");
         }
         Ok((blob, meta))
+    }
+
+    /// Path to the current blob, after re-verifying its hash against the stored metadata.
+    pub fn current_verified(&self, item: &str) -> Result<(PathBuf, BlobMeta)> {
+        self.verified(item, "current")
+    }
+
+    /// Whether there is a current copy at all (without checking it).
+    pub fn has_current(&self, item: &str) -> bool {
+        self.item_dir(item).join("current.json").exists()
     }
 
     /// What this store holds for an item, from metadata only (no hashing).
     pub fn state(&self, item: &str) -> ItemState {
         let dir = self.item_dir(item);
-        let rd = |f: &str| serde_json::from_slice::<BlobMeta>(&fs::read(dir.join(f)).ok()?).ok();
-        ItemState { current: rd("current.json"), pinned: rd("pinned.json"), pending_delete: self.pending_delete(item) }
+        ItemState {
+            current: read_meta(&dir, "current"),
+            pinned: read_meta(&dir, "pinned"),
+            pending_delete: self.pending_delete(item),
+        }
     }
 
     /// Keys of every item folder with anything in it.
     pub fn keys(&self) -> Vec<String> {
         fs::read_dir(&self.root)
-            .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|k| is_key(k)).collect())
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|k| is_key(k))
+                    .collect()
+            })
             .unwrap_or_default()
+    }
+
+    fn slot_size(&self, item: &str, slot: &str) -> u64 {
+        let dir = self.item_dir(item);
+        read_meta(&dir, slot)
+            .and_then(|m| fs::metadata(blob_path(&dir, slot, &m)).ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 
     /// Size of the pinned copy (0 if none).
     pub fn pinned_size(&self, item: &str) -> u64 {
-        fs::metadata(self.item_dir(item).join("pinned.bb")).map(|m| m.len()).unwrap_or(0)
+        self.slot_size(item, "pinned")
+    }
+
+    /// Bytes the *current* copy of `item` takes (0 if none), so a replacement can be
+    /// quota-checked as growth only.
+    pub fn current_size(&self, item: &str) -> u64 {
+        self.slot_size(item, "current")
     }
 
     // ----------------------------------------------------------------- pins
@@ -177,7 +323,10 @@ impl LocalStore {
     pub fn pin(&self, item: &str) -> Result<BlobMeta> {
         let (blob, meta) = self.current_verified(item)?;
         let dir = self.item_dir(item);
-        let tmp = dir.join(format!("pinned.{}.tmp", SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let tmp = dir.join(format!(
+            "pinned.{}.tmp",
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         fs::copy(&blob, &tmp)?;
         sync_file(&tmp)?;
         let (sha, size) = sha256_file(&tmp)?;
@@ -185,9 +334,17 @@ impl LocalStore {
             let _ = fs::remove_file(&tmp);
             bail!("pin copy did not match the verified copy; nothing was pinned");
         }
-        fs::write(dir.join("pinned.json"), serde_json::to_vec_pretty(&meta)?)?;
-        fs::rename(&tmp, dir.join("pinned.bb"))?;
+        let pinned = dir.join(format!("pinned-{}.bb", meta.sha256));
+        fs::rename(&tmp, &pinned)?;
         sync_dir(&dir);
+        write_atomic(&dir.join("pinned.json"), &serde_json::to_vec_pretty(&meta)?)?;
+        legacy_link(&dir, "pinned", &pinned);
+        let legacy = dir.join("pinned.bb");
+        for old in other_blobs(&dir, "pinned", &pinned) {
+            if old != legacy {
+                let _ = fs::remove_file(old);
+            }
+        }
         Ok(meta)
     }
 
@@ -197,7 +354,9 @@ impl LocalStore {
             bail!("`{item}` has no pinned copy here");
         }
         let _ = fs::remove_file(dir.join("pinned.json"));
-        let _ = fs::remove_file(dir.join("pinned.bb"));
+        for b in other_blobs(&dir, "pinned", Path::new("")) {
+            let _ = fs::remove_file(b);
+        }
         // A pin outliving a swept item was the only reason the folder stayed.
         if !dir.join("current.json").exists() {
             let _ = fs::remove_dir_all(&dir);
@@ -206,16 +365,7 @@ impl LocalStore {
     }
 
     pub fn pinned_verified(&self, item: &str) -> Result<(PathBuf, BlobMeta)> {
-        let dir = self.item_dir(item);
-        let meta: BlobMeta = serde_json::from_slice(
-            &fs::read(dir.join("pinned.json")).with_context(|| format!("no pinned copy of `{item}` in this store"))?,
-        )?;
-        let blob = dir.join("pinned.bb");
-        let (sha, size) = sha256_file(&blob)?;
-        if sha != meta.sha256 || size != meta.size {
-            bail!("pinned copy of `{item}` is corrupt (hash/size mismatch); it must not be used");
-        }
-        Ok((blob, meta))
+        self.verified(item, "pinned")
     }
 
     // ------------------------------------------------------------- deletes
@@ -231,7 +381,10 @@ impl LocalStore {
             return Ok(d);
         }
         let deadline = now + DELETE_WINDOW_SECS;
-        fs::write(dir.join("pending_delete.json"), serde_json::to_vec(&serde_json::json!({ "deadline_unix": deadline }))?)?;
+        write_atomic(
+            &dir.join("pending_delete.json"),
+            &serde_json::to_vec(&serde_json::json!({ "deadline_unix": deadline }))?,
+        )?;
         Ok(deadline)
     }
 
@@ -246,17 +399,22 @@ impl LocalStore {
     }
 
     pub fn pending_delete(&self, item: &str) -> Option<u64> {
-        let v: serde_json::Value = serde_json::from_slice(&fs::read(self.item_dir(item).join("pending_delete.json")).ok()?).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(
+            &fs::read(self.item_dir(item).join("pending_delete.json")).ok()?,
+        )
+        .ok()?;
         v.get("deadline_unix")?.as_u64()
     }
 
     /// Permanently remove current copies whose delete window has passed. A pinned copy is
-    /// never removed. Returns how many items were swept.
+    /// never removed. Returns the keys of the items swept.
     pub fn sweep(&self, now: u64) -> Result<Vec<String>> {
         let mut n = vec![];
         for e in fs::read_dir(&self.root)? {
             let dir = e?.path();
-            let Ok(raw) = fs::read(dir.join("pending_delete.json")) else { continue };
+            let Ok(raw) = fs::read(dir.join("pending_delete.json")) else {
+                continue;
+            };
             let due = serde_json::from_slice::<serde_json::Value>(&raw)
                 .ok()
                 .and_then(|v| v.get("deadline_unix").and_then(|d| d.as_u64()))
@@ -264,8 +422,10 @@ impl LocalStore {
             if !due {
                 continue;
             }
-            let _ = fs::remove_file(dir.join("current.bb"));
             let _ = fs::remove_file(dir.join("current.json"));
+            for b in other_blobs(&dir, "current", Path::new("")) {
+                let _ = fs::remove_file(b);
+            }
             let _ = fs::remove_file(dir.join("pending_delete.json"));
             if !dir.join("pinned.json").exists() {
                 let _ = fs::remove_dir_all(&dir);
@@ -277,30 +437,66 @@ impl LocalStore {
         Ok(n)
     }
 
-    /// Bytes this store holds (current and pinned copies), for quota checks.
-    pub fn usage(&self) -> u64 {
-        fn walk(p: &Path) -> u64 {
-            let Ok(rd) = fs::read_dir(p) else { return 0 };
-            rd.flatten()
-                .map(|e| {
-                    let path = e.path();
-                    if path.is_dir() {
-                        walk(&path)
-                    } else if path.extension().is_some_and(|x| x == "bb") {
-                        e.metadata().map(|m| m.len()).unwrap_or(0)
-                    } else {
-                        0
-                    }
-                })
-                .sum()
+    /// Remove half-received uploads and other temp files older than `max_age` seconds
+    /// (left behind when a connection dropped or the machine crashed).
+    pub fn clean_stale_temp(&self, max_age: u64) {
+        let Ok(rd) = fs::read_dir(&self.root) else {
+            return;
+        };
+        for d in rd.flatten() {
+            let Ok(files) = fs::read_dir(d.path()) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let p = f.path();
+                let is_tmp = p.extension().is_some_and(|x| x == "tmp");
+                let old = f
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|a| a.as_secs() > max_age);
+                if is_tmp && old {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
-        walk(&self.root)
     }
 
-    /// Bytes the *current* copy of `item` takes (0 if none), so a replacement can be
-    /// quota-checked as growth only.
-    pub fn current_size(&self, item: &str) -> u64 {
-        fs::metadata(self.item_dir(item).join("current.bb")).map(|m| m.len()).unwrap_or(0)
+    /// Bytes this store holds (current and pinned copies), for quota checks.
+    /// Bytes stored. A blob and its hardlinked older name are counted once.
+    pub fn usage(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fn walk(p: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+            let Ok(rd) = fs::read_dir(p) else { return 0 };
+            let mut total = 0;
+            for e in rd.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    total += walk(&path, seen);
+                } else if path.extension().is_some_and(|x| x == "bb") {
+                    if let Ok(m) = e.metadata() {
+                        if seen.insert((m.dev(), m.ino())) {
+                            total += m.len();
+                        }
+                    }
+                }
+            }
+            total
+        }
+        walk(&self.root, &mut Default::default())
+    }
+}
+
+/// Flush a finished file to disk.
+fn sync_file(p: &Path) -> std::io::Result<()> {
+    File::open(p)?.sync_all()
+}
+
+/// Flush a directory entry to disk so a rename survives a crash (best effort).
+fn sync_dir(p: &Path) {
+    if let Ok(d) = File::open(p) {
+        let _ = d.sync_all();
     }
 }
 
@@ -313,7 +509,8 @@ mod tests {
         fs::write(&inc.path, data).unwrap();
         let mut h = Sha256::new();
         h.update(data);
-        st.commit(inc, &hex::encode(h.finalize()), data.len() as u64).unwrap();
+        st.commit(inc, &hex::encode(h.finalize()), data.len() as u64)
+            .unwrap();
     }
 
     #[test]
@@ -323,8 +520,14 @@ mod tests {
         put(&st, "a", b"one");
         st.pin("a").unwrap();
         put(&st, "a", b"two!");
-        assert_eq!(fs::read(st.current_verified("a").unwrap().0).unwrap(), b"two!");
-        assert_eq!(fs::read(st.pinned_verified("a").unwrap().0).unwrap(), b"one");
+        assert_eq!(
+            fs::read(st.current_verified("a").unwrap().0).unwrap(),
+            b"two!"
+        );
+        assert_eq!(
+            fs::read(st.pinned_verified("a").unwrap().0).unwrap(),
+            b"one"
+        );
         assert_eq!(st.usage(), 3 + 4);
         let d = st.mark_delete("a", 1000).unwrap();
         assert_eq!(d, 1000 + DELETE_WINDOW_SECS);
@@ -334,7 +537,10 @@ mod tests {
         assert_eq!(st.sweep(d - 1).unwrap().len(), 0);
         assert_eq!(st.sweep(d).unwrap().len(), 1);
         assert!(st.current_verified("a").is_err());
-        assert!(st.pinned_verified("a").is_ok(), "pin must outlive the delete");
+        assert!(
+            st.pinned_verified("a").is_ok(),
+            "pin must outlive the delete"
+        );
         st.unpin("a").unwrap();
         assert_eq!(st.usage(), 0);
     }
@@ -352,6 +558,79 @@ mod tests {
     }
 
     #[test]
+    fn a_new_copy_cancels_a_pending_delete() {
+        let t = tempfile::tempdir().unwrap();
+        let st = LocalStore::open(t.path()).unwrap();
+        put(&st, "a", b"x");
+        let d = st.mark_delete("a", 0).unwrap();
+        put(&st, "a", b"y"); // protected again inside the window
+        assert!(st.pending_delete("a").is_none());
+        assert_eq!(st.sweep(d + 1).unwrap().len(), 0);
+        assert_eq!(fs::read(st.current_verified("a").unwrap().0).unwrap(), b"y");
+    }
+
+    #[test]
+    fn replacing_keeps_one_blob_and_an_interrupted_switch_keeps_the_old_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let st = LocalStore::open(t.path()).unwrap();
+        put(&st, "a", b"one");
+        put(&st, "a", b"two");
+        let dir = t.path().join(item_key("a"));
+        let blobs = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "bb"))
+            .count();
+        assert_eq!(
+            blobs, 2,
+            "the old blob is removed once the new one is in place (the other is its older name)"
+        );
+        // A crash after the new blob is renamed but before the metadata switches: the old
+        // metadata still names a complete blob.
+        let (old_path, old_meta) = st.current_verified("a").unwrap();
+        fs::write(dir.join("current-ffff.bb"), b"three").unwrap();
+        assert_eq!(st.current_verified("a").unwrap().1.sha256, old_meta.sha256);
+        assert!(old_path.exists());
+    }
+
+    #[test]
+    fn an_older_bb_still_finds_the_copy_and_it_is_counted_once() {
+        let d = tempfile::tempdir().unwrap();
+        let st = LocalStore::open(d.path()).unwrap();
+        put(&st, "a", b"one");
+        put(&st, "a", b"two!");
+        st.pin("a").unwrap();
+        let dir = st.item_dir("a");
+        assert_eq!(fs::read(dir.join("current.bb")).unwrap(), b"two!");
+        assert_eq!(fs::read(dir.join("pinned.bb")).unwrap(), b"two!");
+        let blobs = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "bb"))
+            .count();
+        assert_eq!(blobs, 4, "named + legacy for each slot, no leftovers");
+        assert_eq!(st.usage(), 8);
+        st.unpin("a").unwrap();
+        assert!(!dir.join("pinned.bb").exists());
+    }
+
+    #[test]
+    fn reads_the_older_fixed_name_layout() {
+        let t = tempfile::tempdir().unwrap();
+        let st = LocalStore::open(t.path()).unwrap();
+        put(&st, "a", b"old");
+        let dir = t.path().join(item_key("a"));
+        let (p, _) = st.current_verified("a").unwrap();
+        fs::rename(p, dir.join("current.bb")).unwrap();
+        assert_eq!(
+            fs::read(st.current_verified("a").unwrap().0).unwrap(),
+            b"old"
+        );
+        put(&st, "a", b"new");
+        assert_eq!(fs::read(dir.join("current.bb")).unwrap(), b"new");
+    }
+
+    #[test]
     fn corrupt_pin_is_refused() {
         let t = tempfile::tempdir().unwrap();
         let st = LocalStore::open(t.path()).unwrap();
@@ -361,19 +640,4 @@ mod tests {
         fs::write(p, b"hellO").unwrap();
         assert!(st.pinned_verified("a").is_err());
     }
-}
-
-/// Flush a finished file to disk. (Windows only lets a handle opened for writing do this.)
-fn sync_file(p: &Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new().write(true).open(p)?.sync_all()
-}
-
-/// Flush a directory entry to disk so a rename survives a crash. Not possible on Windows; best effort.
-fn sync_dir(p: &Path) {
-    #[cfg(unix)]
-    if let Ok(d) = File::open(p) {
-        let _ = d.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = p;
 }

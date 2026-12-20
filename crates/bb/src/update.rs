@@ -17,22 +17,14 @@ use anyhow::{bail, ensure, Context, Result};
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
 use std::os::unix::process::CommandExt;
-
-/// Make a file runnable (a no-op where there is no such bit).
-fn make_executable(p: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    return std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755));
-    #[cfg(not(unix))]
-    {
-        let _ = p;
-        Ok(())
-    }
-}
 use std::path::{Path, PathBuf};
+
+/// Make a file runnable.
+fn make_executable(p: &Path) -> std::io::Result<()> {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))
+}
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -45,15 +37,34 @@ const MAX_ATTEMPTS: u32 = 3;
 pub enum UpdReq {
     Info,
     /// Followed by `size` raw bytes.
-    Push { version: String, sha256: String, size: u64, force: bool },
+    Push {
+        version: String,
+        sha256: String,
+        size: u64,
+        force: bool,
+    },
     Rollback,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum UpdResp {
     Info(Info),
-    Ok { note: String },
+    Ok {
+        note: String,
+        /// The machine is restarting on the new version (older versions only said so in `note`).
+        #[serde(default)]
+        restarting: bool,
+    },
     Err(String),
+}
+
+impl UpdResp {
+    fn ok(note: impl Into<String>, restarting: bool) -> Self {
+        UpdResp::Ok {
+            note: note.into(),
+            restarting,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,7 +96,11 @@ static LAUNCH: OnceLock<(PathBuf, Vec<std::ffi::OsString>)> = OnceLock::new();
 /// Remember how this process was started, before any update replaces the file.
 pub fn remember_launch() {
     if let Ok(exe) = std::env::current_exe() {
-        let exe = PathBuf::from(exe.to_string_lossy().trim_end_matches(" (deleted)").to_string());
+        let exe = PathBuf::from(
+            exe.to_string_lossy()
+                .trim_end_matches(" (deleted)")
+                .to_string(),
+        );
         let _ = LAUNCH.set((exe, std::env::args_os().skip(1).collect()));
     }
 }
@@ -118,7 +133,11 @@ fn write_state(home: &Home, s: &UpdateState) -> Result<()> {
 fn can_write_next_to(exe: &Path) -> bool {
     let Some(d) = exe.parent() else { return false };
     let probe = d.join(format!(".bb-probe.{}", std::process::id()));
-    let ok = std::fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok();
+    let ok = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
     let _ = std::fs::remove_file(&probe);
     ok
 }
@@ -128,7 +147,10 @@ pub fn info(home: &Home) -> Info {
         version: version::current().into(),
         target: version::target(),
         roles: home.config().map(|c| c.roles).unwrap_or_default(),
-        previous: std::fs::read_to_string(prev_ver_path(home)).ok().map(|s| s.trim().to_string()).filter(|_| prev_path(home).exists()),
+        previous: std::fs::read_to_string(prev_ver_path(home))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|_| prev_path(home).exists()),
         last_update: read_state(home),
         can_update: exe_path().map(|p| can_write_next_to(&p)).unwrap_or(false),
     }
@@ -144,7 +166,9 @@ pub enum StartAction {
 
 /// Pure decision: given the saved state, what should a freshly started process do?
 pub fn decide(state: &mut Option<UpdateState>, running: &str) -> StartAction {
-    let Some(s) = state else { return StartAction::Continue };
+    let Some(s) = state else {
+        return StartAction::Continue;
+    };
     if s.status != "restarting" || s.to != running {
         return StartAction::Continue;
     }
@@ -165,7 +189,10 @@ pub fn on_start(home: &Home) {
         let _ = write_state(home, s);
     }
     if act == StartAction::Rollback {
-        eprintln!("version {} keeps failing to start; going back to the previous version", version::current());
+        eprintln!(
+            "version {} keeps failing to start; going back to the previous version",
+            version::current()
+        );
         match swap_in_previous(home) {
             Ok(_) => {
                 if let Some(mut s) = st {
@@ -181,7 +208,10 @@ pub fn on_start(home: &Home) {
 
 /// After this long without crashing, the new version counts as good.
 pub fn spawn_settle(home: Arc<Home>) {
-    let secs: u64 = std::env::var("BB_SETTLE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+    let secs: u64 = std::env::var("BB_SETTLE_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(secs)).await;
         if let Some(mut s) = read_state(&home) {
@@ -198,9 +228,15 @@ pub fn spawn_settle(home: Arc<Home>) {
 
 fn swap_in_previous(home: &Home) -> Result<String> {
     let prev = prev_path(home);
-    ensure!(prev.exists(), "there is no previous version kept here to go back to");
+    ensure!(
+        prev.exists(),
+        "there is no previous version kept here to go back to"
+    );
     let exe = exe_path()?;
-    let prev_v = std::fs::read_to_string(prev_ver_path(home)).unwrap_or_default().trim().to_string();
+    let prev_v = std::fs::read_to_string(prev_ver_path(home))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     // The one we are leaving becomes the new "previous", so rollback can be undone.
     let staged = exe.with_file_name(format!(".bb.swap.{}", std::process::id()));
     std::fs::copy(&prev, &staged)?;
@@ -242,23 +278,50 @@ fn selftest(bin: &Path) -> Result<(String, String)> {
         version: String,
         target: String,
     }
-    let r: R = serde_json::from_slice(&out.stdout).context("the new file isn't a buddybackup binary")?;
+    let r: R =
+        serde_json::from_slice(&out.stdout).context("the new file isn't a buddybackup binary")?;
     Ok((r.version, r.target))
 }
 
-fn apply_push(home: &Home, version: &str, sha256: &str, size: u64, force: bool, body: &Path) -> Result<String> {
+/// Check and install a pushed binary. Returns what happened and whether to restart.
+fn apply_push(
+    home: &Home,
+    version: &str,
+    sha256: &str,
+    size: u64,
+    force: bool,
+    body: &Path,
+) -> Result<(String, bool)> {
     let (got, n) = bb_core::store::sha256_file(body)?;
-    ensure!(n == size && got == sha256, "the file that arrived doesn't match its checksum; nothing was changed");
+    ensure!(
+        n == size && got == sha256,
+        "the file that arrived doesn't match its checksum; nothing was changed"
+    );
     let exe = exe_path()?;
-    ensure!(can_write_next_to(&exe), "this install can't replace its own binary ({} isn't writable by this user)", exe.display());
+    ensure!(
+        can_write_next_to(&exe),
+        "this install can't replace its own binary ({} isn't writable by this user)",
+        exe.display()
+    );
     make_executable(body)?;
     let (v, t) = selftest(body)?;
-    ensure!(v == version, "the file says it is version {v}, not {version}; refusing");
-    ensure!(t == version::target(), "the file is built for {t}, but this machine needs {}", version::target());
+    ensure!(
+        v == version,
+        "the file says it is version {v}, not {version}; refusing"
+    );
+    ensure!(
+        t == version::target(),
+        "the file is built for {t}, but this machine needs {}",
+        version::target()
+    );
     let cur = version::current();
     match version::cmp(&v, cur) {
-        std::cmp::Ordering::Equal => return Ok(format!("already on {cur}; nothing to do")),
-        std::cmp::Ordering::Less if !force => bail!("{v} is older than the running {cur}; use --force to downgrade on purpose"),
+        std::cmp::Ordering::Equal => {
+            return Ok((format!("already on {cur}; nothing to do"), false))
+        }
+        std::cmp::Ordering::Less if !force => {
+            bail!("{v} is older than the running {cur}; use --force to downgrade on purpose")
+        }
         _ => {}
     }
     // Keep the running binary for rollback, then swap the new one in atomically.
@@ -271,27 +334,40 @@ fn apply_push(home: &Home, version: &str, sha256: &str, size: u64, force: bool, 
     std::fs::copy(body, &staged)?;
     make_executable(&staged)?;
     std::fs::rename(&staged, &exe).context("replacing the binary")?;
-    write_state(home, &UpdateState { from: cur.into(), to: v.clone(), at: home::now(), status: "restarting".into(), attempts: 0 })?;
-    Ok(format!("updated {cur} -> {v}; restarting"))
+    write_state(
+        home,
+        &UpdateState {
+            from: cur.into(),
+            to: v.clone(),
+            at: home::now(),
+            status: "restarting".into(),
+            attempts: 0,
+        },
+    )?;
+    Ok((format!("updated {cur} -> {v}; restarting"), true))
 }
 
 /// Re-run this program in place (same PID, so a service manager notices nothing).
 fn restart() -> ! {
     if let Some((exe, args)) = LAUNCH.get() {
-        #[cfg(unix)]
-        {
-            let err = std::process::Command::new(exe).args(args).exec();
-            eprintln!("couldn't restart in place ({err}); exiting so the service manager can start it");
-        }
-        #[cfg(not(unix))]
-        {
-            // No in-place exec here: start the new program and let this one end.
-            if std::process::Command::new(exe).args(args).spawn().is_ok() {
-                std::process::exit(0);
-            }
-        }
+        let err = std::process::Command::new(exe).args(args).exec();
+        eprintln!("couldn't restart in place ({err}); exiting so the service manager can start it");
     }
     std::process::exit(75)
+}
+
+/// Replace this process with the installed program, run with `args` (used by `bb ui` to pick
+/// up a new version after an update). Only returns if that fails.
+pub fn reexec(args: &[std::ffi::OsString], envs: &[(&str, &str)]) -> std::io::Error {
+    let exe = LAUNCH
+        .get()
+        .map(|l| l.0.clone())
+        .or_else(|| own_binary().ok())
+        .unwrap_or_default();
+    std::process::Command::new(exe)
+        .args(args)
+        .envs(envs.iter().copied())
+        .exec()
 }
 
 // ------------------------------------------------------------------ handler
@@ -308,7 +384,12 @@ impl std::fmt::Debug for UpdateHandler {
 impl ProtocolHandler for UpdateHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id().to_string();
-        if !self.0.controllers().iter().any(|c| c.id == peer && !c.is_agent()) {
+        if !self
+            .0
+            .controllers()
+            .iter()
+            .any(|c| c.id == peer && !c.is_agent())
+        {
             eprintln!("refused an update request from a stranger ({})", &peer[..8]);
             conn.close(1u32.into(), b"not enrolled");
             return Ok(());
@@ -320,7 +401,12 @@ impl ProtocolHandler for UpdateHandler {
             let req: UpdReq = read_msg(&mut recv).await?;
             let resp = match req {
                 UpdReq::Info => UpdResp::Info(info(&home)),
-                UpdReq::Push { version, sha256, size, force } => {
+                UpdReq::Push {
+                    version,
+                    sha256,
+                    size,
+                    force,
+                } => {
                     if size == 0 || size > MAX_BINARY {
                         UpdResp::Err("that file is the wrong size for a buddybackup binary".into())
                     } else {
@@ -329,14 +415,17 @@ impl ProtocolHandler for UpdateHandler {
                         let r = async {
                             recv_file(&mut recv, &tmp, size).await?;
                             let (h2, t2) = (home.clone(), tmp.clone());
-                            tokio::task::spawn_blocking(move || apply_push(&h2, &version, &sha256, size, force, &t2)).await?
+                            tokio::task::spawn_blocking(move || {
+                                apply_push(&h2, &version, &sha256, size, force, &t2)
+                            })
+                            .await?
                         }
                         .await;
                         let _ = std::fs::remove_file(&tmp);
                         match r {
-                            Ok(note) => {
-                                restart_after = note.contains("restarting");
-                                UpdResp::Ok { note }
+                            Ok((note, restarting)) => {
+                                restart_after = restarting;
+                                UpdResp::ok(note, restarting)
                             }
                             Err(e) => UpdResp::Err(format!("{e:#}")),
                         }
@@ -349,7 +438,7 @@ impl ProtocolHandler for UpdateHandler {
                             let _ = write_state(&home, &s);
                         }
                         restart_after = true;
-                        UpdResp::Ok { note: format!("went back to {v}; restarting") }
+                        UpdResp::ok(format!("went back to {v}; restarting"), true)
                     }
                     Err(e) => UpdResp::Err(format!("{e:#}")),
                 },
@@ -373,9 +462,15 @@ impl ProtocolHandler for UpdateHandler {
 
 // ---------------------------------------------------------- controller side
 
-async fn call(home: &Home, agent: &str, req: &UpdReq, body: Option<&Path>, timeout: Duration) -> Result<UpdResp> {
+async fn call(
+    home: &Home,
+    agent: &str,
+    req: &UpdReq,
+    body: Option<&Path>,
+    timeout: Duration,
+) -> Result<UpdResp> {
     let a = home.agent_ref(agent)?;
-    let ep = crate::net::ctl_endpoint(home).await?;
+    let ep = crate::net::ctl_ep(home).await?;
     let r = async {
         let conn = crate::net::dial(&ep, crate::net::target(&a)?, UPDATE_ALPN).await?;
         let out = tokio::time::timeout(timeout, async {
@@ -391,12 +486,14 @@ async fn call(home: &Home, agent: &str, req: &UpdReq, body: Option<&Path>, timeo
         conn.close(0u32.into(), b"done");
         match out {
             Err(_) => bail!("`{agent}` took too long to answer"),
-            Ok(Err(e)) if format!("{e:#}").contains("not enrolled") => bail!("`{agent}` doesn't know this machine; enroll again"),
+            Ok(Err(e)) if format!("{e:#}").contains("not enrolled") => {
+                bail!("`{agent}` doesn't know this machine; enroll again")
+            }
             Ok(r) => r,
         }
     }
     .await;
-    ep.close().await;
+    crate::net::ctl_done(ep).await;
     r
 }
 
@@ -410,7 +507,12 @@ pub async fn get_info(home: &Home, agent: &str) -> Result<Info> {
 
 /// What the controller itself is: the binary used for updates when none is given.
 pub fn own_binary() -> Result<PathBuf> {
-    Ok(PathBuf::from(std::env::current_exe()?.to_string_lossy().trim_end_matches(" (deleted)").to_string()))
+    Ok(PathBuf::from(
+        std::env::current_exe()?
+            .to_string_lossy()
+            .trim_end_matches(" (deleted)")
+            .to_string(),
+    ))
 }
 
 // ---- finding and fetching releases from GitHub ----------------------------------------
@@ -418,11 +520,14 @@ pub fn own_binary() -> Result<PathBuf> {
 static LATEST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn release_api() -> String {
-    std::env::var("BB_RELEASE_API").unwrap_or_else(|_| "https://api.github.com/repos/20plays/buddybackup/releases/latest".into())
+    std::env::var("BB_RELEASE_API").unwrap_or_else(|_| {
+        "https://api.github.com/repos/20plays/buddybackup/releases/latest".into()
+    })
 }
 
 fn release_base() -> String {
-    std::env::var("BB_RELEASE_URL").unwrap_or_else(|_| "https://github.com/20plays/buddybackup/releases".into())
+    std::env::var("BB_RELEASE_URL")
+        .unwrap_or_else(|_| "https://github.com/20plays/buddybackup/releases".into())
 }
 
 fn curl(args: &[&str]) -> Result<Vec<u8>> {
@@ -432,15 +537,26 @@ fn curl(args: &[&str]) -> Result<Vec<u8>> {
         .stdin(std::process::Stdio::null())
         .output()
         .context("running curl (is it installed?)")?;
-    ensure!(o.status.success(), "couldn't reach GitHub ({})", String::from_utf8_lossy(&o.stderr).trim());
+    ensure!(
+        o.status.success(),
+        "couldn't reach GitHub ({})",
+        String::from_utf8_lossy(&o.stderr).trim()
+    );
     Ok(o.stdout)
 }
 
 /// The newest published release, as (version like "0.1.3", tag like "v0.1.3"). Remembers the answer.
 pub async fn latest_release() -> Result<(String, String)> {
-    let body = tokio::task::spawn_blocking(|| curl(&["-H", "Accept: application/vnd.github+json", &release_api()])).await??;
-    let v: serde_json::Value = serde_json::from_slice(&body).context("GitHub's answer wasn't understood")?;
-    let tag = v["tag_name"].as_str().context("no release found")?.to_string();
+    let body = tokio::task::spawn_blocking(|| {
+        curl(&["-H", "Accept: application/vnd.github+json", &release_api()])
+    })
+    .await??;
+    let v: serde_json::Value =
+        serde_json::from_slice(&body).context("GitHub's answer wasn't understood")?;
+    let tag = v["tag_name"]
+        .as_str()
+        .context("no release found")?
+        .to_string();
     let ver = tag.trim_start_matches('v').to_string();
     *LATEST.lock().unwrap() = Some(ver.clone());
     Ok((ver, tag))
@@ -453,22 +569,34 @@ pub fn latest_known() -> Option<String> {
 
 /// Download (and check) the release binary for one CPU architecture, keeping it for reuse.
 pub async fn fetch_release_binary(home: &Home, tag: &str, arch: &str) -> Result<PathBuf> {
-    ensure!(arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "odd architecture name");
+    ensure!(
+        arch.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "odd architecture name"
+    );
     let dir = home.0.join("updates-cache").join(tag);
-    let (home2, tag, arch) = (home.0.clone(), tag.to_string(), arch.to_string());
+    let (tag, arch) = (tag.to_string(), arch.to_string());
     tokio::task::spawn_blocking(move || {
-        let _ = home2;
         std::fs::create_dir_all(&dir)?;
         let bin = dir.join(format!("bb-{arch}-linux"));
         let base = format!("{}/download/{tag}/bb-{arch}-linux", release_base());
         let sumf = curl(&[&format!("{base}.sha256")])?;
-        let want = String::from_utf8_lossy(&sumf).split_whitespace().next().unwrap_or("").to_string();
+        let want = String::from_utf8_lossy(&sumf)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
         ensure!(want.len() == 64, "the release has no checksum for {arch}");
-        if bin.exists() && bb_core::store::sha256_file(&bin).map(|(h, _)| h == want).unwrap_or(false) {
+        if bin.exists()
+            && bb_core::store::sha256_file(&bin)
+                .map(|(h, _)| h == want)
+                .unwrap_or(false)
+        {
             return Ok(bin);
         }
         let data = curl(&[&base])?;
-        std::fs::write(&bin, &data)?;
+        let part = bin.with_extension("part");
+        std::fs::write(&part, &data)?;
+        std::fs::rename(&part, &bin)?;
         let (got, _) = bb_core::store::sha256_file(&bin)?;
         if got != want {
             let _ = std::fs::remove_file(&bin);
@@ -495,7 +623,14 @@ pub struct Outcome {
 }
 
 /// Push `binary` (which reports `version`) to one agent/node, then confirm it came back.
-pub async fn update_one(home: &Home, agent: &str, binary: &Path, version: &str, force: bool, settle: Duration) -> Outcome {
+pub async fn update_one(
+    home: &Home,
+    agent: &str,
+    binary: &Path,
+    version: &str,
+    force: bool,
+    settle: Duration,
+) -> Outcome {
     let r = async {
         let before = get_info(home, agent).await?;
         if version::cmp(version, &before.version) == std::cmp::Ordering::Equal {
@@ -505,12 +640,12 @@ pub async fn update_one(home: &Home, agent: &str, binary: &Path, version: &str, 
         let (sha256, size) = bb_core::store::sha256_file(binary)?;
         ensure!(size <= MAX_BINARY, "that file is {} MB; a release build of bb is about 20 MB (debug builds are too big to push)", size / 1_000_000);
         let req = UpdReq::Push { version: version.to_string(), sha256, size, force };
-        let note = match call(home, agent, &req, Some(binary), Duration::from_secs(600)).await? {
-            UpdResp::Ok { note } => note,
+        let (note, restarting) = match call(home, agent, &req, Some(binary), Duration::from_secs(600)).await? {
+            UpdResp::Ok { note, restarting } => (note.clone(), restarting || note.contains("restarting")),
             UpdResp::Err(e) => bail!("{e}"),
             _ => bail!("unexpected answer"),
         };
-        if !note.contains("restarting") {
+        if !restarting {
             return Ok(note);
         }
         // It restarts itself. It must come back on the new version, or we put the old one back.
@@ -531,14 +666,30 @@ pub async fn update_one(home: &Home, agent: &str, binary: &Path, version: &str, 
     }
     .await;
     match r {
-        Ok(text) => Outcome { agent: agent.into(), text, ok: true },
-        Err(e) => Outcome { agent: agent.into(), text: format!("{e:#}"), ok: false },
+        Ok(text) => Outcome {
+            agent: agent.into(),
+            text,
+            ok: true,
+        },
+        Err(e) => Outcome {
+            agent: agent.into(),
+            text: format!("{e:#}"),
+            ok: false,
+        },
     }
 }
 
 pub async fn rollback_one(home: &Home, agent: &str) -> Result<String> {
-    match call(home, agent, &UpdReq::Rollback, None, Duration::from_secs(60)).await? {
-        UpdResp::Ok { note } => Ok(note),
+    match call(
+        home,
+        agent,
+        &UpdReq::Rollback,
+        None,
+        Duration::from_secs(60),
+    )
+    .await?
+    {
+        UpdResp::Ok { note, .. } => Ok(note),
         UpdResp::Err(e) => bail!("{e}"),
         _ => bail!("unexpected answer"),
     }
@@ -553,7 +704,13 @@ pub fn binary_version(bin: &Path) -> Result<(String, String)> {
 mod tests {
     use super::*;
     fn st(status: &str, to: &str, attempts: u32) -> Option<UpdateState> {
-        Some(UpdateState { from: "0.1.0".into(), to: to.into(), at: 0, status: status.into(), attempts })
+        Some(UpdateState {
+            from: "0.1.0".into(),
+            to: to.into(),
+            at: 0,
+            status: status.into(),
+            attempts,
+        })
     }
     #[test]
     fn a_crash_looping_new_version_is_rolled_back() {

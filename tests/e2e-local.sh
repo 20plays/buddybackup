@@ -56,14 +56,14 @@ grep -q "healthy" "$T/out2" || fail "health check not reported"
 pass "in-place restore: data back, old data moved aside, health checked"
 
 # a corrupt source DB must be rejected and must NOT replace the good backup
-BEFORE="$(sha256sum "$S"/*/current.bb | cut -d' ' -f1)"
+BEFORE="$(sha256sum "$S"/*/current-*.bb | cut -d' ' -f1)"
 head -c 4096 /dev/urandom > "$D/db.sqlite3"
 "$BB" backup "$T/vw.toml" --store "$S" --identity "$T/id.txt" --data-dir "$D" 2>/dev/null && fail "backed up a corrupt DB" || pass "corrupt DB rejected"
-AFTER="$(sha256sum "$S"/*/current.bb | cut -d' ' -f1)"
+AFTER="$(sha256sum "$S"/*/current-*.bb | cut -d' ' -f1)"
 [ "$BEFORE" = "$AFTER" ] || fail "good backup was replaced by failed one"
 ls "$S"/*/incoming.* 2>/dev/null && fail "temp file left behind" || pass "last good copy untouched, no temp files left"
 
 # a corrupted stored blob must be refused
-printf 'x' >> "$S"/*/current.bb
+printf 'x' >> "$S"/*/current-*.bb
 "$BB" restore "$T/vw.toml" --store "$S" --identity "$T/id.txt" --verify 2>/dev/null && fail "restored from corrupt blob" || pass "corrupt stored copy refused"
 echo "ALL PASSED"

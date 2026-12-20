@@ -5,7 +5,7 @@
 //! checked *before* they are packed, so a corrupt database is rejected instead of replacing
 //! the last good backup.
 
-use crate::exec::Target;
+use crate::exec::{shq, Target};
 use crate::manifest::Manifest;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -76,7 +76,8 @@ pub fn sqlite_backup_checked(src: &Path, dst: &Path) -> Result<()> {
         b.run_to_completion(256, std::time::Duration::from_millis(20), None)
             .with_context(|| format!("backing up {}", src.display()))?;
     }
-    sqlite_integrity(&to).with_context(|| format!("integrity check of backup of {}", src.display()))?;
+    sqlite_integrity(&to)
+        .with_context(|| format!("integrity check of backup of {}", src.display()))?;
     Ok(())
 }
 
@@ -107,8 +108,15 @@ pub fn create(
     let mut warnings: Vec<String> = vec![];
     let scratch = tempfile::tempdir().context("creating scratch dir")?;
 
-    // An app in another container: copy its data out first and work on the copy.
+    // An app in another container: copy its data out first and work on the copy. Its
+    // databases are copied with sqlite3's own backup inside the container first, because
+    // copying a live database file (and its -wal) at different moments isn't consistent.
     let wants_files = !manifest.source.sqlite.is_empty() || !manifest.source.include.is_empty();
+    let consistent = if target.is_host() || manifest.source.sqlite.is_empty() {
+        None
+    } else {
+        container_sqlite_backup(manifest, &remote_dir, target, scratch.path(), &mut warnings)?
+    };
     let data_dir: PathBuf = if target.is_host() {
         remote_dir.clone()
     } else if wants_files {
@@ -119,8 +127,12 @@ pub fn create(
     } else {
         scratch.path().join("nothing")
     };
-    if wants_files || target.is_host() && manifest.source.dump.is_none() {
-        anyhow::ensure!(data_dir.is_dir(), "data dir {} does not exist", remote_dir.display());
+    if wants_files || (target.is_host() && manifest.source.dump.is_none()) {
+        anyhow::ensure!(
+            data_dir.is_dir(),
+            "data dir {} does not exist",
+            remote_dir.display()
+        );
     }
 
     // The app's own dump, if the plugin has one.
@@ -129,20 +141,42 @@ pub fn create(
         let stage = scratch.path().join("dump");
         std::fs::create_dir_all(&stage)?;
         if target.is_host() {
-            let st = std::process::Command::new("sh").arg("-c").arg(&cmd).env("BB_STAGE", &stage).env("BB_DATA_DIR", &remote_dir).status().context("running the dump command")?;
-            anyhow::ensure!(st.success(), "the dump command failed ({st}); refusing to replace the last good backup");
+            let st = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&cmd)
+                .env("BB_STAGE", &stage)
+                .env("BB_DATA_DIR", &remote_dir)
+                .status()
+                .context("running the dump command")?;
+            anyhow::ensure!(
+                st.success(),
+                "the dump command failed ({st}); refusing to replace the last good backup"
+            );
         } else {
             let rs = Target::scratch_name();
-            let full = format!("rm -rf {0} && mkdir -p {0} && BB_STAGE={0} BB_DATA_DIR={1} sh -c {2}", rs.display(), remote_dir.display(), shq(&cmd));
-            let r = target.run("dump", &full).and_then(|_| target.pull_dir(&rs, &stage));
-            let _ = target.run("cleanup", &format!("rm -rf {}", rs.display()));
+            let rq = shq(&rs.to_string_lossy());
+            let full = format!("rm -rf {rq} && mkdir -p {rq} && chmod 700 {rq} && BB_STAGE={rq} BB_DATA_DIR={} sh -c {}", shq(&remote_dir.to_string_lossy()), shq(&cmd));
+            let r = target
+                .run("dump", &full)
+                .and_then(|_| target.pull_dir(&rs, &stage));
+            let _ = target.run("cleanup", &format!("rm -rf {rq}"));
             r?;
         }
         for ent in WalkDir::new(&stage).sort_by_file_name() {
             let ent = ent?;
             if ent.file_type().is_file() {
-                anyhow::ensure!(ent.metadata()?.len() > 0, "the dump produced an empty file `{}`", ent.path().display());
-                dumped.push((ent.path().strip_prefix(&stage)?.to_string_lossy().replace('\\', "/"), ent.path().to_path_buf()));
+                anyhow::ensure!(
+                    ent.metadata()?.len() > 0,
+                    "the dump produced an empty file `{}`",
+                    ent.path().display()
+                );
+                dumped.push((
+                    ent.path()
+                        .strip_prefix(&stage)?
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    ent.path().to_path_buf(),
+                ));
             }
         }
         anyhow::ensure!(!dumped.is_empty(), "the dump command produced nothing");
@@ -156,7 +190,6 @@ pub fn create(
         );
     }
 
-    let _ = &remote_dir;
     let include = manifest.include_set()?;
     let exclude = manifest.exclude_set()?;
     let dbs = &manifest.source.sqlite;
@@ -165,8 +198,15 @@ pub fn create(
     let staging = tempfile::tempdir().context("creating staging dir")?;
     let mut staged_dbs: Vec<(String, PathBuf)> = vec![];
     for (i, rel) in dbs.iter().enumerate() {
-        let src = data_dir.join(rel);
-        anyhow::ensure!(src.is_file(), "database `{rel}` not found in {}", data_dir.display());
+        let src = consistent
+            .as_ref()
+            .map(|d| d.join(format!("db{i}.sqlite")))
+            .unwrap_or_else(|| data_dir.join(rel));
+        anyhow::ensure!(
+            src.is_file(),
+            "database `{rel}` not found in {}",
+            data_dir.display()
+        );
         let dst = staging.path().join(format!("db{i}.sqlite"));
         sqlite_backup_checked(&src, &dst)?;
         staged_dbs.push((rel.clone(), dst));
@@ -174,12 +214,22 @@ pub fn create(
 
     // 2. Collect the other files.
     let mut files: Vec<(String, PathBuf)> = vec![];
-    for ent in WalkDir::new(&data_dir).follow_links(false).sort_by_file_name().into_iter().filter(|e| data_dir.is_dir() || e.is_ok()) {
+    // A dump-only plugin may have no data folder at all; then there is nothing to walk.
+    let walk = data_dir.is_dir().then(|| {
+        WalkDir::new(&data_dir)
+            .follow_links(false)
+            .sort_by_file_name()
+    });
+    for ent in walk.into_iter().flatten() {
         let ent = ent?;
         if !ent.file_type().is_file() {
             continue; // directories are implied; symlinks and specials are not backed up
         }
-        let rel = ent.path().strip_prefix(&data_dir)?.to_string_lossy().replace('\\', "/");
+        let rel = ent
+            .path()
+            .strip_prefix(&data_dir)?
+            .to_string_lossy()
+            .replace('\\', "/");
         if dbs.contains(&rel) || is_sqlite_sidecar(&rel, dbs) {
             continue;
         }
@@ -199,41 +249,67 @@ pub fn create(
     }
 
     // 3. Stream: tar -> zstd -> age -> hashing file writer.
-    let file = File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
-    let hw = HashWriter { inner: file, hasher: Sha256::new(), n: 0 };
+    let mut entries: Vec<(String, PathBuf)> = dumped.clone();
+    entries.extend(staged_dbs.iter().cloned());
+    entries.extend(files.iter().cloned());
+    let (sha256, size) = write_archive(
+        out_path,
+        recipient,
+        &manifest.plugin.name,
+        manifest.plugin.version,
+        dbs.clone(),
+        &entries,
+        app_version(manifest, target),
+    )?;
+    Ok(SnapshotInfo {
+        sha256,
+        size,
+        files: files.len() + dumped.len(),
+        sqlite: staged_dbs.len(),
+        warnings,
+    })
+}
+
+/// Write the standard snapshot (tar -> zstd -> age, with `bb-meta.json` last) to `out_path`.
+/// Returns the sha256 and size of the encrypted file.
+fn write_archive(
+    out_path: &Path,
+    recipient: &age::pq::Recipient,
+    plugin: &str,
+    plugin_version: u32,
+    sqlite: Vec<String>,
+    entries: &[(String, PathBuf)],
+    app_version: Option<String>,
+) -> Result<(String, u64)> {
+    let file =
+        File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
+    let hw = HashWriter {
+        inner: file,
+        hasher: Sha256::new(),
+        n: 0,
+    };
     let enc = age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
         .map_err(|e| anyhow::anyhow!("age: {e}"))?;
-    let age_w = enc.wrap_output(hw)?;
-    let zstd_w = zstd::Encoder::new(age_w, 3)?;
+    let zstd_w = zstd::Encoder::new(enc.wrap_output(hw)?, 3)?;
     let mut tar = tar::Builder::new(zstd_w);
     tar.mode(tar::HeaderMode::Complete);
-
-    let mut packed: Vec<String> = vec![];
-    for (rel, path) in &dumped {
-        tar.append_path_with_name(path, rel).with_context(|| format!("adding {}", path.display()))?;
-        packed.push(rel.clone());
-    }
-    for (rel, staged) in &staged_dbs {
-        tar.append_path_with_name(staged, rel)?;
-        packed.push(rel.clone());
-    }
-    for (rel, path) in &files {
-        tar.append_path_with_name(path, rel)
+    let mut packed = vec![];
+    for (name, path) in entries {
+        tar.append_path_with_name(path, name)
             .with_context(|| format!("adding {}", path.display()))?;
-        packed.push(rel.clone());
+        packed.push(name.clone());
     }
-
     let meta = SnapshotMeta {
         format: 1,
-        plugin: manifest.plugin.name.clone(),
-        plugin_version: manifest.plugin.version,
+        plugin: plugin.to_string(),
+        plugin_version,
         bb_version: env!("CARGO_PKG_VERSION").to_string(),
         created_unix: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs(),
-        sqlite: dbs.clone(),
+        sqlite,
         files: packed,
-        app_version: app_version(manifest, target),
+        app_version,
     };
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     let mut hdr = tar::Header::new_gnu();
@@ -242,18 +318,50 @@ pub fn create(
     hdr.set_mtime(meta.created_unix);
     hdr.set_cksum();
     tar.append_data(&mut hdr, META_NAME, meta_bytes.as_slice())?;
-
-    let zstd_w = tar.into_inner()?;
-    let age_w = zstd_w.finish()?;
-    let hw = age_w.finish()?;
+    let hw = tar.into_inner()?.finish()?.finish()?;
     hw.inner.sync_all()?;
-    Ok(SnapshotInfo {
-        sha256: hex::encode(hw.hasher.finalize()),
-        size: hw.n,
-        files: files.len() + dumped.len(),
-        sqlite: staged_dbs.len(),
-        warnings,
-    })
+    Ok((hex::encode(hw.hasher.finalize()), hw.n))
+}
+
+/// Copy an app's SQLite databases with `sqlite3 .backup` inside its container, into
+/// `<scratch>/consistent/db<i>.sqlite`. If the container has no `sqlite3`, fall back to copying
+/// the files, with a warning.
+fn container_sqlite_backup(
+    m: &Manifest,
+    remote_dir: &Path,
+    target: &Target,
+    scratch: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<PathBuf>> {
+    let rs = Target::scratch_name();
+    let rq = shq(&rs.to_string_lossy());
+    let mut cmd = format!("command -v sqlite3 >/dev/null 2>&1 || exit 3; rm -rf {rq} && mkdir -p {rq} && chmod 700 {rq}");
+    for (i, rel) in m.source.sqlite.iter().enumerate() {
+        let src = remote_dir.join(rel);
+        let dst = rs.join(format!("db{i}.sqlite"));
+        cmd.push_str(&format!(
+            " && sqlite3 {} {}",
+            shq(&src.to_string_lossy()),
+            shq(&format!(".backup {}", shq(&dst.to_string_lossy())))
+        ));
+    }
+    let st = target
+        .shell(&cmd)
+        .status()
+        .context("running sqlite3 in the container")?;
+    if st.code() == Some(3) {
+        warnings.push("the container has no sqlite3, so its database was copied while live; install sqlite3 there for a fully consistent backup".into());
+        return Ok(None);
+    }
+    let local = scratch.join("consistent");
+    std::fs::create_dir_all(&local)?;
+    let r = (|| -> Result<()> {
+        anyhow::ensure!(st.success(), "sqlite3 couldn't back up the database in the container ({st}); refusing to replace the last good backup");
+        target.pull_dir(&rs, &local)
+    })();
+    let _ = target.run("cleanup", &format!("rm -rf {rq}"));
+    r?;
+    Ok(Some(local))
 }
 
 /// Ask the app (where it lives) for its version. Absent or failing is fine: no check then.
@@ -263,20 +371,27 @@ pub fn app_version(m: &Manifest, target: &Target) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string();
+    let text = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_string();
     (!text.is_empty()).then_some(text)
 }
 
 /// The first dotted number in a version string, e.g. "Vaultwarden 1.30.1" -> [1,30,1].
 pub fn parse_version(s: &str) -> Option<Vec<u64>> {
     let start = s.find(|c: char| c.is_ascii_digit())?;
-    let tok: String = s[start..].chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    let v: Vec<u64> = tok.trim_end_matches('.').split('.').filter_map(|x| x.parse().ok()).collect();
+    let tok: String = s[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let v: Vec<u64> = tok
+        .trim_end_matches('.')
+        .split('.')
+        .filter_map(|x| x.parse().ok())
+        .collect();
     (!v.is_empty()).then_some(v)
-}
-
-fn shq(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Shell that makes a one-commit-deep copy of every branch and tag of every bare repository
@@ -297,8 +412,12 @@ done"#;
 /// `tips` (the default) runs the second plus a branch-tips copy; `full` runs the first, unless the
 /// repositories are over their size cap, in which case it falls back to `tips` (never to nothing).
 fn pick_dump(m: &Manifest, target: &Target, warnings: &mut Vec<String>) -> Result<Option<String>> {
-    let Some(full) = &m.source.dump else { return Ok(None) };
-    let (Some(base), Some(dir)) = (&m.source.dump_no_repos, &m.source.repos_dir) else { return Ok(Some(full.clone())) };
+    let Some(full) = &m.source.dump else {
+        return Ok(None);
+    };
+    let (Some(base), Some(dir)) = (&m.source.dump_no_repos, &m.source.repos_dir) else {
+        return Ok(Some(full.clone()));
+    };
     let mut tips = match m.source.repos_mode.as_deref().unwrap_or("tips") {
         "tips" => true,
         "full" => false,
@@ -316,24 +435,46 @@ fn pick_dump(m: &Manifest, target: &Target, warnings: &mut Vec<String>) -> Resul
     if !tips {
         return Ok(Some(full.clone()));
     }
-    Ok(Some(format!("({base}) && BB_REPOS={} sh -c {}", shq(&dir.to_string_lossy()), shq(TIPS_SH))))
+    Ok(Some(format!(
+        "({base}) && BB_REPOS={} sh -c {}",
+        shq(&dir.to_string_lossy()),
+        shq(TIPS_SH)
+    )))
 }
 
 fn repos_size_mb(target: &Target, dir: &Path) -> Result<u64> {
-    let out = target.shell(&format!("du -sk {} 2>/dev/null | cut -f1", dir.display())).output().context("measuring the repositories")?;
-    Ok(String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().unwrap_or(0) / 1024)
+    let out = target
+        .shell(&format!(
+            "du -sk {} 2>/dev/null | cut -f1",
+            shq(&dir.to_string_lossy())
+        ))
+        .output()
+        .context("measuring the repositories")?;
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        / 1024)
 }
 
 fn check_magic(m: &Manifest, rel: &str, path: &Path) -> Result<()> {
     use std::io::Read;
     for rule in &m.verify.magic {
-        if !globset::Glob::new(&rule.glob)?.compile_matcher().is_match(rel) {
+        if !globset::Glob::new(&rule.glob)?
+            .compile_matcher()
+            .is_match(rel)
+        {
             continue;
         }
         if m.verify.settle_secs > 0 {
-            let age = |p: &Path| std::fs::metadata(p).and_then(|x| x.modified()).ok().and_then(|t| t.elapsed().ok());
+            let age = |p: &Path| {
+                std::fs::metadata(p)
+                    .and_then(|x| x.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+            };
             let start = std::time::Instant::now();
-            while age(path).map_or(false, |a| a.as_secs() < m.verify.settle_secs) {
+            while age(path).is_some_and(|a| a.as_secs() < m.verify.settle_secs) {
                 if start.elapsed() > std::time::Duration::from_secs(15) {
                     bail!("`{rel}` is still being written; the last good backup is kept and the next run will retry");
                 }
@@ -350,37 +491,27 @@ fn check_magic(m: &Manifest, rel: &str, path: &Path) -> Result<()> {
 
 /// Pack named files into the standard snapshot (tar -> zstd -> age) at `out_path`.
 /// Used by plugins whose files don't live under one data dir (loose-file sets).
-pub fn pack(plugin: &str, plugin_version: u32, entries: &[(String, PathBuf)], recipient: &age::pq::Recipient, out_path: &Path) -> Result<SnapshotInfo> {
-    let file = File::create(out_path).with_context(|| format!("creating {}", out_path.display()))?;
-    let hw = HashWriter { inner: file, hasher: Sha256::new(), n: 0 };
-    let enc = age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
-        .map_err(|e| anyhow::anyhow!("age: {e}"))?;
-    let zstd_w = zstd::Encoder::new(enc.wrap_output(hw)?, 3)?;
-    let mut tar = tar::Builder::new(zstd_w);
-    tar.mode(tar::HeaderMode::Complete);
-    let mut packed = vec![];
-    for (name, path) in entries {
-        tar.append_path_with_name(path, name).with_context(|| format!("adding {}", path.display()))?;
-        packed.push(name.clone());
-    }
-    let meta = SnapshotMeta {
-        format: 1,
-        plugin: plugin.to_string(),
+pub fn pack(
+    plugin: &str,
+    plugin_version: u32,
+    entries: &[(String, PathBuf)],
+    recipient: &age::pq::Recipient,
+    out_path: &Path,
+) -> Result<SnapshotInfo> {
+    let (sha256, size) = write_archive(
+        out_path,
+        recipient,
+        plugin,
         plugin_version,
-        bb_version: env!("CARGO_PKG_VERSION").to_string(),
-        created_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
-        sqlite: vec![],
-        files: packed,
-        app_version: None,
-    };
-    let meta_bytes = serde_json::to_vec_pretty(&meta)?;
-    let mut hdr = tar::Header::new_gnu();
-    hdr.set_size(meta_bytes.len() as u64);
-    hdr.set_mode(0o600);
-    hdr.set_mtime(meta.created_unix);
-    hdr.set_cksum();
-    tar.append_data(&mut hdr, META_NAME, meta_bytes.as_slice())?;
-    let hw = tar.into_inner()?.finish()?.finish()?;
-    hw.inner.sync_all()?;
-    Ok(SnapshotInfo { sha256: hex::encode(hw.hasher.finalize()), size: hw.n, files: entries.len(), sqlite: 0, warnings: vec![] })
+        vec![],
+        entries,
+        None,
+    )?;
+    Ok(SnapshotInfo {
+        sha256,
+        size,
+        files: entries.len(),
+        sqlite: 0,
+        warnings: vec![],
+    })
 }

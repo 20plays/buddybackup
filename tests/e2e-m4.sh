@@ -6,7 +6,7 @@ BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d -t bb-m4.XXXXXX)"
 PIDS=""
-trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; rm -rf "$T"' EXIT
+trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; for p in $PIDS; do i=0; while kill -0 $p 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; done; rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 export BB_LOCAL=1 BB_SCHED_TICK=1 BB_WATCH_QUIET=2 BB_WATCH_GAP=0
@@ -195,11 +195,11 @@ grep -q "nothing changed" "$T/o" && ! grep -q "video.bin" "$T/o" || fail "second
 rm "$T/docs/n"[1-5].txt
 "$BB" --home "$CH" ctl backup a notes | tee "$T/o"
 grep -q "HELD" "$T/o" && grep -q "untouched" "$T/o" || fail "mass delete not held"
-"$BB" --home "$CH" ctl status a | grep -q "held" && pass "mass-delete guard held the set and flagged it" || fail "held not in attention"
+"$BB" --home "$CH" ctl status a | grep -q "paused" && pass "mass-delete guard held the set and flagged it" || fail "held not in attention"
 "$BB" --home "$CH" ctl restore a notes --to "$T/still-good" >/dev/null
 [ "$(ls "$T/still-good/$(echo "$T" | sed 's|^/||')/docs" | grep -c txt)" = 6 ] || fail "friends' copy changed while held"
 pass "while held the last good copy (all 6 files) is intact"
-"$BB" --home "$CH" ctl files a notes confirm | grep -q confirmed || fail "confirm"
+"$BB" --home "$CH" ctl files a notes confirm | grep -q "goes ahead" || fail "confirm"
 "$BB" --home "$CH" ctl backup a notes | grep -q "Backed up" && pass "owner confirmed: the deletion goes through" || fail "confirmed backup did not run"
 mkdir -p "$T/docs"; for i in 1 2 3 4 5; do echo "note $i" > "$T/docs/n$i.txt"; done
 sleep 1.1
@@ -279,7 +279,7 @@ post "{\"op\":\"add-item\",\"machine\":\"box\",\"name\":\"uinotes\",\"plugin\":\
 post '{"op":"add-item","machine":"box","name":"uinotes","plugin":"files","paths":["/x"]}' | grep -q "already an item" && pass "duplicate name refused" || fail "dup"
 post '{"op":"add-item","machine":"box","name":"bad","plugin":"nosuchapp"}' | grep -q error && pass "unknown plugin refused up front" || fail "typo plugin"
 post '{"op":"backup","machine":"box","item":"uinotes"}' | grep -q "Backed up" && pass "UI backup" || fail "ui backup"
-post "{\"op\":\"restore\",\"machine\":\"box\",\"item\":\"uinotes\",\"to\":\"$T/ui-restore\"}" | grep -q "Restored 1 files" && [ -f "$T/ui-restore/$(echo "$T" | sed 's|^/||')/uidocs/a.txt" ] && pass "UI restore into a folder" || fail "ui restore"
+post "{\"op\":\"restore\",\"machine\":\"box\",\"item\":\"uinotes\",\"to\":\"$T/ui-restore\"}" | grep -q "Saved 1 files" && [ -f "$T/ui-restore/$(echo "$T" | sed 's|^/||')/uidocs/a.txt" ] && pass "UI restore into a folder" || fail "ui restore"
 post '{"op":"invite","machine":"box"}' | grep -q "bbinv1-" && pass "UI makes a friend invite on the node" || fail "ui invite"
 post '{"op":"recovery-ticket","machine":"box"}' | grep -q "bbrec1-" && pass "UI makes a recovery ticket" || fail "ui recovery ticket"
 echo "ALL PASSED"

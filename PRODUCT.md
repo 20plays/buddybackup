@@ -7,7 +7,7 @@
 web
 
 ## Stack
-Prototype: a single static HTML file with fake data. The real controller UI is a web UI served by the `bb` controller (Rust); the framework is undecided.
+The controller UI is a single HTML page (plain JavaScript, no framework) embedded in the `bb` binary and served on 127.0.0.1 by `bb ui` (Rust). `docs/ui-prototype/index.html` is the original clickable prototype with fake data.
 
 ## Users
 Homelabbers who back each other up: technical friends running Forgejo, Vaultwarden, Gitea, KeePassXC, 1Password in LXCs, Docker, bare metal or a desktop. They open the UI occasionally, to glance at "is everything backed up and healthy", and urgently when something breaks or before a risky change (pin, restore, undelete). The primary user manages everything from a desktop and is not looking at it daily.
@@ -16,7 +16,7 @@ Homelabbers who back each other up: technical friends running Forgejo, Vaultward
 buddybackup is a peer backup system: each person's critical small files (app databases, password manager files, game saves, notes) are encrypted at the source and kept as one verified current copy on two or more friends' machines, so any friend's setup can be rebuilt from the others. The controller UI is the management surface: show health at a glance, surface what needs a human decision, and run restores, pins, undeletes, invites and joins. Success: a glance answers "am I safe right now?", and anything that needs attention names the item, the reason and the one action to resolve it.
 
 ## Positioning
-Not a history or archive tool: one verified current copy per item per friend, plus at most one owner-pinned safety copy. Friends hold only ciphertext. Friend-to-friend over iroh, no server and no port forwarding.
+Not a history or archive tool: one verified current copy per item per friend, plus at most one owner-pinned safety copy. Friends hold only ciphertext. Friend-to-friend over iroh: no port forwarding, and no central service beyond n0's public relays, which only help machines reach each other.
 
 ## Operating Context
 Desktop, used by the owner of the data. The UI is a view over agents (in each LXC/app), a node (stores and replicates), and friends' nodes. Key states it must show: healthy, a backup running, waiting for an offline desktop, items skipped (too large), deletes held by the mass-delete guard, deletes pending (6-hour undo window), peers full or unreachable, old pins, last verified restore.

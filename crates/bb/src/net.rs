@@ -3,16 +3,16 @@
 //! one-time ticket made on the agent.
 
 use crate::home::{self, AgentRef, Controller, Home};
-use crate::sched;
 use crate::node::{self, Node, NodeStatus, OwnerReq, OwnerResp};
+use crate::sched;
 use anyhow::{bail, ensure, Context, Result};
 use base64::Engine;
 use bb_core::ops::{self, BackupSummary, CopyStatus, RestoreKind, RestoreSummary};
+use bb_core::store;
 use iroh::endpoint::{presets, Connection};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
-use bb_core::store;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +26,9 @@ const TICKET_TTL_SECS: u64 = 24 * 3600;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Req {
     Status,
-    Backup { item: String },
+    Backup {
+        item: String,
+    },
     Restore {
         item: String,
         kind: RestoreKind,
@@ -37,15 +39,32 @@ pub enum Req {
     /// Per-item health: last good backup, failures, held sets, last verified restore.
     Health,
     /// Decisions about a loose-file set.
-    Files { item: String, op: FilesOp },
+    Files {
+        item: String,
+        op: FilesOp,
+    },
     /// Look for an app on this computer (where its data is).
-    Detect { plugin: String },
+    Detect {
+        plugin: String,
+    },
     /// Start protecting something new (takes effect at once; no restart).
     AddItem(NewItem),
     /// Change an item's schedule (`every_secs: Some(None)` = only when asked) or file watching.
-    Edit { item: String, every_secs: Option<Option<u64>>, watch: Option<bool> },
+    Edit {
+        item: String,
+        every_secs: Option<Option<u64>>,
+        watch: Option<bool>,
+    },
     /// Stop backing an item up from this agent (its copies on friends are deleted separately).
-    Remove { item: String },
+    /// When backups go to a node, the item stays listed (not backed up) through the 6-hour
+    /// undo window so it can be brought back with `Resume`.
+    Remove {
+        item: String,
+    },
+    /// Undo `Remove` within the window: back it up again.
+    Resume {
+        item: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -63,6 +82,10 @@ pub struct NewItem {
     /// Git servers: `tips` or `full`.
     #[serde(default)]
     pub repos: Option<String>,
+    /// The app runs in this Docker container (its data folder is on this machine): restores
+    /// stop and start the container instead of a systemd service.
+    #[serde(default)]
+    pub docker: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -93,6 +116,12 @@ pub struct ItemStatus {
     pub copy: CopyStatus,
     /// Set when backups go to a node: friends holding the current copy, and delete/pin state.
     pub node: Option<NodeView>,
+    /// The owner stopped protecting it; it is kept listed for the undo window only.
+    #[serde(default)]
+    pub stopped: bool,
+    /// Whether "back up shortly after a change" can work for it (see `ItemSpec::watchable`).
+    #[serde(default)]
+    pub watchable: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -154,7 +183,49 @@ pub async fn ctl_endpoint(home: &Home) -> Result<Endpoint> {
     endpoint_with(home, vec![], home.controller_key()?).await
 }
 
-async fn endpoint_with(_home: &Home, alpns: Vec<Vec<u8>>, key: iroh::SecretKey) -> Result<Endpoint> {
+/// In a long-running controller (`bb ui`), one endpoint is kept and reused for every request
+/// instead of starting a new one (with its relay and discovery setup) each time.
+static SHARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SHARED_EP: tokio::sync::Mutex<Option<(String, Endpoint)>> =
+    tokio::sync::Mutex::const_new(None);
+
+pub fn use_shared_endpoint() {
+    SHARED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The controller endpoint for one request; `done` must be called with it afterwards.
+pub(crate) async fn ctl_ep(home: &Home) -> Result<Endpoint> {
+    if !SHARED.load(std::sync::atomic::Ordering::SeqCst) {
+        return ctl_endpoint(home).await;
+    }
+    let key = home.controller_key()?;
+    let id = key.public().to_string();
+    let mut g = SHARED_EP.lock().await;
+    if let Some((k, ep)) = g.as_ref() {
+        if *k == id {
+            return Ok(ep.clone());
+        }
+    }
+    // First use, or this install's controller identity changed (it just got an agent role).
+    let ep = endpoint_with(home, vec![], key).await?;
+    if let Some((_, old)) = g.replace((id, ep.clone())) {
+        old.close().await;
+    }
+    Ok(ep)
+}
+
+/// Finish with an endpoint from `ctl_ep` (closes it unless it is the shared one).
+pub(crate) async fn ctl_done(ep: Endpoint) {
+    if !SHARED.load(std::sync::atomic::Ordering::SeqCst) {
+        ep.close().await;
+    }
+}
+
+async fn endpoint_with(
+    _home: &Home,
+    alpns: Vec<Vec<u8>>,
+    key: iroh::SecretKey,
+) -> Result<Endpoint> {
     let b = if std::env::var_os("BB_LOCAL").is_some() {
         Endpoint::builder(presets::Minimal)
     } else {
@@ -163,7 +234,9 @@ async fn endpoint_with(_home: &Home, alpns: Vec<Vec<u8>>, key: iroh::SecretKey) 
     let mut b = b.secret_key(key).alpns(alpns);
     // A fixed listen address (BB_BIND=ip:port) for LANs and tests where nothing can discover us.
     if let Ok(a) = std::env::var("BB_BIND") {
-        b = b.bind_addr(a.as_str()).map_err(|e| anyhow::anyhow!("BB_BIND `{a}`: {e}"))?;
+        b = b
+            .bind_addr(a.as_str())
+            .map_err(|e| anyhow::anyhow!("BB_BIND `{a}`: {e}"))?;
     }
     Ok(b.bind().await?)
 }
@@ -207,11 +280,31 @@ pub async fn run(home: Home) -> Result<()> {
         alpns.push(CTL_ALPN.to_vec());
     }
     if is_node {
-        alpns.extend([node::OWNER_ALPN.to_vec(), node::PEER_ALPN.to_vec(), node::JOIN_ALPN.to_vec()]);
+        alpns.extend([
+            node::OWNER_ALPN.to_vec(),
+            node::PEER_ALPN.to_vec(),
+            node::JOIN_ALPN.to_vec(),
+        ]);
+    }
+    // Scratch files left by a crash may hold decrypted data: clear them before anything else.
+    home::clear_dir(&home.0.join("scratch"));
+    if is_node {
+        let store = home.node_cfg()?.store;
+        home::clear_dir(&store.join("scratch"));
+        home::clear_dir(&store.join("fetch")); // older versions kept fetched copies here
     }
     let ep = endpoint(&home, alpns).await?;
-    let mut rb = Router::builder(ep.clone()).accept(ENROLL_ALPN, Enroll { home: home.clone(), lock: Arc::new(tokio::sync::Mutex::new(())) });
-    rb = rb.accept(crate::update::UPDATE_ALPN, crate::update::UpdateHandler(home.clone()));
+    let mut rb = Router::builder(ep.clone()).accept(
+        ENROLL_ALPN,
+        Enroll {
+            home: home.clone(),
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        },
+    );
+    rb = rb.accept(
+        crate::update::UPDATE_ALPN,
+        crate::update::UpdateHandler(home.clone()),
+    );
     crate::update::spawn_settle(home.clone());
     let mut local_node = None;
     if is_node {
@@ -224,12 +317,21 @@ pub async fn run(home: Home) -> Result<()> {
         local_node = Some(n);
     }
     if agent {
-        let ctl = Ctl { home: home.clone(), ep: ep.clone(), node: local_node, busy: Arc::new(tokio::sync::Mutex::new(())) };
+        let ctl = Ctl {
+            home: home.clone(),
+            ep: ep.clone(),
+            node: local_node,
+            busy: Arc::new(tokio::sync::Mutex::new(())),
+        };
         spawn_scheduler(ctl.clone());
         rb = rb.accept(CTL_ALPN, ctl);
     }
     let router = rb.spawn();
-    println!("running roles: {}. node id: {}", cfg.roles.join(", "), ep.id());
+    println!(
+        "running roles: {}. node id: {}",
+        cfg.roles.join(", "),
+        ep.id()
+    );
     for a in ep.bound_sockets() {
         println!("listening on {a}");
     }
@@ -237,8 +339,14 @@ pub async fn run(home: Home) -> Result<()> {
     if let Some(a) = ep.bound_sockets().into_iter().find(|a| a.is_ipv4()) {
         let _ = std::fs::write(home.0.join("local-addr"), format!("127.0.0.1:{}", a.port()));
     }
-    tokio::signal::ctrl_c().await?;
-    router.shutdown().await.ok();
+    // Stop cleanly on Ctrl-C and on the service manager's SIGTERM.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        _ = term.recv() => {}
+    }
+    // Don't hang on a peer that won't say goodbye.
+    let _ = tokio::time::timeout(Duration::from_secs(3), router.shutdown()).await;
     Ok(())
 }
 
@@ -256,8 +364,14 @@ impl std::fmt::Debug for Enroll {
 impl ProtocolHandler for Ctl {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id().to_string();
-        // Authenticate by node ID before reading a single byte.
-        if !self.home.controllers().iter().any(|c| c.id == peer) {
+        // Authenticate by node ID before reading a single byte. Agents linked to a node on this
+        // install are listed too, but they may not manage this machine's agent role.
+        if !self
+            .home
+            .controllers()
+            .iter()
+            .any(|c| c.id == peer && !c.is_agent())
+        {
             eprintln!("refused a stranger ({})", &peer[..8]);
             conn.close(1u32.into(), b"not enrolled");
             return Ok(());
@@ -292,17 +406,28 @@ impl Ctl {
     }
 
     /// Talk to this agent's node: in-process if it is on this install, else over iroh.
-    async fn node_call(&self, link: &home::NodeRef, req: OwnerReq, upload: Option<&Path>, download: Option<&Path>) -> Result<OwnerResp> {
+    async fn node_call(
+        &self,
+        link: &home::NodeRef,
+        req: OwnerReq,
+        upload: Option<&Path>,
+        download: Option<&Path>,
+    ) -> Result<OwnerResp> {
         if link.id == self.ep.id().to_string() {
-            let n = self.node.as_ref().context("the node role isn't running here")?;
+            let n = self
+                .node
+                .as_ref()
+                .context("the node role isn't running here")?;
             let mut out = None;
             let r = node::owner_local(n, req, upload, &mut out, node::Caller::Local).await?;
-            if let (Some(src), Some(dst)) = (out, download) {
-                let copied = std::fs::copy(&src, dst);
-                if src.file_name().map_or(false, |n| n.to_string_lossy().starts_with("plain.")) {
-                    let _ = std::fs::remove_file(&src); // a decrypted scratch copy never stays behind
+            if let Some(src) = out {
+                let copied = download.map(|dst| std::fs::copy(&src, dst));
+                if node::is_scratch_blob(&src) {
+                    let _ = std::fs::remove_file(&src); // a decrypted or fetched scratch copy never stays behind
                 }
-                copied?;
+                if let Some(c) = copied {
+                    c?;
+                }
             }
             return Ok(r);
         }
@@ -311,34 +436,75 @@ impl Ctl {
         if let Some(s) = &link.addr {
             addr = addr.with_ip_addr(s.parse().with_context(|| format!("bad address {s}"))?);
         }
-        node::owner_call(&self.ep, &addr, &req, upload, download, Duration::from_secs(1800)).await
+        node::owner_call(
+            &self.ep,
+            &addr,
+            &req,
+            upload,
+            download,
+            Duration::from_secs(1800),
+        )
+        .await
     }
 
     async fn handle_inner(&self, req: Req) -> Result<Resp> {
-        let cfg = self.home.agent_cfg().context("this machine runs no agent")?;
+        let cfg = self
+            .home
+            .agent_cfg()
+            .context("this machine runs no agent")?;
         match req {
             Req::Status => self.status(&cfg).await,
             Req::Health => Ok(Resp::Health(sched::health(&self.home, &cfg.items))),
             Req::Backup { item } => Ok(Resp::Backup(self.run_backup(&item).await?)),
-            Req::Restore { item, kind, which } => Ok(Resp::Restore(self.restore(&cfg, &item, kind, which).await?)),
-            Req::Detect { plugin } => Ok(Resp::Found(tokio::task::spawn_blocking(move || crate::detect::detect(&plugin)).await?)),
+            Req::Restore { item, kind, which } => {
+                Ok(Resp::Restore(self.restore(&cfg, &item, kind, which).await?))
+            }
+            Req::Detect { plugin } => Ok(Resp::Found(
+                tokio::task::spawn_blocking(move || crate::detect::detect(&plugin)).await?,
+            )),
             Req::AddItem(n) => {
                 let home = self.home.clone();
-                Ok(Resp::Text(tokio::task::spawn_blocking(move || add_item(&home, n)).await??))
+                Ok(Resp::Text(
+                    tokio::task::spawn_blocking(move || add_item(&home, n)).await??,
+                ))
             }
-            Req::Edit { item, every_secs, watch } => {
+            Req::Edit {
+                item,
+                every_secs,
+                watch,
+            } => {
                 let home = self.home.clone();
-                Ok(Resp::Text(tokio::task::spawn_blocking(move || edit_item(&home, &item, every_secs, watch)).await??))
+                Ok(Resp::Text(
+                    tokio::task::spawn_blocking(move || edit_item(&home, &item, every_secs, watch))
+                        .await??,
+                ))
             }
             Req::Remove { item } => {
                 let home = self.home.clone();
-                Ok(Resp::Text(tokio::task::spawn_blocking(move || remove_item(&home, &item)).await??))
+                Ok(Resp::Text(
+                    tokio::task::spawn_blocking(move || remove_item(&home, &item)).await??,
+                ))
+            }
+            Req::Resume { item } => {
+                let home = self.home.clone();
+                Ok(Resp::Text(
+                    tokio::task::spawn_blocking(move || resume_item(&home, &item)).await??,
+                ))
             }
             Req::Files { item, op } => {
-                let it = cfg.items.iter().find(|i| i.name == item).with_context(|| format!("this agent has no item `{item}`"))?;
+                let it = cfg
+                    .items
+                    .iter()
+                    .find(|i| i.name == item)
+                    .with_context(|| format!("this agent has no item `{item}`"))?;
                 ensure!(it.plugin == "files", "`{item}` isn't a loose-file set");
-                let (home, set, fcfg) = (self.home.clone(), item.clone(), it.files.clone().context("set has no paths")?);
-                let text = tokio::task::spawn_blocking(move || files_op(&home, &set, &fcfg, op)).await??;
+                let (home, set, fcfg) = (
+                    self.home.clone(),
+                    item.clone(),
+                    it.files.clone().context("set has no paths")?,
+                );
+                let text =
+                    tokio::task::spawn_blocking(move || files_op(&home, &set, &fcfg, op)).await??;
                 Ok(Resp::Text(text))
             }
         }
@@ -349,12 +515,34 @@ impl Ctl {
         let attention = sched::attention(&health);
         let version = crate::version::current().to_string();
         let Some(link) = cfg.node.clone() else {
+            let watch: Vec<bool> = cfg
+                .items
+                .iter()
+                .map(|i| i.spec(&self.home).watchable())
+                .collect();
             let (cfg2, home) = (cfg.items.clone(), cfg.store.clone());
             let items = tokio::task::spawn_blocking(move || {
-                cfg2.iter().map(|i| ItemStatus { name: i.name.clone(), plugin: i.plugin.clone(), copy: ops::copy_status(&i.name, &home), node: None }).collect::<Vec<_>>()
+                cfg2.iter()
+                    .zip(watch)
+                    .map(|(i, w)| ItemStatus {
+                        name: i.name.clone(),
+                        plugin: i.plugin.clone(),
+                        copy: ops::copy_status(&i.name, &home),
+                        node: None,
+                        stopped: i.is_stopped(),
+                        watchable: w,
+                    })
+                    .collect::<Vec<_>>()
             })
             .await?;
-            return Ok(Resp::Status { version, can_restore: cfg.identity.is_some(), items, warnings: vec![], attention, health });
+            return Ok(Resp::Status {
+                version,
+                can_restore: cfg.identity.is_some(),
+                items,
+                warnings: vec![],
+                attention,
+                health,
+            });
         };
         let st = match self.node_call(&link, OwnerReq::Status, None, None).await? {
             OwnerResp::Status(s) => s,
@@ -363,7 +551,12 @@ impl Ctl {
         };
         let mut warnings = st.warnings.clone();
         for i in &cfg.items {
-            if let Some(p) = st.items.iter().find(|c| c.name == i.name).and_then(|c| c.state.pinned.as_ref()) {
+            if let Some(p) = st
+                .items
+                .iter()
+                .find(|c| c.name == i.name)
+                .and_then(|c| c.state.pinned.as_ref())
+            {
                 let days = home::now().saturating_sub(p.created_unix) / 86400;
                 if days >= 30 {
                     warnings.push(format!("`{}` has been pinned for {days} days. Unpin it when the risky change is over", i.name));
@@ -373,7 +566,11 @@ impl Ctl {
         Ok(Resp::Status {
             version,
             can_restore: cfg.identity.is_some() || st.has_key,
-            items: cfg.items.iter().map(|i| node_item_status(i, &st)).collect(),
+            items: cfg
+                .items
+                .iter()
+                .map(|i| node_item_status(i, &st, &self.home))
+                .collect(),
             warnings,
             attention,
             health,
@@ -390,7 +587,13 @@ impl Ctl {
 
     async fn backup_inner(&self, item: &str) -> Result<BackupSummary> {
         let cfg = self.home.agent_cfg()?;
-        let it = cfg.items.iter().find(|i| i.name == item).cloned().with_context(|| format!("this agent has no item `{item}`"))?;
+        let it = cfg
+            .items
+            .iter()
+            .find(|i| i.name == item)
+            .cloned()
+            .with_context(|| format!("this agent has no item `{item}`"))?;
+        ensure!(!it.is_stopped(), "`{item}` is no longer protected (it is being removed from friends). Undo that first to back it up again");
         let rec = bb_core::crypto::parse_recipient(&cfg.recipient)?;
         let spec = it.spec(&self.home);
         let Some(link) = cfg.node.clone() else {
@@ -399,17 +602,25 @@ impl Ctl {
         };
         let scratch = self.home.0.join("scratch");
         std::fs::create_dir_all(&scratch)?;
-        let tmp = scratch.join(format!("{}.{}.tmp", store::item_key(&it.name), home::now()));
-        let (spec2, tmp2) = (spec.clone(), tmp.clone());
-        let sum = tokio::task::spawn_blocking(move || ops::snapshot_file(&spec2, &rec, &tmp2)).await??;
+        let tmp = home::TempFile::new(scratch.join(format!(
+            "{}.{}.tmp",
+            store::item_key(&it.name),
+            home::unique()
+        )));
+        let (spec2, tmp2) = (spec.clone(), tmp.path().to_path_buf());
+        let sum =
+            tokio::task::spawn_blocking(move || ops::snapshot_file(&spec2, &rec, &tmp2)).await??;
         if !sum.has_blob() {
             return Ok(sum); // unchanged or held: nothing is sent, friends' copies stay as they are
         }
-        let low = it.plugin == "files" && it.files.as_ref().map_or(true, |f| f.priority == 0);
-        let put = OwnerReq::Put { item: it.name.clone(), sha256: sum.sha256.clone(), size: sum.size, low };
-        let r = self.node_call(&link, put, Some(&tmp), None).await;
-        let _ = std::fs::remove_file(&tmp);
-        match r? {
+        let low = it.plugin == "files" && it.files.as_ref().is_none_or(|f| f.priority == 0);
+        let put = OwnerReq::Put {
+            item: it.name.clone(),
+            sha256: sum.sha256.clone(),
+            size: sum.size,
+            low,
+        };
+        match self.node_call(&link, put, Some(tmp.path()), None).await? {
             OwnerResp::Ok { note } => {
                 eprintln!("{}: {note}", it.name);
             }
@@ -419,52 +630,107 @@ impl Ctl {
         Ok(sum)
     }
 
-    async fn restore(&self, cfg: &home::AgentCfg, item: &str, kind: RestoreKind, which: Which) -> Result<RestoreSummary> {
-        ensure!(which == Which::Current || cfg.node.is_some(), "pinned copies and undeletes need a node; this agent backs up to a folder");
-        let it = cfg.items.iter().find(|i| i.name == item).cloned().with_context(|| format!("this agent has no item `{item}`"))?;
+    async fn restore(
+        &self,
+        cfg: &home::AgentCfg,
+        item: &str,
+        kind: RestoreKind,
+        which: Which,
+    ) -> Result<RestoreSummary> {
+        ensure!(
+            which == Which::Current || cfg.node.is_some(),
+            "pinned copies and undeletes need a node; this agent backs up to a folder"
+        );
+        // Never at the same time as a backup of the same agent (a watched backup could
+        // otherwise snapshot a half-restored folder).
+        let _g = self.busy.lock().await;
+        // "~/..." means this computer's home folder (the page can't know it for other machines).
+        let kind = match kind {
+            RestoreKind::Extract(p) => RestoreKind::Extract(expand_home(&p)),
+            k => k,
+        };
+        let it = cfg
+            .items
+            .iter()
+            .find(|i| i.name == item)
+            .cloned()
+            .with_context(|| format!("this agent has no item `{item}`"))?;
         let spec = it.spec(&self.home);
         let verify = matches!(kind, RestoreKind::Verify);
         let r = match (&cfg.node, &cfg.identity) {
             (None, None) => bail!("{NO_KEY}"),
             (None, Some(idp)) => {
                 let (idp, store) = (idp.clone(), cfg.store.clone());
-                tokio::task::spawn_blocking(move || ops::restore_item(&spec, &store, &ops::load_identity(&idp)?, kind)).await??
+                tokio::task::spawn_blocking(move || {
+                    ops::restore_item(&spec, &store, &ops::load_identity(&idp)?, kind)
+                })
+                .await??
             }
             (Some(link), ident) => {
                 let scratch = self.home.0.join("scratch");
                 std::fs::create_dir_all(&scratch)?;
-                let tmp = scratch.join(format!("fetch.{}.{}.tmp", store::item_key(&it.name), home::now()));
+                // May hold decrypted data: removed on every path out of here.
+                let tmp = home::TempFile::new(scratch.join(format!(
+                    "fetch.{}.{}.tmp",
+                    store::item_key(&it.name),
+                    home::unique()
+                )));
                 // With a key here we fetch the encrypted copy and decrypt locally; without one the
                 // node (which holds the group key) decrypts and sends the plain snapshot over the
                 // encrypted iroh connection.
                 let plain = ident.is_none();
                 if which == Which::Deleted {
                     // Still inside the 6-hour window: bring it back everywhere first.
-                    match self.node_call(link, OwnerReq::Undelete { item: it.name.clone() }, None, None).await? {
+                    match self
+                        .node_call(
+                            link,
+                            OwnerReq::Undelete {
+                                item: it.name.clone(),
+                            },
+                            None,
+                            None,
+                        )
+                        .await?
+                    {
                         OwnerResp::Ok { .. } => {}
                         OwnerResp::Err(e) => bail!("{e}"),
                         _ => bail!("unexpected answer from the node"),
                     }
+                    let (home, name) = (self.home.clone(), it.name.clone());
+                    tokio::task::spawn_blocking(move || resume_item(&home, &name)).await??;
                 }
                 let pinned = which == Which::Pinned;
-                let req = if plain { OwnerReq::GetPlain { item: it.name.clone(), pinned } } else { OwnerReq::Get { item: it.name.clone(), pinned } };
-                let got = self.node_call(link, req, None, Some(&tmp)).await;
+                let req = if plain {
+                    OwnerReq::GetPlain {
+                        item: it.name.clone(),
+                        pinned,
+                    }
+                } else {
+                    OwnerReq::Get {
+                        item: it.name.clone(),
+                        pinned,
+                    }
+                };
+                let got = self.node_call(link, req, None, Some(tmp.path())).await;
                 let (sha, size) = match got? {
                     OwnerResp::Blob { sha256, size } => (sha256, size),
                     OwnerResp::Err(e) => bail!("{e}"),
                     _ => bail!("unexpected answer from the node"),
                 };
-                let (tmp2, idp) = (tmp.clone(), ident.clone());
+                let (tmp2, idp) = (tmp.path().to_path_buf(), ident.clone());
                 let r = tokio::task::spawn_blocking(move || {
                     let (s, n) = store::sha256_file(&tmp2)?;
-                    anyhow::ensure!(s == sha && n == size, "the copy the node sent does not match its hash; not using it");
+                    anyhow::ensure!(
+                        s == sha && n == size,
+                        "the copy the node sent does not match its hash; not using it"
+                    );
                     match idp {
                         Some(p) => ops::restore_blob(&spec, &tmp2, &ops::load_identity(&p)?, kind),
                         None => ops::restore_plain(&spec, &tmp2, kind),
                     }
                 })
                 .await?;
-                let _ = std::fs::remove_file(&tmp);
+                drop(tmp);
                 r?
             }
         };
@@ -475,62 +741,186 @@ impl Ctl {
     }
 }
 
+/// `~/x` -> this user's home folder.
+fn expand_home(p: &Path) -> std::path::PathBuf {
+    match (p.strip_prefix("~"), std::env::var_os("HOME")) {
+        (Ok(rest), Some(h)) => Path::new(&h).join(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Item names: letters, digits, - and _, and not one of bb's own.
+pub fn check_item_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+        "item names use letters, digits, - and _"
+    );
+    ensure!(
+        !node::is_reserved(name),
+        "names starting with __bb are bb's own; pick another name"
+    );
+    Ok(())
+}
+
 fn add_item(home: &Home, n: NewItem) -> Result<String> {
-    ensure!(!n.name.is_empty() && n.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "item names use letters, digits, - and _");
+    check_item_name(&n.name)?;
     let mut files = None;
     if n.plugin == "files" {
-        let paths = n.paths.clone().filter(|p| !p.is_empty()).context("a file set needs at least one path")?;
-        files = Some(bb_core::files::FileSetCfg { paths, ..Default::default() });
+        let paths = n
+            .paths
+            .clone()
+            .filter(|p| !p.is_empty())
+            .context("a file set needs at least one path")?;
+        files = Some(bb_core::files::FileSetCfg {
+            paths,
+            ..Default::default()
+        });
     } else {
         bb_core::Manifest::load(&n.plugin)?; // reject typos now, not at 3am
     }
     bb_core::exec::Target::from_opt(n.target.as_deref())?;
     crate::check_repos_mode(n.repos.as_deref())?;
-    let mut cfg = home.config()?;
-    let a = cfg.agent.as_mut().context("this machine runs no agent")?;
-    ensure!(!a.items.iter().any(|i| i.name == n.name), "there is already an item called `{}`", n.name);
-    a.items.push(home::ItemCfg { name: n.name.clone(), plugin: n.plugin, data_dir: n.data_dir, target: n.target, files, every_secs: n.every_secs, watch: n.watch, repos_mode: n.repos.clone() });
-    home.save_config(&cfg)?;
-    Ok(format!("Added `{}`. It's in the list now; run a first backup.", n.name))
+    if let Some(d) = &n.docker {
+        ensure!(
+            !d.is_empty()
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+            "bad container name `{d}`"
+        );
+    }
+    let name = n.name.clone();
+    home.edit_config(|cfg| {
+        let a = cfg.agent.as_mut().context("this machine runs no agent")?;
+        ensure!(
+            !a.items.iter().any(|i| i.name == n.name),
+            "there is already an item called `{}` on this computer",
+            n.name
+        );
+        let mut it = home::ItemCfg::new(&n.name, &n.plugin);
+        it.data_dir = n.data_dir;
+        it.target = n.target;
+        it.files = files;
+        it.every_secs = n.every_secs;
+        it.watch = n.watch;
+        it.repos_mode = n.repos.clone();
+        it.hooks = n.docker.as_deref().map(bb_core::ops::HookOverride::docker);
+        a.items.push(it);
+        Ok(())
+    })?;
+    Ok(format!("Added `{name}`."))
 }
 
-fn edit_item(home: &Home, item: &str, every: Option<Option<u64>>, watch: Option<bool>) -> Result<String> {
-    let mut cfg = home.config()?;
-    let a = cfg.agent.as_mut().context("this machine runs no agent")?;
-    let it = a.items.iter_mut().find(|i| i.name == item).with_context(|| format!("no item `{item}`"))?;
-    if let Some(e) = every {
-        it.every_secs = e;
-    }
-    if let Some(w) = watch {
-        it.watch = w;
-    }
-    home.save_config(&cfg)?;
+fn edit_item(
+    home: &Home,
+    item: &str,
+    every: Option<Option<u64>>,
+    watch: Option<bool>,
+) -> Result<String> {
+    home.edit_config(|cfg| {
+        let a = cfg.agent.as_mut().context("this machine runs no agent")?;
+        let it = a
+            .items
+            .iter_mut()
+            .find(|i| i.name == item)
+            .with_context(|| format!("no item `{item}`"))?;
+        if let Some(e) = every {
+            it.every_secs = e;
+        }
+        if let Some(w) = watch {
+            it.watch = w;
+        }
+        Ok(())
+    })?;
     Ok(format!("Saved the schedule for `{item}`."))
 }
 
 fn remove_item(home: &Home, item: &str) -> Result<String> {
-    let mut cfg = home.config()?;
-    let a = cfg.agent.as_mut().context("this machine runs no agent")?;
-    let before = a.items.len();
-    a.items.retain(|i| i.name != item);
-    ensure!(a.items.len() < before, "no item `{item}`");
-    home.save_config(&cfg)?;
-    Ok(format!("`{item}` is no longer backed up from this computer."))
+    home.edit_config(|cfg| {
+        let a = cfg.agent.as_mut().context("this machine runs no agent")?;
+        let linked = a.node.is_some();
+        let it = a.items.iter_mut().find(|i| i.name == item).with_context(|| format!("no item `{item}`"))?;
+        if linked {
+            // Friends keep it for 6 hours; keep it listed (not backed up) so it can be undone.
+            it.stopped_at.get_or_insert(home::now());
+            Ok(format!("`{item}` is no longer backed up from this computer. You can undo this for 6 hours."))
+        } else {
+            a.items.retain(|i| i.name != item);
+            Ok(format!("`{item}` is no longer backed up from this computer."))
+        }
+    })
 }
 
-fn files_op(home: &Home, set: &str, cfg: &bb_core::files::FileSetCfg, op: FilesOp) -> Result<String> {
+fn resume_item(home: &Home, item: &str) -> Result<String> {
+    home.edit_config(|cfg| {
+        let a = cfg.agent.as_mut().context("this machine runs no agent")?;
+        let it = a
+            .items
+            .iter_mut()
+            .find(|i| i.name == item)
+            .with_context(|| {
+                format!("`{item}` isn't on this computer any more; add it again with the same name")
+            })?;
+        it.stopped_at = None;
+        Ok(format!("`{item}` is protected again."))
+    })
+}
+
+/// Items stopped longer ago than the undo window are gone from friends; drop them here too.
+fn expire_stopped(home: &Home) {
+    let limit = store::DELETE_WINDOW_SECS + 600;
+    let due = home.agent_cfg().is_ok_and(|a| {
+        a.items.iter().any(|i| {
+            i.stopped_at
+                .is_some_and(|t| home::now().saturating_sub(t) > limit)
+        })
+    });
+    if due {
+        let _ = home.edit_config(|cfg| {
+            if let Some(a) = cfg.agent.as_mut() {
+                a.items.retain(|i| {
+                    !i.stopped_at
+                        .is_some_and(|t| home::now().saturating_sub(t) > limit)
+                });
+            }
+            Ok(())
+        });
+    }
+}
+
+fn files_op(
+    home: &Home,
+    set: &str,
+    cfg: &bb_core::files::FileSetCfg,
+    op: FilesOp,
+) -> Result<String> {
     use bb_core::files;
     let dir = home.0.join("files");
     let mut st = files::load_state(&dir, set);
+    let mut confirmed = false;
     let text = match op {
         FilesOp::Preview => {
             let p = files::preview(set, cfg, &dir)?;
-            let mut t = format!("{} files, {:.1} MB would be backed up.\n", p.files, p.total as f64 / 1048576.0);
+            let mut t = format!(
+                "{} files, {:.1} MB would be backed up.\n",
+                p.files,
+                p.total as f64 / 1048576.0
+            );
             for e in &p.largest {
-                t.push_str(&format!("  largest: {} ({:.1} MB)\n", e.path.display(), e.size as f64 / 1048576.0));
+                t.push_str(&format!(
+                    "  largest: {} ({:.1} MB)\n",
+                    e.path.display(),
+                    e.size as f64 / 1048576.0
+                ));
             }
             for e in &p.oversize {
-                t.push_str(&format!("  SKIPPED (over the limit): {} ({:.1} MB)\n", e.path.display(), e.size as f64 / 1048576.0));
+                t.push_str(&format!(
+                    "  SKIPPED (over the limit): {} ({:.1} MB)\n",
+                    e.path.display(),
+                    e.size as f64 / 1048576.0
+                ));
             }
             if let Some(h) = p.held {
                 t.push_str(&format!("  HELD: {}\n", h.reason));
@@ -555,12 +945,13 @@ fn files_op(home: &Home, set: &str, cfg: &bb_core::files::FileSetCfg, op: FilesO
             ensure!(st.held.is_some(), "`{set}` isn't held");
             st.confirmed = true;
             st.held = None;
-            "confirmed; the next run goes ahead".into()
+            confirmed = true;
+            "OK; the next backup goes ahead".into()
         }
     };
     files::save_state(&dir, set, &st)?;
     sched::clear_notes(home, set);
-    if text.starts_with("confirmed") {
+    if confirmed {
         sched::update(home, set, |r| r.held = None);
     }
     Ok(text)
@@ -570,22 +961,36 @@ fn files_op(home: &Home, set: &str, cfg: &bb_core::files::FileSetCfg, op: FilesO
 /// the last success, so an agent that was off catches up as soon as it starts.
 fn spawn_scheduler(ctl: Ctl) {
     tokio::spawn(async move {
-        let tick: u64 = std::env::var("BB_SCHED_TICK").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
+        let tick: u64 = std::env::var("BB_SCHED_TICK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10);
         // Back up shortly after a change settles (quiet for 30s), but never more than once every 2 minutes.
-        let quiet: u64 = std::env::var("BB_WATCH_QUIET").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
-        let gap: u64 = std::env::var("BB_WATCH_GAP").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
+        let quiet: u64 = std::env::var("BB_WATCH_QUIET")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30);
+        let gap: u64 = std::env::var("BB_WATCH_GAP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120);
         tokio::time::sleep(Duration::from_secs(2)).await;
         loop {
+            expire_stopped(&ctl.home);
             if let Ok(cfg) = ctl.home.agent_cfg() {
-                for it in &cfg.items {
+                for it in cfg.items.iter().filter(|i| !i.is_stopped()) {
                     let now = home::now();
                     let mut run = sched::load(&ctl.home).remove(&it.name).unwrap_or_default();
-                    let mut go = sched::due(it, &run, now);
+                    let watchable = it.spec(&ctl.home).watchable();
+                    let mut go = sched::due(it, &run, now, watchable);
                     let mut fp = None;
-                    if !go && it.watch && run.held.is_none() && run.fails == 0 {
+                    if !go && it.watch && watchable && run.held.is_none() && run.fails == 0 {
                         let spec = it.spec(&ctl.home);
-                        if let Ok(Ok(f)) = tokio::task::spawn_blocking(move || ops::fingerprint(&spec)).await {
-                            go = sched::watch_ready(&mut run, &f, now, quiet) && now.saturating_sub(run.last_ok.unwrap_or(0)) >= gap;
+                        if let Ok(Ok(f)) =
+                            tokio::task::spawn_blocking(move || ops::fingerprint(&spec)).await
+                        {
+                            go = sched::watch_ready(&mut run, &f, now, quiet)
+                                && now.saturating_sub(run.last_ok.unwrap_or(0)) >= gap;
                             let (w, c) = (run.watch_fp.clone(), run.watch_changed_at);
                             sched::update(&ctl.home, &it.name, |r| {
                                 r.watch_fp = w;
@@ -597,8 +1002,12 @@ fn spawn_scheduler(ctl: Ctl) {
                     if go {
                         match ctl.run_backup(&it.name).await {
                             Ok(s) => {
-                                if s.outcome != "unchanged" {
-                                    eprintln!("scheduled backup of `{}`: {}", it.name, s.outcome);
+                                if s.outcome != ops::Outcome::Unchanged {
+                                    eprintln!(
+                                        "scheduled backup of `{}`: {}",
+                                        it.name,
+                                        s.outcome.as_str()
+                                    );
                                 }
                                 if let Some(f) = fp {
                                     sched::update(&ctl.home, &it.name, |r| r.backed_fp = Some(f));
@@ -617,12 +1026,24 @@ fn spawn_scheduler(ctl: Ctl) {
 const NO_KEY: &str = "this agent holds no decryption key and isn't linked to a node that can decrypt for it. \
                  Link a node (`bb agent link-node`) whose node holds the key, or on a single box add `identity = \"<file>\"` to the agent config";
 
-fn node_item_status(i: &home::ItemCfg, st: &NodeStatus) -> ItemStatus {
+fn node_item_status(i: &home::ItemCfg, st: &NodeStatus, home: &Home) -> ItemStatus {
     let c = st.items.iter().find(|c| c.name == i.name);
     let now = home::now();
     let copy = match c.and_then(|c| c.state.current.as_ref()) {
-        Some(m) => CopyStatus { item: i.name.clone(), size: Some(m.size), sha256: Some(m.sha256.clone()), age_secs: Some(now.saturating_sub(m.created_unix)), error: None },
-        None => CopyStatus { item: i.name.clone(), size: None, sha256: None, age_secs: None, error: None },
+        Some(m) => CopyStatus {
+            item: i.name.clone(),
+            size: Some(m.size),
+            sha256: Some(m.sha256.clone()),
+            age_secs: Some(now.saturating_sub(m.created_unix)),
+            error: None,
+        },
+        None => CopyStatus {
+            item: i.name.clone(),
+            size: None,
+            sha256: None,
+            age_secs: None,
+            error: None,
+        },
     };
     ItemStatus {
         name: i.name.clone(),
@@ -635,6 +1056,8 @@ fn node_item_status(i: &home::ItemCfg, st: &NodeStatus) -> ItemStatus {
             pin_holders: c.pin_holders.clone(),
             pending_delete_secs: c.state.pending_delete.map(|d| d.saturating_sub(now)),
         }),
+        stopped: i.is_stopped(),
+        watchable: i.spec(home).watchable(),
     }
 }
 
@@ -667,40 +1090,86 @@ impl ProtocolHandler for Enroll {
 impl Enroll {
     async fn redeem(&self, peer: &str, req: EnrollReq) -> Result<()> {
         let _g = self.lock.lock().await;
-        let mut tickets = self.home.tickets();
-        let Some(pos) = tickets.iter().position(|t| t.token == req.token) else {
-            bail!("this ticket doesn't work: it was already used, it expired, or it was never made here");
-        };
-        tickets.remove(pos); // one use only
-        self.home.save_tickets(&tickets)?;
-        let mut cs = self.home.controllers();
-        if !cs.iter().any(|c| c.id == peer) {
-            cs.push(Controller { id: peer.to_string(), name: req.name.clone(), kind: if req.kind == "agent" { "agent".into() } else { "controller".into() } });
-            self.home.save_controllers(&cs)?;
-        }
-        eprintln!("enrolled controller `{}` ({})", req.name, &peer[..8]);
-        Ok(())
+        let home = self.home.clone();
+        let peer = peer.to_string();
+        home.clone().locked(move || {
+            let mut tickets = home.tickets();
+            let Some(pos) = tickets.iter().position(|t| t.token == req.token) else {
+                bail!("this ticket doesn't work: it was already used, it expired, or it was never made here");
+            };
+            let t = tickets.remove(pos); // one use only
+            home.save_tickets(&tickets)?;
+            // The ticket, not the machine redeeming it, decides how much it may do.
+            let kind = match (req.kind.as_str(), t.allows_controller()) {
+                ("agent", _) => "agent",
+                (_, true) => "controller",
+                _ => bail!("this code only lets a machine back up here; it can't be used to manage this machine"),
+            };
+            let mut cs = home.controllers();
+            cs.retain(|c| c.id != peer);
+            cs.push(Controller { id: peer.clone(), name: req.name.clone(), kind: kind.into() });
+            home.save_controllers(&cs)?;
+            eprintln!("enrolled {kind} `{}` ({})", req.name, &peer[..8]);
+            Ok(())
+        })
     }
 }
 
-/// `bb agent ticket`: make a one-time ticket (valid 24 hours).
-pub fn make_ticket(home: &Home) -> Result<String> {
+/// Who a ticket is for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum TicketFor {
+    /// One of your machines that only backs up here (a container's agent).
+    Agent,
+    /// A controller that may manage this machine (it may also link as an agent).
+    Controller,
+}
+
+/// Make a one-time ticket (valid 24 hours).
+pub fn make_ticket(home: &Home, kind: TicketFor) -> Result<String> {
     let id = home.secret_key()?.public();
     let token = home::random_token()?;
-    let mut tickets = home.tickets();
-    tickets.push(home::Ticket { token: hex::encode(token), expires_unix: home::now() + TICKET_TTL_SECS });
-    home.save_tickets(&tickets)?;
+    let kind = Some(
+        if kind == TicketFor::Controller {
+            "controller"
+        } else {
+            "agent"
+        }
+        .to_string(),
+    );
+    home.locked(|| {
+        let mut tickets = home.tickets();
+        tickets.push(home::Ticket {
+            token: hex::encode(token),
+            expires_unix: home::now() + TICKET_TTL_SECS,
+            kind,
+        });
+        home.save_tickets(&tickets)
+    })?;
     let mut raw = Vec::with_capacity(48);
     raw.extend_from_slice(id.as_bytes());
     raw.extend_from_slice(&token);
-    Ok(format!("{TICKET_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)))
+    Ok(format!(
+        "{TICKET_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+    ))
+}
+
+/// The machine a ticket was made on.
+pub fn ticket_issuer(s: &str) -> Result<String> {
+    Ok(parse_ticket(s)?.0.to_string())
 }
 
 fn parse_ticket(s: &str) -> Result<(EndpointId, String)> {
-    let body = s.trim().strip_prefix(TICKET_PREFIX).context("not a buddybackup enrollment ticket (they start with bbenr1-)")?;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).context("the ticket is damaged")?;
+    let body = s
+        .trim()
+        .strip_prefix(TICKET_PREFIX)
+        .context("not a buddybackup enrollment ticket (they start with bbenr1-)")?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .context("the ticket is damaged")?;
     ensure!(raw.len() == 48, "the ticket is incomplete; copy all of it");
-    let id = EndpointId::from_bytes(raw[..32].try_into().unwrap()).context("the ticket is damaged")?;
+    let id =
+        EndpointId::from_bytes(raw[..32].try_into().unwrap()).context("the ticket is damaged")?;
     Ok((id, hex::encode(&raw[32..])))
 }
 
@@ -730,15 +1199,30 @@ pub async fn enroll_raw(home: &Home, ticket: &str, addr: Option<String>) -> Resu
     Ok(id.to_string())
 }
 
-async fn redeem(home: &Home, id: EndpointId, token: String, addr: Option<String>, kind: &str) -> Result<()> {
-    let ep = if kind == "agent" { endpoint(home, vec![]).await? } else { ctl_endpoint(home).await? };
+async fn redeem(
+    home: &Home,
+    id: EndpointId,
+    token: String,
+    addr: Option<String>,
+    kind: &str,
+) -> Result<()> {
+    let ep = if kind == "agent" {
+        endpoint(home, vec![]).await?
+    } else {
+        ctl_endpoint(home).await?
+    };
     let mut ta = EndpointAddr::new(id);
     if let Some(s) = &addr {
         ta = ta.with_ip_addr(s.parse().with_context(|| format!("bad address {s}"))?);
     }
     let conn = dial(&ep, ta, ENROLL_ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
-    send.write_all(&serde_json::to_vec(&EnrollReq { token, name: hostname_hint(), kind: kind.to_string() })?).await?;
+    send.write_all(&serde_json::to_vec(&EnrollReq {
+        token,
+        name: hostname_hint(),
+        kind: kind.to_string(),
+    })?)
+    .await?;
     send.finish()?;
     let body = recv.read_to_end(4096).await?;
     conn.close(0u32.into(), b"done");
@@ -752,10 +1236,17 @@ async fn redeem(home: &Home, id: EndpointId, token: String, addr: Option<String>
 /// `bb ctl enroll <ticket> --name n`: redeem a ticket and remember the agent.
 pub async fn enroll(home: &Home, ticket: &str, name: &str, addr: Option<String>) -> Result<()> {
     let (id, token) = parse_ticket(ticket)?;
-    ensure!(!home.agents().iter().any(|a| a.name == name), "you already have an agent called `{name}`");
+    ensure!(
+        !home.agents().iter().any(|a| a.name == name),
+        "you already have an agent called `{name}`"
+    );
     redeem(home, id, token, addr.clone(), "controller").await?;
     let mut agents = home.agents();
-    agents.push(AgentRef { name: name.to_string(), id: id.to_string(), addr });
+    agents.push(AgentRef {
+        name: name.to_string(),
+        id: id.to_string(),
+        addr,
+    });
     home.save_agents(&agents)?;
     Ok(())
 }
@@ -763,8 +1254,14 @@ pub async fn enroll(home: &Home, ticket: &str, name: &str, addr: Option<String>)
 /// Send one request to a named agent.
 pub async fn ask(home: &Home, agent: &str, req: Req, timeout: Duration) -> Result<Resp> {
     let a = home.agent_ref(agent)?;
-    let ep = ctl_endpoint(home).await?;
-    let conn = dial(&ep, target(&a)?, CTL_ALPN).await?;
+    let ep = ctl_ep(home).await?;
+    let conn = match dial(&ep, target(&a)?, CTL_ALPN).await {
+        Ok(c) => c,
+        Err(e) => {
+            ctl_done(ep).await;
+            return Err(e);
+        }
+    };
     let out = tokio::time::timeout(timeout, async {
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(&serde_json::to_vec(&req)?).await?;
@@ -774,7 +1271,7 @@ pub async fn ask(home: &Home, agent: &str, req: Req, timeout: Duration) -> Resul
     })
     .await;
     conn.close(0u32.into(), b"done");
-    ep.close().await;
+    ctl_done(ep).await;
     match out {
         Err(_) => bail!("the agent took too long to answer (it may still be working)"),
         Ok(Err(e)) if format!("{e:#}").contains("not enrolled") => {
@@ -785,15 +1282,30 @@ pub async fn ask(home: &Home, agent: &str, req: Req, timeout: Duration) -> Resul
 }
 
 fn hostname_hint() -> String {
-    std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "controller".into())
+    std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "controller".into())
 }
 
 /// Send a request to an enrolled *node* (an agent-list entry that points at a node).
-pub async fn ask_node(home: &Home, name: &str, req: OwnerReq, download: Option<&Path>) -> Result<OwnerResp> {
+pub async fn ask_node(
+    home: &Home,
+    name: &str,
+    req: OwnerReq,
+    download: Option<&Path>,
+) -> Result<OwnerResp> {
     let a = home.agent_ref(name)?;
-    let ep = ctl_endpoint(home).await?;
-    let r = node::owner_call(&ep, &target(&a)?, &req, None, download, Duration::from_secs(1800)).await;
-    ep.close().await;
+    let ep = ctl_ep(home).await?;
+    let r = node::owner_call(
+        &ep,
+        &target(&a)?,
+        &req,
+        None,
+        download,
+        Duration::from_secs(1800),
+    )
+    .await;
+    ctl_done(ep).await;
     r
 }
 
@@ -819,14 +1331,28 @@ pub struct Pairing {
 /// `bb server`: one code that connects a desktop to this server (valid 24 hours, works once each).
 pub fn make_pair_code(home: &Home) -> Result<String> {
     let cfg = home.node_cfg()?;
-    let ident = cfg.identity.clone().context("this server has no key; run `bb server` to set it up")?;
+    let ident = cfg
+        .identity
+        .clone()
+        .context("this server has no key; run `bb server` to set it up")?;
     let k = bb_core::crypto::recipient_from_identity_file(&ident)?;
-    let p = Pairing { k, a: make_ticket(home)?, c: make_ticket(home)?, n: cfg.name.clone(), addr: std::env::var("BB_PAIR_ADDR").ok().filter(|a| !a.is_empty()) };
-    Ok(format!("{PAIR_PREFIX}{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&p)?)))
+    let p = Pairing {
+        k,
+        a: make_ticket(home, TicketFor::Agent)?,
+        c: make_ticket(home, TicketFor::Controller)?,
+        n: cfg.name.clone(),
+        addr: std::env::var("BB_PAIR_ADDR").ok().filter(|a| !a.is_empty()),
+    };
+    Ok(format!(
+        "{PAIR_PREFIX}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&p)?)
+    ))
 }
 
 pub fn parse_pair_code(code: &str) -> Result<Pairing> {
     let body = code.trim().strip_prefix(PAIR_PREFIX).context("that isn't a server code (they start with bbpair1-). Run the install command on your server to get one.")?;
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body.trim()).context("the code is damaged; copy all of it")?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body.trim())
+        .context("the code is damaged; copy all of it")?;
     serde_json::from_slice(&raw).context("the code is damaged; copy all of it")
 }

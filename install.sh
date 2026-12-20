@@ -9,6 +9,9 @@
 #   curl -fsSL .../install.sh | sh -s -- connect --key age1pq1... --node bbenr1-...
 #       installs `bb` and connects a server/container to your controller (the page makes this line)
 #
+#   curl -fsSL .../install.sh | sh -s -- recover --ticket bbrec1-...
+#       rebuilds a lost server from your 24 words (it asks for them) and a friend's recovery ticket
+#
 # Anything after `--` is passed to `bb`. Set BB_VERSION=v0.1.0 to pin a release.
 set -eu
 
@@ -23,7 +26,13 @@ case "$(uname -m)" in
   *) die "no build for $(uname -m) (have x86_64 and aarch64)." ;;
 esac
 
-if [ "$(id -u)" = 0 ]; then DEST=/usr/local/bin; else DEST="$HOME/.local/bin"; fi
+if [ "$(id -u)" = 0 ]; then
+  # A desktop install as root would run without your desktop session (no app, no menu entry).
+  [ "$#" -gt 0 ] || die "run this without sudo on your desktop. (On a server: add \`-s -- server\`.)"
+  DEST=/usr/local/bin
+else
+  DEST="$HOME/.local/bin"
+fi
 mkdir -p "$DEST"
 
 if [ -n "${BB_VERSION:-}" ]; then URL="$BASE/download/$BB_VERSION"; else URL="$BASE/latest/download"; fi
@@ -39,6 +48,10 @@ if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$TMP/bb" | cut -
 chmod 755 "$TMP/bb"
 "$TMP/bb" selftest >/dev/null 2>&1 || die "the downloaded program doesn't run on this machine."
 mv "$TMP/bb" "$DEST/bb"
+case ":$PATH:" in
+  *":$DEST:"*) ;;
+  *) if [ "$#" -eq 0 ]; then echo "Note: $DEST isn't on your PATH; to type \`bb\` in a terminal, add it (the app doesn't need this)."; fi ;;
+esac
 PATH="$DEST:$PATH"; export PATH
 
 if [ "$#" -eq 0 ]; then exec "$DEST/bb" setup; fi

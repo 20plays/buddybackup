@@ -8,7 +8,7 @@ use crate::net::{self, Req, Resp};
 use crate::node::{OwnerReq, OwnerResp};
 use crate::update;
 use anyhow::{Context, Result};
-use bb_core::ops::RestoreKind;
+use bb_core::ops::{Outcome, RestoreKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -22,16 +22,28 @@ const MAX_BODY: usize = 64 * 1024;
 
 pub async fn serve(home: Home, port: u16) -> Result<()> {
     home.ensure_local_controller()?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("port {port} is busy; try --port"))?;
+    net::use_shared_endpoint();
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .await
+        .with_context(|| format!("port {port} is busy; try --port"))?;
     let port = listener.local_addr()?.port();
-    let token = hex::encode(crate::home::random_token()?);
+    // After an update this process restarts itself and keeps its key, so open pages keep working.
+    let token = match std::env::var("BB_UI_TOKEN") {
+        Ok(t) if t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) => t,
+        _ => hex::encode(crate::home::random_token()?),
+    };
     println!("Controller UI: http://127.0.0.1:{port}/#{token}");
     // So `bb open` (and the app-menu launcher) can find a page that is already running.
     let url_file = home.0.join("ui-url");
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&url_file)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&url_file)?;
         write!(f, "http://127.0.0.1:{port}/#{token}")?;
     }
     println!("Open that link in your browser. It only works on this machine. Ctrl-C to stop.");
@@ -41,6 +53,7 @@ pub async fn serve(home: Home, port: u16) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         }
     });
+    watch_for_update(home.0.clone(), port, token.clone());
     let home = Arc::new(home);
     let token = Arc::new(token);
     loop {
@@ -63,7 +76,10 @@ struct Request {
 
 impl Request {
     fn header(&self, k: &str) -> Option<&str> {
-        self.headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(k))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -83,9 +99,21 @@ async fn read_request(sock: &mut TcpStream) -> Result<Request> {
     let mut lines = head.split("\r\n");
     let first = lines.next().unwrap_or("");
     let mut parts = first.split(' ');
-    let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let headers: Vec<(String, String)> = lines.filter_map(|l| l.split_once(':').map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))).collect();
-    let len: usize = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    let (method, path) = (
+        parts.next().unwrap_or("").to_string(),
+        parts.next().unwrap_or("").to_string(),
+    );
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| {
+            l.split_once(':')
+                .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+        })
+        .collect();
+    let len: usize = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
     anyhow::ensure!(len <= MAX_BODY, "body too large");
     let mut body = buf[end..].to_vec();
     while body.len() < len {
@@ -94,7 +122,12 @@ async fn read_request(sock: &mut TcpStream) -> Result<Request> {
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(len);
-    Ok(Request { method, path, headers, body })
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 async fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> Result<()> {
@@ -108,20 +141,45 @@ async fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -
     Ok(())
 }
 
+fn human_size(b: u64) -> String {
+    if b >= 1_000_000_000 {
+        format!("{:.1} GB", b as f64 / 1e9)
+    } else if b >= 1_000_000 {
+        format!("{:.1} MB", b as f64 / 1e6)
+    } else {
+        format!("{} KB", (b / 1000).max(1))
+    }
+}
+
 async fn handle(mut sock: TcpStream, home: Arc<Home>, token: Arc<String>, port: u16) -> Result<()> {
     let req = read_request(&mut sock).await?;
     let local = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !req.header("host").is_some_and(|h| local.iter().any(|l| l == h)) {
+    if !req
+        .header("host")
+        .is_some_and(|h| local.iter().any(|l| l == h))
+    {
         return respond(&mut sock, "403 Forbidden", "text/plain", b"wrong host").await;
     }
     if req.method == "GET" && (req.path == "/" || req.path.starts_with("/#")) {
-        return respond(&mut sock, "200 OK", "text/html; charset=utf-8", INDEX.as_bytes()).await;
+        return respond(
+            &mut sock,
+            "200 OK",
+            "text/html; charset=utf-8",
+            INDEX.as_bytes(),
+        )
+        .await;
     }
     if !req.path.starts_with("/api/") {
         return respond(&mut sock, "404 Not Found", "text/plain", b"not found").await;
     }
     if req.header("x-bb-token") != Some(token.as_str()) {
-        return respond(&mut sock, "401 Unauthorized", "text/plain", b"missing or wrong token; use the link bb printed").await;
+        return respond(
+            &mut sock,
+            "401 Unauthorized",
+            "text/plain",
+            b"missing or wrong token; use the link bb printed",
+        )
+        .await;
     }
     if let Some(o) = req.header("origin") {
         if !local.iter().any(|l| o == format!("http://{l}")) {
@@ -130,7 +188,6 @@ async fn handle(mut sock: TcpStream, home: Arc<Home>, token: Arc<String>, port: 
     }
     let out: Result<Value> = match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/overview") => overview(&home).await,
-        ("GET", "/api/find") => Ok(json!({"folders": tokio::task::spawn_blocking(find_kdbx).await?})),
         ("POST", "/api/do") => match serde_json::from_slice::<Action>(&req.body) {
             Ok(a) => act(&home, a).await,
             Err(e) => Err(anyhow::anyhow!("bad request: {e}")),
@@ -141,27 +198,102 @@ async fn handle(mut sock: TcpStream, home: Arc<Home>, token: Arc<String>, port: 
         Ok(v) => ("200 OK", v),
         Err(e) => ("200 OK", json!({"error": format!("{e:#}")})),
     };
-    respond(&mut sock, status, "application/json", body.to_string().as_bytes()).await
+    respond(
+        &mut sock,
+        status,
+        "application/json",
+        body.to_string().as_bytes(),
+    )
+    .await
 }
 
-/// Everything the page shows, gathered from every enrolled machine.
+/// When the installed program changes (this computer was updated), restart this page process
+/// on the same port with the same key, so it serves the new version.
+fn watch_for_update(home: PathBuf, port: u16, token: String) {
+    let stamp = || {
+        update::own_binary()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let first = stamp();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let now = stamp();
+            if now.is_some() && now != first {
+                // Let the new file finish being written.
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                eprintln!("bb was updated; restarting the control page");
+                let args: Vec<std::ffi::OsString> = vec![
+                    "--home".into(),
+                    home.clone().into(),
+                    "ui".into(),
+                    "--port".into(),
+                    port.to_string().into(),
+                ];
+                let err = update::reexec(&args, &[("BB_UI_TOKEN", token.as_str())]);
+                eprintln!("couldn't restart the control page: {err}");
+                return;
+            }
+        }
+    });
+}
+
 /// Plugins whose data is only ever restored into a folder (their live file is open in a desktop app).
 fn extract_only_plugins() -> Vec<String> {
-    bb_core::builtin_plugin_names().iter().filter(|n| bb_core::Manifest::load(n).map_or(false, |m| m.restore.extract_only)).map(|n| n.to_string()).collect()
+    bb_core::builtin_plugin_names()
+        .iter()
+        .filter(|n| bb_core::Manifest::load(n).is_ok_and(|m| m.restore.extract_only))
+        .map(|n| n.to_string())
+        .collect()
 }
 
-/// Folders under the user's home (a few levels deep) that contain a KeePass database, so the
-/// desktop user doesn't have to remember a path. Only meaningful when this is the same computer.
-fn find_kdbx() -> Vec<Value> {
-    crate::detect::find_kdbx_folders().into_iter().map(|(p, n)| json!({"folder": p.to_string_lossy(), "databases": n})).collect()
-}
-
-async fn overview(home: &Home) -> Result<Value> {
+/// Everything the page shows, gathered from every enrolled machine (all at once).
+async fn overview(home: &Arc<Home>) -> Result<Value> {
     let _ = home.ensure_local_controller();
-    let mut machines = vec![];
-    for a in home.agents() {
+    let mut set = tokio::task::JoinSet::new();
+    for (i, a) in home.agents().into_iter().enumerate() {
+        let home = home.clone();
+        set.spawn(async move { (i, machine_view(&home, a).await) });
+    }
+    let mut machines: Vec<(usize, Value)> = vec![];
+    while let Some(r) = set.join_next().await {
+        let (i, v) = r?;
+        machines.push((i, v?));
+    }
+    machines.sort_by_key(|(i, _)| *i);
+    let machines: Vec<Value> = machines.into_iter().map(|(_, v)| v).collect();
+    let onboarding = std::fs::read(home.0.join("onboarding.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or_else(|| json!({}));
+    Ok(json!({
+        "controller": {"version": crate::version::current(), "latest": update::latest_known(), "target": crate::version::target()},
+        "machines": machines,
+        "plugins": bb_core::builtin_plugin_names(),
+        "extract_only": extract_only_plugins(),
+        "home_dir": std::env::var("HOME").unwrap_or_default(),
+        "onboarding": onboarding,
+        "install_url": install_url(),
+        "has_agent": home.config().ok().and_then(|c| c.agent).is_some(),
+    }))
+}
+
+fn install_url() -> String {
+    std::env::var("BB_INSTALL_URL").unwrap_or_else(|_| {
+        "https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh".into()
+    })
+}
+
+/// One machine's part of the overview.
+async fn machine_view(home: &Home, a: crate::home::AgentRef) -> Result<Value> {
+    {
         let info = update::get_info(home, &a.name).await;
-        let me = home.secret_key().map(|k| k.public().to_string()).unwrap_or_default();
+        let me = home
+            .secret_key()
+            .map(|k| k.public().to_string())
+            .unwrap_or_default();
         let mut m = json!({"name": a.name, "id": a.id, "addr": a.addr, "local": a.id == me});
         match info {
             Err(e) => m["error"] = json!(format!("{e:#}")),
@@ -169,7 +301,12 @@ async fn overview(home: &Home) -> Result<Value> {
                 let has = |r: &str| i.roles.iter().any(|x| x == r);
                 m["info"] = serde_json::to_value(&i)?;
                 let newest = match update::latest_known() {
-                    Some(l) if crate::version::cmp(&l, crate::version::current()) == std::cmp::Ordering::Greater => l,
+                    Some(l)
+                        if crate::version::cmp(&l, crate::version::current())
+                            == std::cmp::Ordering::Greater =>
+                    {
+                        l
+                    }
                     _ => crate::version::current().to_string(),
                 };
                 m["relation"] = json!(match crate::version::cmp(&i.version, &newest) {
@@ -193,9 +330,8 @@ async fn overview(home: &Home) -> Result<Value> {
                 }
             }
         }
-        machines.push(m);
+        Ok(m)
     }
-    Ok(json!({"controller": {"version": crate::version::current(), "latest": update::latest_known(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "onboarding": std::fs::read(home.0.join("onboarding.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| json!({})), "install_url": std::env::var("BB_INSTALL_URL").unwrap_or_else(|_| "https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh".into()), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
 }
 
 #[derive(Deserialize)]
@@ -218,6 +354,8 @@ struct Action {
     watch: bool,
     paths: Option<Vec<String>>,
     repos: Option<String>,
+    /// The app runs in this Docker container.
+    docker: Option<String>,
     // restore
     to: Option<String>,
     /// The machine that runs the node, when it isn't the one that runs the item.
@@ -233,47 +371,100 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
     let need_i = || a.item.clone().context("which item?");
     let long = Duration::from_secs(30 * 60);
     let text = match a.op.as_str() {
-        "backup" => match net::ask(home, &need_m()?, Req::Backup { item: need_i()? }, long).await? {
-            Resp::Backup(r) => match r.outcome.as_str() {
-                "unchanged" => format!("Nothing changed since the last backup; nothing was sent."),
-                "held" => format!("Held for your decision: {}", r.held.unwrap_or_default()),
-                _ => format!("Backed up {} files, {} bytes encrypted.", r.files, r.size),
+        "backup" => {
+            match net::ask(home, &need_m()?, Req::Backup { item: need_i()? }, long).await? {
+                Resp::Backup(r) => match r.outcome {
+                    Outcome::Unchanged => {
+                        "Nothing changed since the last backup; nothing was sent.".to_string()
+                    }
+                    Outcome::Held => {
+                        format!("Paused for your decision: {}", r.held.unwrap_or_default())
+                    }
+                    Outcome::BackedUp => format!(
+                        "Backed up {} files, {} encrypted.",
+                        r.files,
+                        human_size(r.size)
+                    ),
+                },
+                Resp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer"),
+            }
+        }
+        "verify" => match net::ask(
+            home,
+            &need_m()?,
+            Req::Restore {
+                item: need_i()?,
+                kind: RestoreKind::Verify,
+                which: net::Which::Current,
             },
+            long,
+        )
+        .await?
+        {
+            Resp::Restore(r) => format!(
+                "Verified: {} files, {} databases passed their integrity check.",
+                r.files, r.sqlite_checked
+            ),
             Resp::Err(e) => anyhow::bail!("{e}"),
             _ => anyhow::bail!("unexpected answer"),
         },
-        "verify" => match net::ask(home, &need_m()?, Req::Restore { item: need_i()?, kind: RestoreKind::Verify, which: net::Which::Current }, long).await? {
-            Resp::Restore(r) => format!("Verified: {} files, {} databases passed their integrity check.", r.files, r.sqlite_checked),
-            Resp::Err(e) => anyhow::bail!("{e}"),
-            _ => anyhow::bail!("unexpected answer"),
-        },
-        "confirm-held" => match net::ask(home, &need_m()?, Req::Files { item: need_i()?, op: net::FilesOp::Confirm }, Duration::from_secs(60)).await? {
+        "confirm-held" => match net::ask(
+            home,
+            &need_m()?,
+            Req::Files {
+                item: need_i()?,
+                op: net::FilesOp::Confirm,
+            },
+            Duration::from_secs(60),
+        )
+        .await?
+        {
             Resp::Text(t) => t,
             Resp::Err(e) => anyhow::bail!("{e}"),
             _ => anyhow::bail!("unexpected answer"),
         },
-        "pin" | "unpin" | "delete" | "undelete" => {
+        "pin" | "pin-replace" | "unpin" | "delete" | "undelete" => {
             let item = need_i()?;
             let req = match a.op.as_str() {
-                "pin" => OwnerReq::Pin { item, replace: false },
+                "pin" => OwnerReq::Pin {
+                    item,
+                    replace: false,
+                },
+                "pin-replace" => OwnerReq::Pin {
+                    item,
+                    replace: true,
+                },
                 "unpin" => OwnerReq::Unpin { item },
                 "delete" => OwnerReq::Delete { item },
                 _ => OwnerReq::Undelete { item },
             };
-            let nm = a.node.clone().filter(|n| !n.is_empty()).map(Ok).unwrap_or_else(need_m)?;
+            let nm = a
+                .node
+                .clone()
+                .filter(|n| !n.is_empty())
+                .map(Ok)
+                .unwrap_or_else(need_m)?;
             let note = match net::ask_node(home, &nm, req, None).await? {
                 OwnerResp::Ok { note } => note,
                 OwnerResp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
             };
-            if a.op == "delete" {
-                // Also stop scheduling it here, or the next backup would bring it straight back.
-                let _ = net::ask(home, &need_m()?, Req::Remove { item: need_i()? }, Duration::from_secs(60)).await;
-            }
-            if a.op == "undelete" {
-                note + " Turn its schedule back on from Details > Change schedule if it was removed."
-            } else {
-                note
+            match a.op.as_str() {
+                // Also stop backing it up there (or the next backup would bring it straight
+                // back); it stays listed for the undo window.
+                "delete" => match net::ask(home, &need_m()?, Req::Remove { item: need_i()? }, Duration::from_secs(60)).await? {
+                    Resp::Err(e) => anyhow::bail!("friends will remove it, but stopping it on {} failed: {e}", need_m()?),
+                    _ => "It's no longer backed up, and friends delete their copies in 6 hours. You can undo until then.".into(),
+                },
+                // ...and the undo backs it up again.
+                "undelete" => match net::ask(home, &need_m()?, Req::Resume { item: need_i()? }, Duration::from_secs(60)).await? {
+                    Resp::Err(e) => format!("Friends keep their copies, but it isn't backed up again yet: {e}"),
+                    _ => "Kept. It's protected again.".into(),
+                },
+                "pin" | "pin-replace" => "Safety copy frozen.".into(),
+                "unpin" => "Safety copy removed.".into(),
+                _ => note,
             }
         }
         "edit" => {
@@ -282,13 +473,31 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 Some("") => Some(None),
                 Some(e) => Some(crate::parse_every(e)?),
             };
-            match net::ask(home, &need_m()?, Req::Edit { item: need_i()?, every_secs: every, watch: a.watch_set }, Duration::from_secs(60)).await? {
+            match net::ask(
+                home,
+                &need_m()?,
+                Req::Edit {
+                    item: need_i()?,
+                    every_secs: every,
+                    watch: a.watch_set,
+                },
+                Duration::from_secs(60),
+            )
+            .await?
+            {
                 Resp::Text(t) => t,
                 Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
             }
         }
-        "remove" => match net::ask(home, &need_m()?, Req::Remove { item: need_i()? }, Duration::from_secs(60)).await? {
+        "remove" => match net::ask(
+            home,
+            &need_m()?,
+            Req::Remove { item: need_i()? },
+            Duration::from_secs(60),
+        )
+        .await?
+        {
             Resp::Text(t) => t,
             Resp::Err(e) => anyhow::bail!("{e}"),
             _ => anyhow::bail!("unexpected answer"),
@@ -298,18 +507,37 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             let op = match a.which.as_deref() {
                 Some("allow") => net::FilesOp::Allow(arg),
                 Some("never") => net::FilesOp::Never(arg),
-                Some("limit") => net::FilesOp::Limit(arg.trim().parse().context("give a number of MB")?),
+                Some("limit") => {
+                    net::FilesOp::Limit(arg.trim().parse().context("give a number of MB")?)
+                }
                 _ => net::FilesOp::Preview,
             };
-            match net::ask(home, &need_m()?, Req::Files { item: need_i()?, op }, Duration::from_secs(120)).await? {
+            match net::ask(
+                home,
+                &need_m()?,
+                Req::Files {
+                    item: need_i()?,
+                    op,
+                },
+                Duration::from_secs(120),
+            )
+            .await?
+            {
                 Resp::Text(t) => t,
                 Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
             }
         }
         "join" => {
-            let (inv, name) = (a.ticket.clone().context("paste the invite")?, a.name.clone().context("what's your name in their group?")?);
-            let req = OwnerReq::Join { invite: inv.trim().to_string(), name: name.trim().to_string(), addr: a.addr.clone() };
+            let (inv, name) = (
+                a.ticket.clone().context("paste the invite")?,
+                a.name.clone().context("what's your name in their group?")?,
+            );
+            let req = OwnerReq::Join {
+                invite: inv.trim().to_string(),
+                name: name.trim().to_string(),
+                addr: a.addr.clone(),
+            };
             match net::ask_node(home, &need_m()?, req, None).await? {
                 OwnerResp::Ok { note } => note,
                 OwnerResp::Err(e) => anyhow::bail!("{e}"),
@@ -318,16 +546,33 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
         }
         "update" | "check" | "update-all" => {
             // With no file given, updates come from the newest GitHub release; with a file, from that file.
-            let manual: Option<PathBuf> = a.path.as_deref().filter(|p| !p.trim().is_empty()).map(|p| PathBuf::from(p.trim()));
+            let manual: Option<PathBuf> = a
+                .path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| PathBuf::from(p.trim()));
             let manual_info = match &manual {
                 Some(p) => {
                     let b2 = p.clone();
-                    Some(tokio::task::spawn_blocking(move || update::binary_version(&b2)).await?.context("that file isn't a working bb binary")?)
+                    Some(
+                        tokio::task::spawn_blocking(move || update::binary_version(&b2))
+                            .await?
+                            .context("that file isn't a working bb binary")?,
+                    )
                 }
                 None => None,
             };
-            let release = if manual.is_none() { Some(update::latest_release().await?) } else { None };
-            let names: Vec<String> = if a.op == "update-all" || (a.op == "check" && a.machine.is_none()) { home.agents().into_iter().map(|x| x.name).collect() } else { vec![need_m()?] };
+            let release = if manual.is_none() {
+                Some(update::latest_release().await?)
+            } else {
+                None
+            };
+            let names: Vec<String> =
+                if a.op == "update-all" || (a.op == "check" && a.machine.is_none()) {
+                    home.agents().into_iter().map(|x| x.name).collect()
+                } else {
+                    vec![need_m()?]
+                };
             let mut lines = vec![];
             let mut plan: Vec<(String, bool, String, PathBuf, String)> = vec![];
             for n in names {
@@ -341,7 +586,10 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 let is_node = info.roles.iter().any(|r| r == "node");
                 let (bin, ver) = if let (Some(p), Some((v, t))) = (&manual, &manual_info) {
                     if &info.target != t {
-                        lines.push(format!("{n}: skipped (it is {}, this binary is {t})", info.target));
+                        lines.push(format!(
+                            "{n}: skipped (it is {}, this binary is {t})",
+                            info.target
+                        ));
                         continue;
                     }
                     (p.clone(), v.clone())
@@ -351,7 +599,9 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                         lines.push(format!("{n}: up to date ({})", info.version));
                         continue;
                     }
-                    if !info.target.ends_with("linux-musl") && std::env::var_os("BB_UPDATE_ANY_TARGET").is_none() {
+                    if !info.target.ends_with("linux-musl")
+                        && std::env::var_os("BB_UPDATE_ANY_TARGET").is_none()
+                    {
                         lines.push(format!("{n}: skipped (it was built on this machine, not installed from a release; update it by hand)"));
                         continue;
                     }
@@ -359,7 +609,12 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                         lines.push(format!("{n}: would go {} -> {ver}", info.version));
                         continue;
                     }
-                    let arch = info.target.split('-').next().unwrap_or("x86_64").to_string();
+                    let arch = info
+                        .target
+                        .split('-')
+                        .next()
+                        .unwrap_or("x86_64")
+                        .to_string();
                     match update::fetch_release_binary(home, &tag, &arch).await {
                         Ok(b) => (b, ver),
                         Err(e) => {
@@ -373,11 +628,23 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             plan.sort_by_key(|p| p.1); // agents first, nodes last
             for (n, _, cur, bin, ver) in plan {
                 if a.op == "check" {
-                    lines.push(if crate::version::cmp(&cur, &ver) == std::cmp::Ordering::Equal { format!("{n}: up to date") } else { format!("{n}: would go {cur} -> {ver}") });
+                    // Only a file given by hand reaches here when checking.
+                    lines.push(
+                        if crate::version::cmp(&cur, &ver) == std::cmp::Ordering::Equal {
+                            format!("{n}: up to date")
+                        } else {
+                            format!("{n}: would go {cur} -> {ver}")
+                        },
+                    );
                     continue;
                 }
-                let o = update::update_one(home, &n, &bin, &ver, a.force, Duration::from_secs(90)).await;
-                lines.push(format!("{n}: {}{}", if o.ok { "" } else { "FAILED: " }, o.text));
+                let o = update::update_one(home, &n, &bin, &ver, a.force, Duration::from_secs(90))
+                    .await;
+                lines.push(format!(
+                    "{n}: {}{}",
+                    if o.ok { "" } else { "FAILED: " },
+                    o.text
+                ));
                 if !o.ok {
                     lines.push("Stopped; the rest were not touched.".into());
                     break;
@@ -390,7 +657,10 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
         }
         "rollback" => update::rollback_one(home, &need_m()?).await?,
         "enroll" => {
-            let (t, n) = (a.ticket.clone().context("paste the ticket")?, a.name.clone().context("give it a name")?);
+            let (t, n) = (
+                a.ticket.clone().context("paste the ticket")?,
+                a.name.clone().context("give it a name")?,
+            );
             net::enroll(home, &t, &n, a.addr.clone().filter(|x| !x.is_empty())).await?;
             format!("Enrolled `{n}`.")
         }
@@ -400,10 +670,18 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             let only = a.machine.clone();
             let mut out = vec![];
             for m in home.agents() {
-                if only.as_ref().map_or(false, |o| o != &m.name) {
+                if only.as_ref().is_some_and(|o| o != &m.name) {
                     continue;
                 }
-                let r = net::ask(home, &m.name, Req::Detect { plugin: plugin.clone() }, Duration::from_secs(20)).await;
+                let r = net::ask(
+                    home,
+                    &m.name,
+                    Req::Detect {
+                        plugin: plugin.clone(),
+                    },
+                    Duration::from_secs(20),
+                )
+                .await;
                 out.push(match r {
                     Ok(Resp::Found(f)) => json!({"machine": m.name, "found": f}),
                     Ok(Resp::Err(e)) => json!({"machine": m.name, "error": e}),
@@ -418,8 +696,12 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
         "onboarding" => {
             // Remembers what the person told the first-run guide (small, private).
             let path = home.0.join("onboarding.json");
-            let mut cur: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
-            let add: Value = serde_json::from_str(a.arg.as_deref().unwrap_or("{}")).context("bad onboarding data")?;
+            let mut cur: Value = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({}));
+            let add: Value = serde_json::from_str(a.arg.as_deref().unwrap_or("{}"))
+                .context("bad onboarding data")?;
             if let (Some(c), Some(n)) = (cur.as_object_mut(), add.as_object()) {
                 for (k, v) in n {
                     c.insert(k.clone(), v.clone());
@@ -431,15 +713,51 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
         "pair" => {
             // Connect this desktop to the server whose code was pasted: an agent here that sends
             // backups to the server's node, and this controller allowed to manage it.
-            let p = net::parse_pair_code(a.ticket.as_deref().context("paste the code your server printed")?)?;
-            anyhow::ensure!(home.config()?.agent.is_none(), "this computer is already connected to a server");
+            let p = net::parse_pair_code(
+                a.ticket
+                    .as_deref()
+                    .context("paste the code your server printed")?,
+            )?;
+            // Already connected: allowed only to the same keys (a server rebuilt from your
+            // 24 words, or the same server after its records were lost).
+            let existing = home.config()?.agent;
+            if let Some(ag) = &existing {
+                anyhow::ensure!(ag.recipient.trim() == p.k.trim(), "this computer is connected to a different server (one with other keys). Codes from a server rebuilt with your 24 words work here");
+                // Still connected and the server still knows us: nothing to fix.
+                let sid = net::ticket_issuer(&p.a)?;
+                if let Some(s) = home.agents().into_iter().find(|x| x.id == sid) {
+                    if matches!(
+                        net::ask_node(home, &s.name, OwnerReq::Status, None).await,
+                        Ok(OwnerResp::Status(_))
+                    ) {
+                        anyhow::bail!("this computer is already connected to that server");
+                    }
+                }
+            }
             let me = std::env::current_exe()?;
             let sh = |args: Vec<String>| -> Result<()> {
-                let o = std::process::Command::new(&me).arg("--home").arg(&home.0).args(&args).output()?;
-                anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim().to_string());
+                let o = std::process::Command::new(&me)
+                    .arg("--home")
+                    .arg(&home.0)
+                    .args(&args)
+                    .output()?;
+                anyhow::ensure!(
+                    o.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                );
                 Ok(())
             };
-            sh(vec!["agent".into(), "init".into(), "--store".into(), home.0.join("unused").to_string_lossy().into(), "--recipient".into(), p.k.clone()])?;
+            if existing.is_none() {
+                sh(vec![
+                    "agent".into(),
+                    "init".into(),
+                    "--store".into(),
+                    home.0.join("unused").to_string_lossy().into(),
+                    "--recipient".into(),
+                    p.k.clone(),
+                ])?;
+            }
             let mut link = vec!["agent".into(), "link-node".into(), p.a.clone()];
             if let Some(ad) = p.addr.clone().filter(|x| !x.is_empty()) {
                 link.extend(["--addr".into(), ad]);
@@ -447,19 +765,38 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             let linked = sh(link);
             if let Err(e) = linked {
                 // Leave this computer as it was, so the person can try again with a fresh code.
-                let mut cfg = home.config()?;
-                cfg.agent = None;
-                cfg.roles.retain(|r| r != "agent");
-                home.save_config(&cfg)?;
+                if existing.is_none() {
+                    home.edit_config(|cfg| {
+                        cfg.agent = None;
+                        cfg.roles.retain(|r| r != "agent");
+                        Ok(())
+                    })?;
+                }
                 return Err(e.context("couldn't reach your server. Is it on and connected to the internet? Codes also expire after 24 hours; run the install command on the server again for a new one"));
             }
-            let mut name: String = p.n.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-            if name.is_empty() || name == "this computer" || home.agents().iter().any(|x| x.name == name) {
+            // Forget an earlier record of this same server (rebuilt with the same keys).
+            let sid = net::ticket_issuer(&p.c)?;
+            home.locked(|| {
+                let mut ags = home.agents();
+                ags.retain(|x| x.id != sid);
+                home.save_agents(&ags)
+            })?;
+            let mut name: String =
+                p.n.chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+            if name.is_empty()
+                || name == "this computer"
+                || home.agents().iter().any(|x| x.name == name)
+            {
                 name = format!("{name}-server");
             }
             net::enroll(home, &p.c, &name, p.addr.clone().filter(|x| !x.is_empty())).await?;
             let path = home.0.join("onboarding.json");
-            let mut cur: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+            let mut cur: Value = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({}));
             cur["phrase_pending"] = json!(true);
             cur["server"] = json!(name);
             crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
@@ -482,7 +819,10 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 let _ = net::ask_node(home, &m, OwnerReq::PhraseDone, None).await;
             }
             let path = home.0.join("onboarding.json");
-            let mut cur: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+            let mut cur: Value = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| json!({}));
             cur["phrase_pending"] = json!(false);
             crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
             String::new()
@@ -493,17 +833,24 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 Some(k) => k.to_string(),
                 None => home.config()?.agent.map(|x| x.recipient).context("paste your public key (the age1pq1… line from `bb keygen`, or shown when you made your keys)")?,
             };
-            bb_core::crypto::parse_recipient(&key).context("that doesn't look like a public key (it starts with age1pq1)")?;
+            bb_core::crypto::parse_recipient(&key)
+                .context("that doesn't look like a public key (it starts with age1pq1)")?;
             let code = match net::ask_node(home, &need_m()?, OwnerReq::MachineTicket, None).await? {
                 OwnerResp::Ok { note } => note,
                 OwnerResp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
             };
-            let base = std::env::var("BB_INSTALL_URL").unwrap_or_else(|_| "https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh".into());
-            format!("curl -fsSL {base} | sh -s -- connect --key {key} --node {code}")
+            format!(
+                "curl -fsSL {} | sh -s -- connect --key {key} --node {code}",
+                install_url()
+            )
         }
         "invite" | "recovery-ticket" => {
-            let req = if a.op == "invite" { OwnerReq::Invite } else { OwnerReq::RecoveryTicket };
+            let req = if a.op == "invite" {
+                OwnerReq::Invite
+            } else {
+                OwnerReq::RecoveryTicket
+            };
             match net::ask_node(home, &need_m()?, req, None).await? {
                 OwnerResp::Ok { note } => note,
                 OwnerResp::Err(e) => anyhow::bail!("{e}"),
@@ -518,14 +865,26 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             let item = net::NewItem {
                 name: a.name.clone().context("give it a name")?,
                 plugin: a.plugin.clone().context("which plugin?")?,
-                data_dir: a.path.clone().filter(|p| !p.trim().is_empty()).map(PathBuf::from),
+                data_dir: a
+                    .path
+                    .clone()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(PathBuf::from),
                 target: a.target.clone().filter(|t| !t.trim().is_empty()),
                 every_secs,
                 watch: a.watch,
                 paths: a.paths.clone(),
                 repos: a.repos.clone().filter(|r| !r.is_empty()),
+                docker: a.docker.clone().filter(|d| !d.is_empty()),
             };
-            match net::ask(home, &need_m()?, Req::AddItem(item), Duration::from_secs(60)).await? {
+            match net::ask(
+                home,
+                &need_m()?,
+                Req::AddItem(item),
+                Duration::from_secs(60),
+            )
+            .await?
+            {
                 Resp::Text(t) => t,
                 Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
@@ -541,11 +900,30 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 Some("deleted") => net::Which::Deleted,
                 _ => net::Which::Current,
             };
-            match net::ask(home, &need_m()?, Req::Restore { item: need_i()?, kind, which }, long).await? {
+            match net::ask(
+                home,
+                &need_m()?,
+                Req::Restore {
+                    item: need_i()?,
+                    kind,
+                    which,
+                },
+                long,
+            )
+            .await?
+            {
                 Resp::Restore(r) => {
-                    let mut t = format!("Restored {} files.", r.files);
+                    let mut t = match &r.kind {
+                        RestoreKind::Extract(p) => {
+                            format!("Saved {} files into {}.", r.files, p.display())
+                        }
+                        _ => format!("Restored {} files.", r.files),
+                    };
                     if let Some(p) = r.aside {
-                        t.push_str(&format!(" Previous data moved aside to {} (delete it once you're happy).", p.display()));
+                        t.push_str(&format!(
+                            " Previous data moved aside to {} (delete it once you're happy).",
+                            p.display()
+                        ));
                     }
                     for w in r.warnings {
                         t.push_str(&format!("\n{w}"));

@@ -11,10 +11,11 @@ description = "Forgejo via `forgejo dump` (database, settings, issues and PRs; g
 [source]
 # Where a restore puts the dump file.
 data_dir = "/var/lib/forgejo/restore"
-# $BB_STAGE is a scratch folder bb makes for the dump. Run as the user Forgejo runs as.
-dump = "su -s /bin/sh git -c 'forgejo dump --config /etc/forgejo/app.ini --type zip --skip-log --file \"$BB_STAGE/forgejo-dump.zip\"'"
+# $BB_STAGE is a private scratch folder bb makes for the dump. The dump runs as the user
+# Forgejo runs as and streams to stdout (`--file -`), so that user never needs access to it.
+dump = "cd / && su -s /bin/sh git -c 'forgejo dump --config /etc/forgejo/app.ini --type zip --skip-log --file -' > \"$BB_STAGE/forgejo-dump.zip\""
 # The same without the repositories (they are handled by repos_mode below).
-dump_no_repos = "su -s /bin/sh git -c 'forgejo dump --config /etc/forgejo/app.ini --type zip --skip-log --skip-repository --file \"$BB_STAGE/forgejo-dump.zip\"'"
+dump_no_repos = "cd / && su -s /bin/sh git -c 'forgejo dump --config /etc/forgejo/app.ini --type zip --skip-log --skip-repository --file -' > \"$BB_STAGE/forgejo-dump.zip\""
 # Git repositories: "tips" (default) backs up the latest commit of every branch and tag, no history;
 # "full" backs up everything. Override per item: --repos tips|full. Needs `git` where the app lives.
 repos_mode = "tips"
@@ -71,7 +72,7 @@ DBT=$(get DB_TYPE); NAME=$(get NAME); DBU=$(get USER); PASS=$(get PASSWD)
 SQL=$(ls "$W"/*-db.sql | head -1)
 case "$DBT" in
   sqlite3) P=$(get PATH); aside "$P"; mkdir -p "$(dirname "$P")"; sqlite3 "$P" < "$SQL" ;;
-  mysql) mysql -u"$DBU" ${PASS:+-p"$PASS"} "$NAME" < "$SQL" ;;
+  mysql) MYSQL_PWD="$PASS" mysql -u"$DBU" "$NAME" < "$SQL" ;;
   postgres) PGPASSWORD="$PASS" psql -q -U "$DBU" -d "$NAME" -f "$SQL" ;;
   *) echo "unknown database type '$DBT' in app.ini" >&2; exit 1 ;;
 esac

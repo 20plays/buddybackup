@@ -116,8 +116,9 @@ impl Manifest {
             return Self::parse(text);
         }
         let p = Path::new(name_or_path);
-        let text = std::fs::read_to_string(p)
-            .with_context(|| format!("`{name_or_path}` is not a built-in plugin and could not be read as a file"))?;
+        let text = std::fs::read_to_string(p).with_context(|| {
+            format!("`{name_or_path}` is not a built-in plugin and could not be read as a file")
+        })?;
         Self::parse(&text)
     }
 
@@ -165,7 +166,10 @@ fn build_set(patterns: &[String]) -> Result<GlobSet> {
 pub fn check_relative(rel: &str) -> Result<()> {
     let p = Path::new(rel);
     anyhow::ensure!(
-        p.is_relative() && !p.components().any(|c| matches!(c, std::path::Component::ParentDir)),
+        p.is_relative()
+            && !p
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
         "path `{rel}` must be relative and must not contain `..`"
     );
     Ok(())

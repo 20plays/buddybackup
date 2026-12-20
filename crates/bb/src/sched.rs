@@ -30,18 +30,28 @@ fn path(home: &Home) -> std::path::PathBuf {
 }
 
 pub fn load(home: &Home) -> HashMap<String, Run> {
-    std::fs::read(path(home)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(path(home))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
-fn save(home: &Home, m: &HashMap<String, Run>) {
-    let _ = home::write_private(&path(home), &serde_json::to_string_pretty(m).unwrap_or_default());
-}
-
+/// Change one item's record under the install lock (the scheduler and requests from the
+/// controller both write here).
 pub fn update(home: &Home, item: &str, f: impl FnOnce(&mut Run)) {
-    let mut m = load(home);
-    f(m.entry(item.to_string()).or_default());
-    save(home, &m);
+    let r = home.locked(|| {
+        let mut m = load(home);
+        f(m.entry(item.to_string()).or_default());
+        home::write_private(&path(home), &serde_json::to_string_pretty(&m)?)
+    });
+    if let Err(e) = r {
+        eprintln!("couldn't save the backup schedule state: {e:#}");
+    }
 }
+
+/// How often an item that asked to be watched is backed up when watching can't see its
+/// changes (an app in another container, a database dump): hourly instead.
+pub const UNWATCHABLE_EVERY: u64 = 3600;
 
 pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>) {
     let now = home::now();
@@ -52,7 +62,7 @@ pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>)
                 run.last_ok = Some(now);
                 run.last_err = None;
                 run.fails = 0;
-                run.outcome = Some(s.outcome.clone());
+                run.outcome = Some(s.outcome.as_str().to_string());
                 run.held = s.held.clone();
                 for n in &s.notes {
                     if !run.notes.contains(n) {
@@ -104,7 +114,7 @@ pub fn health(home: &Home, items: &[ItemCfg]) -> Vec<ItemHealth> {
                 "failing"
             } else if r.last_ok.is_none() {
                 "never"
-            } else if it.every_secs.map_or(false, |e| age.unwrap_or(0) > e * 2 + 60) {
+            } else if it.every_secs.is_some_and(|e| age.unwrap_or(0) > e * 2 + 60) {
                 "overdue"
             } else {
                 "ok"
@@ -128,7 +138,7 @@ pub fn attention(h: &[ItemHealth]) -> Vec<String> {
     let mut out = vec![];
     for i in h {
         match i.status.as_str() {
-            "held" => out.push(format!("`{}` is held: {}. Review it, then confirm with `bb ctl files <agent> {} confirm`", i.name, i.held.clone().unwrap_or_default(), i.name)),
+            "held" => out.push(format!("`{}` is paused: {}. If that's expected, let it go ahead (`bb ctl files <agent> {} confirm`)", i.name, i.held.clone().unwrap_or_default(), i.name)),
             "failing" => out.push(format!("`{}` backup is failing: {}", i.name, i.last_err.clone().unwrap_or_default())),
             "overdue" => out.push(format!("`{}` is overdue: last good backup {}", i.name, crate::ago(i.last_ok_age.unwrap_or(0)))),
             _ => {}
@@ -140,9 +150,23 @@ pub fn attention(h: &[ItemHealth]) -> Vec<String> {
     out
 }
 
+/// The interval an item actually runs on: its own, or hourly when it wants change-watching
+/// that can't work for it.
+pub fn effective_every(it: &ItemCfg, watchable: bool) -> Option<u64> {
+    if it.watch && !watchable {
+        return Some(
+            it.every_secs
+                .map_or(UNWATCHABLE_EVERY, |e| e.min(UNWATCHABLE_EVERY)),
+        );
+    }
+    it.every_secs
+}
+
 /// Whether an item is due for a scheduled run now.
-pub fn due(it: &ItemCfg, r: &Run, now: u64) -> bool {
-    let Some(every) = it.every_secs else { return false };
+pub fn due(it: &ItemCfg, r: &Run, now: u64, watchable: bool) -> bool {
+    let Some(every) = effective_every(it, watchable) else {
+        return false;
+    };
     if r.held.is_some() {
         return false; // waiting for the owner; don't pile up runs
     }
@@ -151,7 +175,7 @@ pub fn due(it: &ItemCfg, r: &Run, now: u64) -> bool {
         let wait = (60u64 << r.fails.min(4)).min(300).min(every.max(60));
         return now.saturating_sub(r.last_try.unwrap_or(0)) >= wait;
     }
-    r.last_ok.map_or(true, |t| now.saturating_sub(t) >= every)
+    r.last_ok.is_none_or(|t| now.saturating_sub(t) >= every)
 }
 
 /// Debounced watch: true once the files have changed and then stayed quiet for `quiet` seconds.
@@ -168,24 +192,52 @@ pub fn watch_ready(r: &mut Run, fp: &str, now: u64, quiet: u64) -> bool {
 mod tests {
     use super::*;
     fn it(every: Option<u64>) -> ItemCfg {
-        ItemCfg { name: "a".into(), plugin: "p".into(), data_dir: None, target: None, files: None, every_secs: every, watch: false, repos_mode: None }
+        let mut i = ItemCfg::new("a", "p");
+        i.every_secs = every;
+        i
+    }
+    fn due_(it: &ItemCfg, r: &Run, now: u64) -> bool {
+        due(it, r, now, true)
+    }
+    #[test]
+    fn unwatchable_items_fall_back_to_hourly() {
+        let mut i = it(Some(86400));
+        i.watch = true;
+        let r = Run {
+            last_ok: Some(0),
+            ..Default::default()
+        };
+        assert!(!due(&i, &r, 3599, false));
+        assert!(due(&i, &r, 3600, false));
+        assert!(!due(&i, &r, 3600, true)); // watchable: the daily safety net only
     }
     #[test]
     fn catches_up_after_being_off() {
-        let r = Run { last_ok: Some(1000), ..Default::default() };
-        assert!(!due(&it(Some(3600)), &r, 1000 + 3599));
-        assert!(due(&it(Some(3600)), &r, 1000 + 3600));
-        assert!(due(&it(Some(3600)), &r, 1000 + 86400 * 3)); // woke up days later: runs at once
-        assert!(!due(&it(None), &r, u64::MAX / 2));
-        assert!(due(&it(Some(3600)), &Run::default(), 5)); // never ran
+        let r = Run {
+            last_ok: Some(1000),
+            ..Default::default()
+        };
+        assert!(!due_(&it(Some(3600)), &r, 1000 + 3599));
+        assert!(due_(&it(Some(3600)), &r, 1000 + 3600));
+        assert!(due_(&it(Some(3600)), &r, 1000 + 86400 * 3)); // woke up days later: runs at once
+        assert!(!due_(&it(None), &r, u64::MAX / 2));
+        assert!(due_(&it(Some(3600)), &Run::default(), 5)); // never ran
     }
     #[test]
     fn failures_back_off_and_holds_wait() {
-        let r = Run { last_ok: Some(0), last_try: Some(100), fails: 1, ..Default::default() };
-        assert!(!due(&it(Some(3600)), &r, 150));
-        assert!(due(&it(Some(3600)), &r, 100 + 300));
-        let h = Run { held: Some("x".into()), ..Default::default() };
-        assert!(!due(&it(Some(60)), &h, 99999));
+        let r = Run {
+            last_ok: Some(0),
+            last_try: Some(100),
+            fails: 1,
+            ..Default::default()
+        };
+        assert!(!due_(&it(Some(3600)), &r, 150));
+        assert!(due_(&it(Some(3600)), &r, 100 + 300));
+        let h = Run {
+            held: Some("x".into()),
+            ..Default::default()
+        };
+        assert!(!due_(&it(Some(60)), &h, 99999));
     }
     #[test]
     fn watch_waits_for_quiet() {

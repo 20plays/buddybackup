@@ -96,24 +96,17 @@ pre.code { background:var(--panel); padding:12px 14px; font-family:var(--mono); 
 #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:var(--ink); color:var(--paper); padding:12px 18px; border-radius:3px; max-width:min(620px,92vw); display:none; white-space:pre-wrap; z-index:50; box-shadow:0 6px 24px #0006; }
 #toast.err { background:var(--red); color:#fff; } #toast button { margin-left:14px; background:none; border:0; color:inherit; text-decoration:underline; cursor:pointer; }
 @media (max-width:560px) { .row, .need { flex-direction:column; align-items:flex-start; } h1 { font-size:28px; } }
-.words{columns:3;column-gap:22px;margin:14px 0 0;padding-left:26px;font-family:var(--mono,ui-monospace,monospace);font-size:15px;line-height:1.9}
+.words{columns:3;column-gap:22px;margin:14px 0 0;padding-left:26px;font-family:var(--mono);font-size:15px;line-height:1.9}
 .words li{padding-left:2px}
 body.busy button { pointer-events:none; cursor:progress; }
 body.busy .btn, body.busy .choice { opacity:.5; }
-dialog.busy { background:#e4e3df; color:#777; }
-dialog.busy * { color:#777 !important; border-color:#cfcdc7 !important; }
-dialog.busy .btn { background:#bdbbb5 !important; }
+dialog.busy { background:var(--panel2); color:var(--muted); }
+dialog.busy * { color:var(--muted) !important; border-color:var(--rule) !important; }
+dialog.busy .btn { background:var(--rule) !important; }
 .working { position:relative; opacity:1 !important; }
 .working::before { content:""; display:inline-block; width:11px; height:11px; margin-right:8px; vertical-align:-1px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
 @keyframes spin { to { transform:rotate(360deg); } }
-.steps-card { border:1px solid var(--line,#d9d6ce); border-radius:10px; padding:16px 18px; margin:18px 0; }
-.steps-card h3 { margin:0 0 6px; }
-.todo { display:flex; align-items:center; gap:12px; padding:9px 0; border-top:1px solid var(--line,#e5e2da); }
-.todo:first-of-type { border-top:0; }
-.todo .tick { width:20px; height:20px; border-radius:50%; border:2px solid #b9b6ad; flex:none; text-align:center; font-size:12px; line-height:16px; }
-.todo.done .tick { background:#2f6b4f; border-color:#2f6b4f; color:#fff; }
-.todo .t { flex:1; } .todo.done .t { color:#8a877f; }
-.todo .t small { display:block; color:#6f6c64; }
+.btn.armed { background:var(--red); border-color:var(--red); color:#fff; }
 </style>
 </head>
 <body>
@@ -150,8 +143,12 @@ function toast(text, err, sticky) {
 }
 const untoast = () => { $("#toast").style.display = "none"; };
 
+let firstVersion = null;
 async function load() {
   try { data = await api("/api/overview"); } catch (e) { $("#main").innerHTML = `<h1 class="red">Can't load</h1><p class="sub">${esc(e.message)}</p>`; return; }
+  // This computer was updated and the page process restarted on the new version: show it.
+  if (firstVersion && data.controller.version !== firstVersion) { location.reload(); return; }
+  firstVersion = data.controller.version;
   render();
   if (ob().phrase_pending && !dlg().open && !phraseBusy) showPhrase();
 }
@@ -172,7 +169,10 @@ function welcomeDlg(words) {
 }
 
 // ---- derived facts -------------------------------------------------------------------
-const nodeName = () => (data.machines.find(x => x.node) || {}).name || "";
+const isServer = (m) => !!(m.node || m.node_error || (m.info && m.info.roles.includes("node")));
+const nodeName = () => (data.machines.find(isServer) || {}).name || ob().server || "";
+// Connected to a server, even if it can't be reached right now.
+const hasServer = () => data.machines.some(isServer) || !!ob().server;
 const kindOf = (x) => x.it.plugin.split("/").pop().replace(/\.toml$/, "");
 const agentMachines = () => data.machines.filter(m => agentSt(m));
 const multi = () => agentMachines().length > 1;
@@ -183,14 +183,14 @@ function items() {
     const st = agentSt(m); if (!st) continue;
     for (const it of st.items) {
       const h = (st.health || []).find(x => x.name === it.name) || {};
-      out.push({ machine: m.name, local: !!m.local, it, h, n: it.node });
+      out.push({ machine: m.name, local: !!m.local, it, h, n: it.node, stopped: !!it.stopped });
     }
   }
   return out;
 }
 function state(x) {
   const n = x.n, s = x.h.status || (x.it.copy.size ? "ok" : "never");
-  if (n && n.pending_delete_secs != null) return { word: "Being removed: gone from friends in " + clock(n.pending_delete_secs), bad: true };
+  if (x.stopped || (n && n.pending_delete_secs != null)) return { word: "Being removed" + (n && n.pending_delete_secs != null ? ": gone from friends in " + clock(n.pending_delete_secs) : ""), bad: true };
   if (s === "held") return { word: "Paused until you say it's OK", bad: true };
   if (s === "failing") return { word: "The last backup failed", bad: true };
   if (s === "overdue") return { word: "Hasn't backed up on time", bad: true };
@@ -200,24 +200,26 @@ function state(x) {
 }
 function needs() {
   const out = [], behind = [];
-  // With no friends yet the "copies wanted" warning is not a problem to fix; Home carries a quiet note instead.
-  const noFriends = friendCount() === 0, quiet = w => noFriends && /friend\(s\) reachable/.test(w);
   for (const m of data.machines) {
-    if (m.error) out.push({ text: m.name + " can't be reached", sub: plain(m.error) });
+    if (m.error) out.push({ text: m.name + " can't be reached", sub: (isServer(m) || m.name === ob().server ? "Your backups are safe with friends, but new ones wait until it's back. " : "") + plain(m.error) });
     if (m.agent_error) out.push({ text: m.name + ": " + plain(m.agent_error) });
     if (m.node_error) out.push({ text: m.name + ": " + plain(m.node_error) });
     const st = agentSt(m);
     if (st) {
-      for (const h of st.health || []) if (h.held) out.push({ text: h.name + " is paused", sub: plain(h.held) + " Your friends' copies are untouched.", act: { label: "It's fine, go ahead", op: "confirm-held", machine: m.name, item: h.name, r: true } });
-      for (const a of st.attention || []) if (!(st.health || []).some(h => h.held && a.includes("`" + h.name + "` is held"))) {
-        const set = (a.match(/files <agent> (\S+) allow/) || [])[1];
-        if (set) out.push({ text: plain(a.replace(/\s*Decide with.*$/, "")), sub: m.name, act: { label: "Decide", op: "files-dlg", machine: m.name, item: set } });
-        else out.push({ text: plain(a), sub: m.name });
+      const kind = Object.fromEntries(st.items.map(i => [i.name, i.plugin]));
+      for (const h of st.health || []) {
+        if (h.held) out.push({ text: h.name + " is paused", sub: plain(h.held) + " Your friends' copies are untouched.", act: { label: "It's fine, go ahead", op: "confirm-held", machine: m.name, item: h.name, r: true } });
+        else if (h.status === "failing") out.push({ text: h.name + ": the last backup failed", sub: plain(h.last_err), act: { label: "Try again", op: "backup", machine: m.name, item: h.name } });
+        else if (h.status === "overdue") out.push({ text: h.name + " hasn't backed up on time", sub: "Last good backup " + ago(h.last_ok_age) + " on " + m.name });
+        for (const n of h.notes || []) {
+          if (kind[h.name] === "files" && /^skipped /.test(n)) out.push({ text: h.name + ": " + plain(n), sub: m.name, act: { label: "Decide", op: "files-dlg", machine: m.name, item: h.name } });
+          else out.push({ text: h.name + ": " + plain(n), sub: m.name });
+        }
       }
-      for (const w of st.warnings || []) if (!quiet(w)) out.push({ text: plain(w), sub: m.name });
-      for (const i of st.items) if (i.node && i.node.pending_delete_secs != null) out.push({ text: i.name + " is being removed from friends", sub: "in " + clock(i.node.pending_delete_secs), act: { label: "Undo", op: "undelete", machine: m.name, item: i.name } });
+      for (const w of st.warnings || []) out.push({ text: plain(w), sub: m.name });
+      for (const i of st.items) if (i.stopped || (i.node && i.node.pending_delete_secs != null)) out.push({ text: i.name + " is being removed from friends", sub: i.node && i.node.pending_delete_secs != null ? "in " + clock(i.node.pending_delete_secs) + ". Until then you can keep it." : "You can still keep it.", act: { label: "Undo", op: "undelete", machine: m.name, item: i.name } });
     }
-    if (m.node) for (const w of m.node.warnings || []) if (!quiet(w) && !(st && (st.warnings || []).includes(w))) out.push({ text: plain(w), sub: m.name });
+    if (m.node) for (const w of m.node.warnings || []) if (!data.machines.some(x => agentSt(x) && (agentSt(x).warnings || []).includes(w))) out.push({ text: plain(w), sub: m.name });
     if (m.relation === "behind") behind.push(m.name);
   }
   if (behind.length) out.push({ text: behind.length === 1 ? behind[0] + " has an update" : behind.length + " computers have an update", sub: "Updates go one computer at a time and undo themselves if something goes wrong.", act: { label: "Update", op: "update-all" } });
@@ -228,6 +230,12 @@ function needs() {
 // ---- connecting your server (the first thing a new desktop sees) ----------------------
 const ob = () => data.onboarding || {};
 const friendCount = () => { const n = data.machines.find(m => m.node); return n ? (n.node.peers || []).length : 0; };
+// Backups the server holds that no computer here protects (after a rebuild, or removed long ago).
+function orphans() {
+  const mine = new Set(items().map(x => x.it.name));
+  const n = data.machines.find(m => m.node);
+  return n ? (n.node.items || []).filter(i => i.state.current && !mine.has(i.name) && !/^[0-9a-f]{32}$/.test(i.name)).map(i => i.name) : [];
+}
 const serverCmd = () => `curl -fsSL ${data.install_url} | sh -s -- server`;
 function connectPage() {
   return `<h1>Connect your server</h1><p class="sub">Buddybackup keeps your backups on a computer that is always on. This desktop is for choosing what to protect and managing everything.</p>
@@ -236,7 +244,9 @@ function connectPage() {
     <li><span class="n">2</span><div class="body"><h3>Run this on it</h3><p>It installs everything, starts at boot, and prints a code.</p><pre class="code" id="codebox">${esc(serverCmd())}</pre><button class="btn o sm" type="button" data-act="copy">Copy command</button></div></li>
     <li><span class="n">3</span><div class="body"><h3>Paste the code it prints</h3><label for="p-c">Code from your server</label><input type="text" id="p-c" placeholder="bbpair1-…" autocomplete="off" spellcheck="false"><div class="actions"><button class="btn" type="button" data-act="pair">Connect</button></div></div></li>
     </ol>
-    <p class="muted">Your server and this desktop need to be able to reach each other over the internet. Nothing is opened to the public.</p>`;
+    <p class="muted">Your server and this desktop need to be able to reach each other over the internet. Nothing is opened to the public.</p>
+    <details><summary>Lost your old server?</summary><div class="group"><p>Set up a new one from your 24 words. You also need a recovery ticket from one friend (they make it on their Friends page). Run this on the new server; it asks for the words, brings your backups back from friends, and prints a code to paste above.</p>
+    <pre class="code">${esc(`curl -fsSL ${data.install_url} | sh -s -- recover --ticket <the ticket from your friend>`)}</pre></div></details>`;
 }
 function friendsNote() {
   if (!items().length || friendCount() > 0) return "";
@@ -246,13 +256,13 @@ function friendsNote() {
 // ---- pages ----------------------------------------------------------------------------
 function nav() {
   const n = needs().length;
-  $("#nav").innerHTML = [["home","Home"],["friends","Friends"],["computers","Computers"]].filter(([k]) => k !== "friends" || data.machines.some(m => m.node)).map(([k,l]) =>
+  $("#nav").innerHTML = [["home","Home"],["friends","Friends"],["computers","Computers"]].filter(([k]) => k !== "friends" || hasServer()).map(([k,l]) =>
     `<button type="button" data-view="${k}" class="${view===k?"on":""}">${l}${k==="home"&&n?` <span class="red">(${n})</span>`:""}</button>`).join("");
 }
 function render() { nav(); $("#main").innerHTML = ({ home, friends, computers }[view])(); }
 
 function home() {
-  if (!data.machines.some(m => m.node)) return connectPage();
+  if (!hasServer()) return connectPage();
   const its = items(), nd = needs();
   const bad = its.filter(x => state(x).bad).length;
   let h = `<div class="head-row"><div><h1 class="${nd.length ? "red" : ""}">${nd.length ? (nd.length === 1 ? "One thing needs you" : nd.length + " things need you") : its.length ? "Everything is safe" : "Nothing is protected yet"}</h1>
@@ -272,13 +282,15 @@ function home() {
     } else h += `<h2>What's protected</h2>` + its.map(row).join("");
     if (its.length > 1) h += `<p style="margin-top:18px"><button class="link" data-act="backup-all">Back up everything now</button></p>`;
   }
+  const lost = orphans();
+  if (lost.length) h += `<h2>Backups not linked to a computer</h2><p class="muted">Your server keeps ${esc(lost.join(", "))}, but no computer here protects ${lost.length === 1 ? "it" : "them"}. To get one back, protect the same app again with exactly the same name, then use Restore.</p>`;
   return h;
 }
 
 function friends() {
   const nodes = data.machines.filter(m => m.node);
   let h = `<div class="head-row"><div><h1>Friends</h1><p class="sub">They keep encrypted copies of your backups. They can't read them.</p></div>${nodes.length ? `<button class="btn" data-act="invite" data-m="${esc(nodes[0].name)}">Invite a friend</button>` : ""}</div>`;
-  if (!nodes.length) return h + `<p class="sub" style="margin-top:28px">Friends need a storage node first. Add it under <button class="link" data-view="computers">Computers</button>.</p>`;
+  if (!nodes.length) return h + `<p class="sub" style="margin-top:28px">Your server can't be reached right now, so this page can't show your friends. See <button class="link" data-view="computers">Computers</button>.</p>`;
   for (const m of nodes) {
     const ps = m.node.peers;
     h += ps.length ? ps.map(p => { const pct = p.quota ? Math.round(p.used / p.quota * 100) : 0;
@@ -294,7 +306,7 @@ function computers() {
   let h = `<div class="head-row"><div><h1>Computers</h1><p class="sub">${behind ? `${behind} can be updated.` : ms.length ? "All up to date." : "Add the computers that run your apps and store your friends' copies."}</p></div>
     <div class="acts" style="display:flex;gap:8px">${behind ? `<button class="btn" data-act="update-all">Update all</button>` : `<button class="btn o" data-act="check-all">Check for updates</button>`}<button class="btn ${behind ? "o" : ""}" data-act="enroll">Add a computer</button></div></div>`;
   h += ms.map(m => {
-    if (m.error) return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st bad">Can't be reached: ${esc(plain(m.error))}</div></div></div>`;
+    if (m.error) return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st bad">Can't be reached: ${esc(plain(m.error))}</div></div>${m.name === ob().server ? `<div class="acts"><button class="btn o sm" data-act="repair">Reconnect with a new code</button></div>` : ""}</div>`;
     const i = m.info, roles = i.roles.map(r => ({ agent: "backs up apps", node: "stores friends' copies", controller: "controller" }[r] || r)).join(", ");
     const rel = { behind: `Update available`, ahead: "Newer than this controller", current: "Up to date" }[m.relation];
     const st = agentSt(m), mine = st ? st.items.map(x => x.name) : null;
@@ -344,6 +356,15 @@ async function addFind(id) {
     <div class="choices"><button class="choice" type="button" data-act="enroll"><b>Add the computer it runs on</b><span>One command to paste there</span></button>
     <button class="choice" type="button" data-act="manual"><b>I know where it is</b><span>Type the folder</span></button></div>`);
 }
+// A name no computer here already uses for something (the server tells them apart by name).
+function freeName(base, machine) {
+  const taken = new Set(items().map(x => x.it.name).concat(orphans()));
+  if (!taken.has(base)) return base;
+  const alt = (base + "-" + String(machine || "").toLowerCase()).replace(/[^a-z0-9_-]+/g, "-").replace(/-+$/, "");
+  for (let i = 0; ; i++) { const n = i ? alt + "-" + (i + 1) : alt; if (!taken.has(n)) return n; }
+}
+// Apps backed up through a dump (git servers) can't be watched for changes: they go hourly.
+const watchableKind = (k) => !k.git;
 // One screen: what was found and one button. Everything else is tucked under "More".
 function addPanel(k, c) {
   const ag = agentMachines(), known = new Set(data.plugins), manual = !c;
@@ -351,8 +372,9 @@ function addPanel(k, c) {
   const folder = k.git ? "" : k.paths ? `<label for="a-d">${esc(k.label)}</label><textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>`
     : `<label for="a-d">${manual ? esc(k.label) : "Folder"}</label><input type="text" id="a-d" value="${esc(c && c.dir || "")}" placeholder="${esc(k.dir || "/path/to/folder")}">`;
   const opts = `${k.git ? `<label for="a-r">How much of your git server?</label><select id="a-r"><option value="">The latest version of every branch (small, recommended)</option><option value="full">Everything, including all history</option></select>` : ""}
-    <label for="a-e">Back up</label><select id="a-e"><option value="change">Shortly after something changes (recommended)</option><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
-    <label for="a-n">Name</label><input type="text" id="a-n" value="${esc(k.id)}">
+    <label for="a-e">Back up</label><select id="a-e">${watchableKind(k) ? `<option value="change">Shortly after something changes (recommended)</option>` : ""}<option value="1h">Every hour${watchableKind(k) ? "" : " (recommended)"}</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
+    ${watchableKind(k) ? `<p class="muted" style="font-size:13px;margin-top:6px">An app inside a container on that computer is backed up every hour instead: its changes can't be seen from outside.</p>` : ""}
+    <label for="a-n">Name</label><input type="text" id="a-n" value="${esc(freeName(k.id, c ? c.machine : wizMachine))}">
     <label for="a-t">It runs inside a container on that computer (leave empty if not)</label><input type="text" id="a-t" placeholder="lxc:name  or  docker:name">
     ${k.db ? `<label for="a-p">Database</label><select id="a-p"><option value="vaultwarden">SQLite (the default)</option>${known.has("vaultwarden-postgres") ? `<option value="vaultwarden-postgres">PostgreSQL</option><option value="vaultwarden-mysql">MySQL / MariaDB</option>` : ""}</select>` : ""}`;
   wizPick = c;
@@ -361,7 +383,7 @@ function addPanel(k, c) {
   } else {
     open(`${closeBtn}<h3>Protect ${esc(k.title)}</h3>
       <div class="facts"><div><span>Where</span><span>${esc(c.machine)}</span></div><div><span>Found</span><span>${esc(c.what)}</span></div>${c.dir ? `<div><span>Folder</span><span class="mono">${esc(c.dir)}</span></div>` : ""}</div>
-      <p class="muted">It's backed up shortly after anything changes, and friends keep encrypted copies. You can change that under More.</p>
+      <p class="muted">${watchableKind(k) ? "It's backed up shortly after anything changes" : "It's backed up every hour"}, and friends keep encrypted copies. You can change that under More.</p>
       <div class="actions"><button class="btn" type="button" data-act="add-go">Protect it</button><button class="btn o" type="button" data-act="manual">Not right</button></div>
       <details><summary>More</summary>${folder}${opts}</details>`);
   }
@@ -373,12 +395,13 @@ function itemDlg(m, name, mode) {
   const dataAttrs = `data-m="${esc(m)}" data-i="${esc(name)}"`;
   if (mode === "restore") {
     const extra = n && (n.pinned || n.pending_delete_secs != null), eo = data.extract_only.includes(kindOf(x));
-    const dflt = (x.local && data.home_dir ? data.home_dir : "/tmp") + "/bb-restored/" + name;
+    // On another computer, "~" is that computer's home folder; the folder is made private.
+    const dflt = (x.local && data.home_dir ? data.home_dir : "~") + "/bb-restored/" + name;
     return open(`${closeBtn}<h3>Get ${esc(name)} back</h3><p class="muted">${eo ? "bb never overwrites this file, because the app may have it open. It puts the copy in a folder; open it in the app, and if it looks right, copy it over your own file." : "Nothing is lost either way: replaced files are moved aside, never deleted."}</p>
       ${extra ? `<label for="r-w">Which copy?</label><select id="r-w"><option value="current">The latest backup</option>${n.pinned ? `<option value="pinned">The safety copy you froze</option>` : ""}${n.pending_delete_secs != null ? `<option value="deleted">The copy that was being removed</option>` : ""}</select>` : ""}
       <label for="r-to">${eo ? "Put the copy in this folder" : "Folder to look at it in"}</label><input type="text" id="r-to" value="${esc(dflt)}">
       <div class="choices" style="margin-top:20px"><button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="folder"><b>${eo ? "Get my copy" : "Look at it first"}</b><span>${eo ? "Saves the latest backup into the folder above." : "Puts the files in a folder so you can check them. Your live data isn't touched."}</span></button>
-      ${eo ? "" : `<button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="replace"><b>Put it back where it was</b><span>Replaces what's there now. Use this to fix a broken app.</span></button>`}</div>
+      ${eo ? "" : `<button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="replace"><b>Put it back where it was</b><span>Replaces what's there now (the current files are moved aside, not deleted). Use this to fix a broken app.</span></button>`}</div>
       <div class="actions"><button class="btn o" type="button" ${dataAttrs} data-act="item">Back</button></div>`);
   }
   open(`${closeBtn}<h3>${esc(name)}</h3><p class="${s.bad ? "red" : "muted"}">${esc(s.word)}</p>
@@ -389,13 +412,13 @@ function itemDlg(m, name, mode) {
     <div class="actions"><button class="btn" type="button" data-act="backup" ${dataAttrs}>Back up now</button><button class="btn o" type="button" data-act="restore" ${dataAttrs}>Restore…</button></div>
     <details><summary>More</summary>
       <div class="group"><b>Make sure a restore will work</b><p>Opens the latest backup and checks it, without touching anything.</p><button class="btn o sm" type="button" data-act="verify" ${dataAttrs}>Test a restore</button></div>
-      ${x.it.plugin === "files" ? `<div class="group"><b>What's included</b><p>See what is backed up, what was skipped for being too big, and decide.</p><button class="btn o sm" type="button" data-act="files-dlg" ${dataAttrs}>See files…</button></div>` : ""}
+      ${x.it.plugin === "files" ? `<div class="group"><b>What's included</b><p>See what is backed up, what was skipped for being too big, and decide. A file you delete is gone from the backup after the next one; freeze a safety copy first if you might want it back.</p><button class="btn o sm" type="button" data-act="files-dlg" ${dataAttrs}>See files…</button></div>` : ""}
       <div class="group"><b>Change when it backs up</b><p>Backups also catch up by themselves if this computer was off.</p>
         <select id="sch-e"><option value="__keep">Keep as it is</option><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
-        <label class="check" style="margin-top:10px"><input type="checkbox" id="sch-w"> Also back up soon after it changes</label>
+        ${x.it.watchable ? `<label class="check" style="margin-top:10px"><input type="checkbox" id="sch-w"> Also back up soon after it changes</label>` : `<p style="margin-top:8px">Changes to this one can't be watched, so "soon after it changes" means every hour.</p><input type="checkbox" id="sch-w" hidden>`}
         <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="schedule" ${dataAttrs}>Save</button></div></div>
-      ${n ? `<div class="group"><b>Freeze a safety copy</b><p>Do this before an upgrade or a risky change. It stays until you remove it, even while normal backups continue.</p>${n.pinned ? `<button class="btn o sm" type="button" data-act="unpin" ${dataAttrs}>Remove the safety copy</button>` : `<button class="btn o sm" type="button" data-act="pin" ${dataAttrs}>Freeze the latest backup</button>`}</div>` : ""}
-      <div class="group"><b>Stop protecting this</b><p>${n ? "It stops backing up here, and friends delete their copies after 6 hours. You can undo until then." : "It stops backing up."}</p>${n && n.pending_delete_secs != null ? `<button class="btn o sm" type="button" data-act="undelete" ${dataAttrs}>Undo (keep it)</button>` : `<button class="btn o sm" type="button" data-act="stop" data-n="${n ? 1 : 0}" ${dataAttrs}>Stop protecting…</button>`}</div>
+      ${n ? `<div class="group"><b>Freeze a safety copy</b><p>Do this before an upgrade or a risky change. It stays until you remove it, even while normal backups continue.</p>${n.pinned ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn o sm" type="button" data-act="pin-replace" ${dataAttrs}>Replace it with the latest backup</button><button class="btn o sm" type="button" data-act="unpin" ${dataAttrs}>Remove the safety copy</button></div>` : `<button class="btn o sm" type="button" data-act="pin" ${dataAttrs}>Freeze the latest backup</button>`}</div>` : ""}
+      <div class="group"><b>Stop protecting this</b><p>${n ? "It stops backing up here, and friends delete their copies after 6 hours. You can undo until then." : "It stops backing up."}</p>${x.stopped || (n && n.pending_delete_secs != null) ? `<button class="btn o sm" type="button" data-act="undelete" ${dataAttrs}>Undo (keep it)</button>` : `<button class="btn o sm" type="button" data-act="stop" data-n="${n ? 1 : 0}" ${dataAttrs}>Stop protecting</button>`}</div>
     </details>`);
 }
 async function filesDlg(m, name) {
@@ -417,6 +440,12 @@ function joinDlg() {
     <label for="j-n">Your name in their group</label><input type="text" id="j-n" placeholder="alex">
     <div class="actions"><button class="btn" type="button" data-act="join-go">Join</button></div>`);
 }
+function pairDlg() {
+  open(`${closeBtn}<h3>Reconnect your server</h3><p class="muted">If your server was rebuilt from your 24 words, or lost track of this computer, run the install command on it again and paste the code it prints.</p>
+    <pre class="code" id="codebox">${esc(serverCmd())}</pre><button class="btn o sm" type="button" data-act="copy">Copy command</button>
+    <label for="p-c">Code from your server</label><input type="text" id="p-c" placeholder="bbpair1-…" autocomplete="off" spellcheck="false">
+    <div class="actions"><button class="btn" type="button" data-act="pair">Connect</button></div>`);
+}
 function codeDlg(title, text, note) {
   open(`${closeBtn}<h3>${esc(title)}</h3><p class="muted">${esc(note)}</p><pre class="code" id="codebox">${esc(text)}</pre><div class="actions"><button class="btn" type="button" data-act="copy">Copy</button></div>`);
 }
@@ -425,10 +454,10 @@ function enrollDlg() {
   const cmd = nodes.length ? `<div class="group"><b>A server or container that runs an app</b>
     <p class="muted">Vaultwarden, Forgejo, Gitea in their own container? We'll make one command. Paste it into that container's shell and it installs everything.</p>
     ${nodes.length > 1 ? `<label for="e-nd">Send its copies to</label><select id="e-nd">${nodes.map(n => `<option>${esc(n.name)}</option>`).join("")}</select>` : ""}
-    ${data.have_key ? "" : `<label for="e-k">Your public key (the age1pq1… line shown when you made your keys)</label><input type="text" id="e-k" placeholder="age1pq1…">`}
-    <div class="actions"><button class="btn" type="button" data-act="machine-command">Make the command</button></div></div>` : `<p class="muted">To add a server or container that runs an app, this page first needs a storage computer. Run <span class="mono">bb setup</span> on this computer, then come back.</p>`;
+    ${data.has_agent ? "" : `<label for="e-k">Your public key (the age1pq1… line shown when you made your keys)</label><input type="text" id="e-k" placeholder="age1pq1…">`}
+    <div class="actions"><button class="btn" type="button" data-act="machine-command">Make the command</button></div></div>` : `<p class="muted">To add a server or container that runs an app, connect your server first (on Home).</p>`;
   open(`${closeBtn}<h3>Add a computer</h3>${cmd}
-    <div class="group"><b>Already ran the command there?</b><p class="muted">It printed a code starting with <span class="mono">bbenr1-</span>. Paste it here. (Storage computers print theirs with <span class="mono">bb node ticket</span>.)</p>
+    <div class="group"><b>Already ran the command there?</b><p class="muted">It printed a code starting with <span class="mono">bbenr1-</span>. Paste it here.</p>
     <label for="e-t">Code</label><input type="text" id="e-t" placeholder="bbenr1-…">
     <label for="e-n">What do you call it?</label><input type="text" id="e-n" placeholder="forgejo">
     <details><summary>More</summary><label for="e-a">Address on your home network (only if it can't be found by itself)</label><input type="text" id="e-a" placeholder="192.168.1.20:4000"></details>
@@ -437,6 +466,14 @@ function enrollDlg() {
 
 // ---- actions --------------------------------------------------------------------------
 let lastBtn = null;
+// Ask for a second click before something drastic (instead of a browser popup).
+function armed(t, label) {
+  if (t.dataset.armed === "1") { delete t.dataset.armed; t.classList.remove("armed"); return true; }
+  t.dataset.armed = "1"; t.dataset.label = t.querySelector("b") ? t.querySelector("b").textContent : t.textContent; t.classList.add("armed");
+  const target = t.querySelector("b") || t; target.textContent = label;
+  setTimeout(() => { if (t.dataset.armed === "1") { delete t.dataset.armed; t.classList.remove("armed"); (t.querySelector("b") || t).textContent = t.dataset.label; } }, 6000);
+  return false;
+}
 function setBusy(on, label) {
   busy = on; document.body.classList.toggle("busy", on); dlg().classList.toggle("busy", on && dlg().open);
   if (lastBtn) { lastBtn.classList.toggle("working", on); if (on) { lastBtn.dataset.was = lastBtn.textContent; if (label) lastBtn.textContent = label; } else if (lastBtn.dataset.was) { lastBtn.textContent = lastBtn.dataset.was; delete lastBtn.dataset.was; } }
@@ -464,9 +501,9 @@ document.addEventListener("click", async (e) => {
     case "add": addStart(); return;
     case "add-on": addStart(m); return;
     case "backup-all": {
-      if (busy) return; busy = true; let ok = 0, bad = [];
-      for (const x of items()) { toast("Backing up " + x.it.name + "…", false, true); try { await api("/api/do", { op: "backup", machine: x.machine, item: x.it.name }); ok++; } catch (e) { bad.push(x.it.name + ": " + e.message); } }
-      busy = false; toast(ok + " backed up." + (bad.length ? "\nProblems:\n" + bad.join("\n") : ""), bad.length > 0); await load(); return;
+      setBusy(true, "Backing up…"); let ok = 0, bad = [];
+      for (const x of items().filter(x => !x.stopped)) { toast("Backing up " + x.it.name + "…", false, true); try { await api("/api/do", { op: "backup", machine: x.machine, item: x.it.name }); ok++; } catch (e) { bad.push(x.it.name + ": " + e.message); } }
+      setBusy(false); toast(ok + " backed up." + (bad.length ? "\nProblems:\n" + bad.join("\n") : ""), bad.length > 0); await load(); return;
     }
     case "kind": addFind(t.dataset.k); return;
     case "found": addPanel(wiz, wizCands[+t.dataset.n]); return;
@@ -477,8 +514,11 @@ document.addEventListener("click", async (e) => {
       if (!machine) { toast("Choose which computer runs it.", true); return; }
       if ((k.folder || k.paths || k.dir) && !wizPick && !d.trim()) { toast("Tell me where it keeps its files.", true); return; }
       const e = $("#a-e") ? $("#a-e").value : "change";
-      const b = { op: "add-item", machine, name: (($("#a-n") || {}).value || "").trim() || k.id, plugin: ($("#a-p") || {}).value || k.plugin,
-        target: (($("#a-t") || {}).value || "").trim(), every: e === "change" ? "1d" : e, watch: e === "change", repos: ($("#a-r") || {}).value || "" };
+      // An app found in Docker: a git server is reached inside its container; Vaultwarden's
+      // data is a folder here, and restores stop and start the container.
+      const dk = wizPick && wizPick.docker, typed = (($("#a-t") || {}).value || "").trim();
+      const b = { op: "add-item", machine, name: (($("#a-n") || {}).value || "").trim() || freeName(k.id, machine), plugin: ($("#a-p") || {}).value || k.plugin,
+        target: typed || (dk && k.git ? "docker:" + dk : ""), docker: dk && !k.git && !typed ? dk : "", every: e === "change" ? "1d" : e, watch: e === "change", repos: ($("#a-r") || {}).value || "" };
       if (k.paths) b.paths = d.split("\n").map(x => x.trim()).filter(Boolean); else if (d.trim()) b.path = d.trim();
       const ok = await run(b, "Adding…", () => k.title + " is now protected. Starting its first backup…");
       if (ok !== null) run({ op: "backup", machine: b.machine, item: b.name }, "Making the first backup…", () => k.title + " is backed up.");
@@ -488,12 +528,13 @@ document.addEventListener("click", async (e) => {
     case "restore": itemDlg(m, i, "restore"); return;
     case "restore-go": {
       const how = t.dataset.how, to = how === "folder" ? $("#r-to").value.trim() : "";
-      if (how === "replace" && !confirm("Put the backup back over the live data of " + i + "? The current files are moved aside, not deleted.")) return;
+      if (how === "replace" && !armed(t, "Click again to replace the live data")) return;
       await run({ op: "restore", machine: m, item: i, to, which: ($("#r-w") || {}).value || "current" }, "Restoring…", (x) => x); return;
     }
     case "backup": await run({ op: "backup", machine: m, item: i }, "Backing up " + i + "…"); return;
     case "verify": await run({ op: "verify", machine: m, item: i }, "Testing a restore…"); return;
     case "pin": await run({ op: "pin", machine: m, item: i, node: nodeName() }, "Freezing…"); return;
+    case "pin-replace": if (!armed(t, "Click again: the old safety copy is lost")) return; await run({ op: "pin-replace", machine: m, item: i, node: nodeName() }, "Freezing…"); return;
     case "unpin": await run({ op: "unpin", machine: m, item: i, node: nodeName() }, "Removing…"); return;
     case "undelete": await run({ op: "undelete", machine: m, item: i, node: nodeName() }, "Undoing…"); return;
     case "files-dlg": await filesDlg(m, i); return;
@@ -504,22 +545,22 @@ document.addEventListener("click", async (e) => {
     }
     case "schedule": await run(scheduleBody(m, i), "Saving…"); return;
     case "stop":
-      if (!confirm("Stop protecting " + i + "?" + (t.dataset.n === "1" ? " Friends delete their copies after 6 hours, and you can undo until then." : ""))) return;
+      if (!armed(t, "Click again to stop protecting " + i)) return;
       await run(t.dataset.n === "1" ? { op: "delete", machine: m, item: i, node: nodeName() } : { op: "remove", machine: m, item: i }); return;
     case "join": joinDlg(); return;
     case "join-go": await run({ op: "join", machine: nodeName(), ticket: $("#j-i").value.trim(), name: $("#j-n").value.trim() }, "Joining…", (x) => x); return;
-    case "pick-folder": { const f = t.dataset.d; const d = $("#a-d"); if (d) d.value = f; return; }
     case "confirm-held": await run({ op: "confirm-held", machine: m, item: i }); return;
     case "update": await run({ op: "update", machine: m, ...upd() }, "Updating " + m + "… this takes a minute."); return;
     case "update-all": await run({ op: "update-all", ...upd() }, "Updating your computers one by one… this takes a few minutes."); return;
-    case "rollback": if (confirm("Go back to the version " + m + " ran before its last update?")) await run({ op: "rollback", machine: m }, "Going back…"); return;
+    case "rollback": if (!armed(t, "Click again to go back")) return; await run({ op: "rollback", machine: m }, "Going back…"); return;
     case "check-all": await run({ op: "check" }, "Checking for updates…", (x) => x); return;
     case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => "", true); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
     case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => "", true); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
     case "enroll": enrollDlg(); return;
+    case "repair": pairDlg(); return;
     case "pair": { const c = ($("#p-c") || {}).value || ""; if (!c.trim()) { toast("Paste the code your server printed.", true); return; } await run({ op: "pair", ticket: c.trim() }, "Connecting to your server…", () => "Connected."); return; }
     case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved", machine: ob().server }, "…", () => ""); return;
-    case "machine-command": { const nd = ($("#e-nd") || {}).value || data.machines.find(x => x.node).name; const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => "", true); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
+    case "machine-command": { const nd = ($("#e-nd") || {}).value || nodeName(); const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => "", true); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
     case "enroll-go": await run({ op: "enroll", ticket: $("#e-t").value.trim(), name: $("#e-n").value.trim(), addr: ($("#e-a") || {}).value || "" }, "Adding…", (x) => x); return;
     case "copy": try { await navigator.clipboard.writeText($("#codebox").textContent); toast("Copied."); } catch (e) { const r = document.createRange(); r.selectNodeContents($("#codebox")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Press Ctrl+C to copy."); } return;
   }
