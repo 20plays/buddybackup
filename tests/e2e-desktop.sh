@@ -15,10 +15,11 @@ H="$T/bb"
 
 echo "== one command sets the desktop up"
 "$BB" --home "$H" setup --name desk > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup failed"; }
-grep -q "24 words" "$T/setup.out" && pass "setup shows the recovery phrase" || fail "no phrase"
+[ ! -s "$T/setup.out" ] && pass "setup prints nothing" || { cat "$T/setup.out"; fail "setup is noisy"; }
+[ -f "$H/recovery-phrase.txt" ] && [ "$(wc -w < "$H/recovery-phrase.txt")" = 24 ] && pass "the 24 words wait for the app to show them" || fail "no phrase file"
 [ -f "$H/identity.txt" ] && pass "keys made" || fail "no identity"
 "$BB" --home "$H" setup --name desk > "$T/setup2.out" 2>&1 && pass "running setup again is harmless" || fail "second setup failed"
-grep -q "24 words" "$T/setup2.out" && fail "second setup made new keys"
+[ ! -s "$T/setup2.out" ] || fail "second setup noisy"
 
 ("$BB" --home "$H" run > "$T/run.log" 2>&1 & echo $! > "$T/run.pid"); PIDS="$PIDS $(cat "$T/run.pid")"
 for i in $(seq 1 40); do grep -q "listening on" "$T/run.log" 2>/dev/null && break; sleep 0.25; done
@@ -40,6 +41,9 @@ assert "Status" in m["agent"], m
 assert m.get("node") is not None, m
 assert "keepassxc" in d["extract_only"] and "onepassword" in d["extract_only"], d["extract_only"]
 PY
+
+[ "$(get /api/overview | python3 -c 'import json,sys; print(len((json.load(sys.stdin).get("welcome_phrase") or "").split()))')" = 24 ] && pass "the page shows the 24 words on first open" || fail "welcome phrase"
+post '{"op":"phrase-saved"}' > /dev/null; [ ! -e "$H/recovery-phrase.txt" ] && get /api/overview | grep -q '"welcome_phrase":null' && pass "...and they are gone once you confirm" || fail "phrase not cleared"
 
 echo "== KeePassXC on the desktop"
 PW="$HOME/Documents/Passwords"; mkdir -p "$PW"

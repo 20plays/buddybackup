@@ -42,7 +42,7 @@ HOME="$T/h2" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" -
 echo "garbage" > "$REL/bb-$A-linux"; HOME="$T/h3" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" > "$T/bad.out" 2>&1 && fail "installer accepted a bad download" || grep -q "checksum mismatch" "$T/bad.out" && pass "a corrupted download is refused"
 TICKET="$(grep -o 'bbenr1-[A-Za-z0-9_-]*' "$T/conn.out" | tail -1)"
 [ -n "$TICKET" ] && pass "it printed a code to paste back" || fail "no ticket printed"
-grep -q "BB_NO_SERVICE" "$T/conn.out" && pass "background service step reported" || fail "service step"
+[ "$(grep -c . "$T/conn.out")" -le 3 ] && pass "the installer output is just the code to paste" || { cat "$T/conn.out"; fail "noisy installer"; }
 HOME="$T/h2" "$T/h2/.local/bin/bb" --home "$C" connect --key "$KEY" > "$T/conn2.out" 2>&1 && pass "running it again is harmless" || { cat "$T/conn2.out"; fail "second connect"; }
 (HOME="$T/h2" "$BB" --home "$C" run > "$T/c.log" 2>&1 & echo $! > "$T/c.pid"); PIDS="$PIDS $(cat "$T/c.pid")"
 wait_for "$T/c.log" "listening on" || fail "container agent did not start"

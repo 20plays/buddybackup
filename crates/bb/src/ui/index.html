@@ -88,6 +88,8 @@ pre.code { background:var(--panel); padding:12px 14px; font-family:var(--mono); 
 #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:var(--ink); color:var(--paper); padding:12px 18px; border-radius:3px; max-width:min(620px,92vw); display:none; white-space:pre-wrap; z-index:50; box-shadow:0 6px 24px #0006; }
 #toast.err { background:var(--red); color:#fff; } #toast button { margin-left:14px; background:none; border:0; color:inherit; text-decoration:underline; cursor:pointer; }
 @media (max-width:560px) { .row, .need { flex-direction:column; align-items:flex-start; } h1 { font-size:28px; } }
+.words{columns:3;column-gap:22px;margin:14px 0 0;padding-left:26px;font-family:var(--mono,ui-monospace,monospace);font-size:15px;line-height:1.9}
+.words li{padding-left:2px}
 </style>
 </head>
 <body>
@@ -127,6 +129,16 @@ const untoast = () => { $("#toast").style.display = "none"; };
 async function load() {
   try { data = await api("/api/overview"); } catch (e) { $("#main").innerHTML = `<h1 class="red">Can't load</h1><p class="sub">${esc(e.message)}</p>`; return; }
   render();
+  if (data.welcome_phrase && !dlg().open) welcomeDlg();
+}
+function welcomeDlg() {
+  const w = data.welcome_phrase.split(/\s+/);
+  open(`<h3>Write down your 24 words</h3>
+    <p class="muted">Use paper. They are the only way back if this computer is lost or broken, and anyone who has them can read your backups, so keep the paper somewhere private. They are not shown again.</p>
+    <ol class="words">${w.map(x => `<li>${esc(x)}</li>`).join("")}</ol>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:14px"><input type="checkbox" id="w-ok"> I wrote them down</label>
+    <div class="actions"><button class="btn" type="button" data-act="phrase-saved">Continue</button></div>`);
+  dlg().oncancel = (e) => e.preventDefault();
 }
 
 // ---- derived facts -------------------------------------------------------------------
@@ -440,6 +452,7 @@ document.addEventListener("click", async (e) => {
     case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => ""); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
     case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => ""); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
     case "enroll": enrollDlg(); return;
+    case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved" }, "…", () => ""); return;
     case "machine-command": { const nd = ($("#e-nd") || {}).value || data.machines.find(x => x.node).name; const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => ""); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
     case "enroll-go": await run({ op: "enroll", ticket: $("#e-t").value.trim(), name: $("#e-n").value.trim(), addr: ($("#e-a") || {}).value || "" }, "Adding…", (x) => x); return;
     case "copy": try { await navigator.clipboard.writeText($("#codebox").textContent); toast("Copied."); } catch (e) { const r = document.createRange(); r.selectNodeContents($("#codebox")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Press Ctrl+C to copy."); } return;

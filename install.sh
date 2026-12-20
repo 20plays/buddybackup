@@ -28,7 +28,7 @@ if [ -n "${BB_VERSION:-}" ]; then URL="$BASE/download/$BB_VERSION"; else URL="$B
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 fetch() { if command -v curl >/dev/null 2>&1; then curl -fsSL "$1" -o "$2"; elif command -v wget >/dev/null 2>&1; then wget -qO "$2" "$1"; else die "need curl or wget."; fi; }
 
-echo "Downloading bb ($ARCH)..."
+echo "Installing Buddybackup..."
 fetch "$URL/bb-$ARCH-linux" "$TMP/bb" || die "download failed: $URL/bb-$ARCH-linux"
 fetch "$URL/bb-$ARCH-linux.sha256" "$TMP/bb.sha256" || die "couldn't fetch the checksum"
 WANT="$(cut -d' ' -f1 "$TMP/bb.sha256")"
@@ -37,8 +37,7 @@ if command -v sha256sum >/dev/null 2>&1; then GOT="$(sha256sum "$TMP/bb" | cut -
 chmod 755 "$TMP/bb"
 "$TMP/bb" selftest >/dev/null 2>&1 || die "the downloaded program doesn't run on this machine."
 mv "$TMP/bb" "$DEST/bb"
-echo "Installed $DEST/bb"
-case ":$PATH:" in *":$DEST:"*) ;; *) echo "Note: $DEST is not on your PATH; add it, or use the full path."; PATH="$DEST:$PATH"; export PATH ;; esac
+PATH="$DEST:$PATH"; export PATH
 
 if [ "$#" -eq 0 ]; then exec "$DEST/bb" setup; fi
 exec "$DEST/bb" "$@"

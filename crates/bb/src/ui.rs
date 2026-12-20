@@ -201,7 +201,7 @@ async fn overview(home: &Home) -> Result<Value> {
         }
         machines.push(m);
     }
-    Ok(json!({"controller": {"version": crate::version::current(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
+    Ok(json!({"controller": {"version": crate::version::current(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "welcome_phrase": std::fs::read_to_string(home.0.join("recovery-phrase.txt")).ok().map(|p| p.trim().to_string()), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
 }
 
 #[derive(Deserialize)]
@@ -355,6 +355,10 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             let (t, n) = (a.ticket.clone().context("paste the ticket")?, a.name.clone().context("give it a name")?);
             net::enroll(home, &t, &n, a.addr.clone().filter(|x| !x.is_empty())).await?;
             format!("Enrolled `{n}`.")
+        }
+        "phrase-saved" => {
+            let _ = std::fs::remove_file(home.0.join("recovery-phrase.txt"));
+            String::new()
         }
         "machine-command" => {
             // A ready-to-paste command for a container or server: key + one-time code for our storage.

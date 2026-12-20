@@ -109,20 +109,21 @@ pub fn uninstall() -> Result<String> {
 pub fn setup(home: &Home, name: Option<String>, invite: Option<String>, store: Option<PathBuf>) -> Result<()> {
     let me = std::env::current_exe()?;
     let run = |args: &[&str]| -> Result<()> {
-        let st = Command::new(&me).arg("--home").arg(&home.0).args(args).status()?;
-        anyhow::ensure!(st.success(), "`bb {}` failed", args.join(" "));
+        let out = Command::new(&me).arg("--home").arg(&home.0).args(args).output()?;
+        if !out.status.success() {
+            eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            bail!("`bb {}` failed", args.first().copied().unwrap_or(""));
+        }
         Ok(())
     };
     let cfg = home.config()?;
     let ident = home.0.join("identity.txt");
     let name = name.unwrap_or_else(|| std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")).unwrap_or_else(|_| "my-computer".into()));
     if !ident.exists() {
-        println!("Step 1 of 4: making your keys. Write the 24 words down; they are the only way back if this computer is lost.\n");
-        run(&["keygen", "--phrase", "--out", &ident.to_string_lossy()])?;
+        run(&["keygen", "--phrase", "--out", &ident.to_string_lossy(), "--save-phrase", &home.0.join("recovery-phrase.txt").to_string_lossy()])?;
     }
     let store = store.unwrap_or_else(|| home.0.join("store"));
     if cfg.node.is_none() {
-        println!("Step 2 of 4: setting up storage for your friends' encrypted copies.");
         run(&["node", "init", "--store", &store.to_string_lossy(), "--name", &name, "--identity", &ident.to_string_lossy()])?;
     }
     let cfg = home.config()?;
@@ -133,16 +134,17 @@ pub fn setup(home: &Home, name: Option<String>, invite: Option<String>, store: O
         run(&["agent", "link-node", "--local"])?;
     }
     if let Some(inv) = invite {
-        println!("Step 3 of 4: joining your friend's group.");
         run(&["node", "join", &inv, "--name", &name])?;
     }
-    println!("Step 4 of 4: starting in the background.");
-    println!("{}", install(home)?);
-    let entry = desktop_entry(home);
-    println!("\nAll set.{}", if entry { " Find \"Buddybackup\" in your app menu any time to open the control page." } else { " Open the control page with: bb open" });
-    println!("There, choose \"Protect something\" and pick KeePassXC, your files, or whatever you want kept safe.");
-    if std::env::var_os("BB_NO_OPEN").is_none() && graphical() {
+    if let Err(e) = install(home) {
+        eprintln!("Couldn't start the background service: {e:#}");
+    }
+    desktop_entry(home);
+    if std::env::var_os("BB_NO_OPEN").is_some() {
+    } else if graphical() {
         let _ = open_ui(home);
+    } else {
+        println!("Done. Run `bb open` for the control page.");
     }
     Ok(())
 }
@@ -152,30 +154,29 @@ pub fn setup(home: &Home, name: Option<String>, invite: Option<String>, store: O
 pub fn connect(home: &Home, key: String, node_ticket: Option<String>, addr: Option<String>) -> Result<()> {
     let me = std::env::current_exe()?;
     let run = |args: &[&str]| -> Result<()> {
-        let st = Command::new(&me).arg("--home").arg(&home.0).args(args).status()?;
-        anyhow::ensure!(st.success(), "`bb {}` failed", args.join(" "));
+        let out = Command::new(&me).arg("--home").arg(&home.0).args(args).output()?;
+        if !out.status.success() {
+            eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            bail!("`bb {}` failed", args.first().copied().unwrap_or(""));
+        }
         Ok(())
     };
     if home.config()?.agent.is_none() {
-        println!("Step 1 of 3: getting ready to protect things here.");
         run(&["agent", "init", "--store", &home.0.join("unused").to_string_lossy(), "--recipient", &key])?;
     }
     if home.config()?.agent.and_then(|a| a.node).is_none() {
         let t = node_ticket.context("this machine isn't linked to your storage yet: add --node <code> from the page")?;
-        println!("Step 2 of 3: linking to your storage.");
         let mut a = vec!["agent", "link-node", t.as_str()];
         if let Some(x) = addr.as_deref() {
             a.extend(["--addr", x]);
         }
         run(&a)?;
     }
-    println!("Step 3 of 3: starting in the background.");
-    match install(home) {
-        Ok(m) => println!("{m}"),
-        Err(e) => println!("Couldn't set up the background service: {e:#}"),
+    if let Err(e) = install(home) {
+        eprintln!("Couldn't start the background service: {e:#}");
     }
     let ticket = crate::net::make_ticket(home)?;
-    println!("\nNow paste this on your controller's page (Computers > Add a computer). It works once and expires in 24 hours:\n\n{ticket}\n");
+    println!("Paste this on the Buddybackup page:\n\n{ticket}\n");
     Ok(())
 }
 

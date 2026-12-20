@@ -36,6 +36,9 @@ enum Cmd {
         /// Derive the key from a new 24-word recovery phrase and show the phrase once.
         #[arg(long)]
         phrase: bool,
+        /// With --phrase: save the words to this file instead of printing them (setup shows them in the app).
+        #[arg(long, hide = true)]
+        save_phrase: Option<PathBuf>,
     },
     /// Rebuild after losing everything: restore your keys from the 24-word phrase, rejoin the
     /// group through one friend, and pull your encrypted backups back.
@@ -929,21 +932,29 @@ fn ctl_cmd(home: Home, c: CtlCmd) -> Result<()> {
 
 fn local(cmd: Cmd) -> Result<()> {
     match cmd {
-        Cmd::Keygen { out, phrase } => {
+        Cmd::Keygen { out, phrase, save_phrase } => {
             let kp = if phrase {
                 let words = bb_core::recovery::new_phrase()?;
                 let d = bb_core::recovery::derive(&words)?;
-                println!("YOUR RECOVERY PHRASE. Write it on paper now; it is shown only once.\n");
-                println!("    {words}\n");
-                println!("Anyone with these words can read your backups. With them (and a friend) you can rebuild everything.");
+                if let Some(f) = &save_phrase {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(f)?.write_all(words.to_string().as_bytes())?;
+                } else {
+                    println!("YOUR RECOVERY PHRASE. Write it on paper now; it is shown only once.\n");
+                    println!("    {words}\n");
+                    println!("Anyone with these words can read your backups. With them (and a friend) you can rebuild everything.");
+                }
                 crypto::KeyPair { identity: d.identity, recipient: d.recipient }
             } else {
                 crypto::generate()
             };
             crypto::write_identity_file(&out, &kp)?;
-            println!("Wrote {} (mode 0600).", out.display());
-            println!("Public key (safe to share): {}", kp.recipient);
-            println!("\nKeep the identity file safe and OFFLINE-backed-up. Without it your backups can't be decrypted.");
+            if save_phrase.is_none() {
+                println!("Wrote {} (mode 0600).", out.display());
+                println!("Public key (safe to share): {}", kp.recipient);
+                println!("\nKeep the identity file safe and OFFLINE-backed-up. Without it your backups can't be decrypted.");
+            }
         }
         Cmd::Plugins => {
             for n in bb_core::builtin_plugin_names() {
