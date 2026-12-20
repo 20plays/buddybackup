@@ -26,6 +26,14 @@ pub async fn serve(home: Home, port: u16) -> Result<()> {
     let port = listener.local_addr()?.port();
     let token = hex::encode(crate::home::random_token()?);
     println!("Controller UI: http://127.0.0.1:{port}/#{token}");
+    // So `bb open` (and the app-menu launcher) can find a page that is already running.
+    let url_file = home.0.join("ui-url");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&url_file)?;
+        write!(f, "http://127.0.0.1:{port}/#{token}")?;
+    }
     println!("Open that link in your browser. It only works on this machine. Ctrl-C to stop.");
     let home = Arc::new(home);
     let token = Arc::new(token);

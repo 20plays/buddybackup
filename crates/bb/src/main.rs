@@ -146,6 +146,9 @@ enum Cmd {
         #[arg(long, default_value_t = 7777)]
         port: u16,
     },
+    /// Open the control page in your browser (starting it if needed). This is what the app-menu
+    /// launcher runs, so nobody needs a terminal.
+    Open,
     /// Check that this binary runs and say which version and target it is (used by updates).
     #[command(hide = true)]
     Selftest,
@@ -507,6 +510,7 @@ fn main() -> Result<()> {
         }
         Cmd::Connect { key, node, addr } => service::connect(&Home::resolve(cli.home)?, key, node, addr),
         Cmd::Setup { invite, name, store } => service::setup(&Home::resolve(cli.home)?, name, invite, store),
+        Cmd::Open => service::open_ui(&Home::resolve(cli.home)?),
         Cmd::Ui { port } => rt()?.block_on(ui::serve(Home::resolve(cli.home)?, port)),
         Cmd::Recover { phrase, phrase_file, ticket, store, name, addr } => recover(Home::resolve(cli.home)?, phrase, phrase_file, ticket, store, name, addr),
         Cmd::Selftest => {

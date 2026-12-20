@@ -94,6 +94,10 @@ pub fn uninstall() -> Result<String> {
         systemctl(&["disable", "--now", "buddybackup.service"]);
         let _ = std::fs::remove_file(unit_path()?);
         systemctl(&["daemon-reload"]);
+        if let Some((e, i)) = desktop_paths() {
+            let _ = std::fs::remove_file(e);
+            let _ = std::fs::remove_file(i);
+        }
         return Ok("buddybackup no longer starts by itself. Your backups and keys are untouched.".into());
     }
     #[cfg(not(target_os = "linux"))]
@@ -134,7 +138,12 @@ pub fn setup(home: &Home, name: Option<String>, invite: Option<String>, store: O
     }
     println!("Step 4 of 4: starting in the background.");
     println!("{}", install(home)?);
-    println!("\nAll set. Open the control page with:  bb ui\nThere, choose \"Protect something\" and pick KeePassXC, your files, or whatever you want kept safe.");
+    let entry = desktop_entry(home);
+    println!("\nAll set.{}", if entry { " Find \"Buddybackup\" in your app menu any time to open the control page." } else { " Open the control page with: bb open" });
+    println!("There, choose \"Protect something\" and pick KeePassXC, your files, or whatever you want kept safe.");
+    if std::env::var_os("BB_NO_OPEN").is_none() && graphical() {
+        let _ = open_ui(home);
+    }
     Ok(())
 }
 
@@ -168,4 +177,97 @@ pub fn connect(home: &Home, key: String, node_ticket: Option<String>, addr: Opti
     let ticket = crate::net::make_ticket(home)?;
     println!("\nNow paste this on your controller's page (Computers > Add a computer). It works once and expires in 24 hours:\n\n{ticket}\n");
     Ok(())
+}
+
+fn graphical() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some())
+}
+
+/// Is a control page already listening for this URL?
+fn page_alive(url: &str) -> bool {
+    use std::io::{Read, Write};
+    let Some((hostport, token)) = url.strip_prefix("http://").and_then(|r| r.split_once("/#")) else { return false };
+    let Ok(addr) = hostport.parse::<std::net::SocketAddr>() else { return false };
+    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) else { return false };
+    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    if s.write_all(format!("GET /api/overview HTTP/1.1\r\nHost: {hostport}\r\nx-bb-token: {token}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    let n = s.read(&mut buf).unwrap_or(0);
+    buf[..n].starts_with(b"HTTP/1.1 200")
+}
+
+/// `bb open`: show the control page in the browser, starting it first if it isn't running.
+pub fn open_ui(home: &Home) -> Result<()> {
+    let file = home.0.join("ui-url");
+    let running = || std::fs::read_to_string(&file).ok().map(|u| u.trim().to_string()).filter(|u| page_alive(u));
+    let url = match running() {
+        Some(u) => u,
+        None => {
+            let _ = std::fs::remove_file(&file);
+            let me = std::env::current_exe()?;
+            {
+                use std::os::unix::process::CommandExt;
+                Command::new(&me)
+                    .arg("--home")
+                    .arg(&home.0)
+                    .args(["ui", "--port", "0"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                    .context("starting the control page")?;
+            }
+            let mut found = None;
+            for _ in 0..80 {
+                if let Some(u) = running() {
+                    found = Some(u);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(125));
+            }
+            found.context("the control page didn't start; try `bb ui` in a terminal to see why")?
+        }
+    };
+    if std::env::var_os("BB_NO_OPEN").is_some() || !graphical() {
+        println!("Control page: {url}");
+        return Ok(());
+    }
+    let ok = Command::new("xdg-open").arg(&url).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().is_ok();
+    if !ok {
+        println!("Open this in your browser: {url}");
+    }
+    Ok(())
+}
+
+const ICON: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1f3a34"/><circle cx="23" cy="32" r="9" fill="none" stroke="#f1ede4" stroke-width="5"/><circle cx="41" cy="32" r="9" fill="none" stroke="#e8a33d" stroke-width="5"/></svg>"##;
+
+fn desktop_paths() -> Option<(PathBuf, PathBuf)> {
+    let h = home_dir().ok()?;
+    Some((h.join(".local/share/applications/buddybackup.desktop"), h.join(".local/share/icons/hicolor/scalable/apps/buddybackup.svg")))
+}
+
+/// Put "Buddybackup" in the app menu so the control page opens with a click. Returns whether it did.
+pub fn desktop_entry(home: &Home) -> bool {
+    #[cfg(target_os = "linux")]
+    if is_root() || !(graphical() || std::env::var_os("BB_FORCE_DESKTOP").is_some()) {
+        return false;
+    }
+    let (Some((entry, icon)), Ok(exe)) = (desktop_paths(), std::env::current_exe()) else { return false };
+    let q = |p: &std::path::Path| format!("\"{}\"", p.display().to_string().replace('\\', "\\\\").replace('"', "\\\""));
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Buddybackup\nComment=Encrypted backups kept by your friends\nExec={} --home {} open\nIcon=buddybackup\nTerminal=false\nCategories=Utility;\nStartupNotify=false\n",
+        q(&exe),
+        q(&home.0)
+    );
+    (|| -> Result<()> {
+        std::fs::create_dir_all(entry.parent().unwrap())?;
+        std::fs::create_dir_all(icon.parent().unwrap())?;
+        std::fs::write(&icon, ICON)?;
+        std::fs::write(&entry, text)?;
+        Ok(())
+    })()
+    .is_ok()
 }

@@ -8,7 +8,7 @@ PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
-export BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2
+export BB_NO_OPEN=1 BB_FORCE_DESKTOP=1 BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2
 wait_for() { for i in $(seq 1 60); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
 D="$T/desk"; C="$T/ctr"
 mkdir -p "$T/h1" "$T/h2" "$T/h3"

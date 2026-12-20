@@ -9,7 +9,7 @@ PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; [ -n "${KEEP:-}" ] && echo "kept $T" || rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
-export BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2 HOME="$T/home"
+export BB_NO_OPEN=1 BB_FORCE_DESKTOP=1 BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2 HOME="$T/home"
 mkdir -p "$HOME"
 H="$T/bb"
 
@@ -72,5 +72,17 @@ post '{"op":"backup","machine":"this computer","item":"saves"}' | grep -q Backed
 post '{"op":"delete","machine":"this computer","item":"saves","node":"this computer"}' | grep -qi "pending\|delete" && pass "stop protecting: friends' 6-hour countdown started" || fail "delete"
 get /api/overview | python3 -c "import json,sys; d=json.load(sys.stdin); names=[i['name'] for i in d['machines'][0]['agent']['Status']['items']]; assert 'saves' not in names and 'keepass' in names, names" && pass "...and it stopped backing up from here (so it won't come back)" || fail "item still scheduled"
 post '{"op":"join","ticket":"not-an-invite","name":"x"}' | grep -q error && pass "a bad invite is a clear error, not a crash" || fail "join error"
+
+echo "== no terminal needed: an app-menu entry and \`bb open\`"
+DE="$HOME/.local/share/applications/buddybackup.desktop"
+[ -f "$DE" ] && grep -q "^Name=Buddybackup" "$DE" && grep -q "^Terminal=false" "$DE" && grep -q " open$" "$DE" && pass "setup added Buddybackup to the app menu" || fail "no desktop entry"
+[ -f "$HOME/.local/share/icons/hicolor/scalable/apps/buddybackup.svg" ] && pass "with an icon" || fail "no icon"
+kill $(cat "$T/ui.pid") 2>/dev/null; rm -f "$H/ui-url"; sleep 0.5
+O1="$("$BB" --home "$H" open)"; echo "$O1" | grep -q "^Control page: http://127.0.0.1:[0-9]*/#" && pass "bb open starts the page by itself" || fail "open: $O1"
+U1="${O1#Control page: }"; PID1="$(pgrep -nx -f "$BB --home $H ui --port 0" || true)"; [ -n "$PID1" ] && PIDS="$PIDS $PID1"
+O2="$("$BB" --home "$H" open)"; [ "$O1" = "$O2" ] && pass "opening again reuses the running page" || fail "second open differs"
+P="${U1#http://127.0.0.1:}"; P="${P%%/*}"; TK="${U1#*#}"
+curl -s -H "x-bb-token: $TK" "http://127.0.0.1:$P/api/overview" | grep -q machines && pass "and it is the real controller" || fail "page not serving"
+[ "$(stat -c %a "$H/ui-url")" = 600 ] && pass "the link file is private to you" || fail "ui-url perms"
 
 echo "ALL PASSED"

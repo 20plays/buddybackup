@@ -10,11 +10,7 @@ On your desktop (makes your keys and 24-word recovery phrase, sets up storage fo
 curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh | sh
 ```
 
-Then open the control page:
-
-```sh
-bb ui
-```
+It opens the control page when it finishes, and adds **Buddybackup** to your app menu, so from then on you open it with a click and never need a terminal. (`bb open` does the same from a shell.)
 
 Join a friend's group by adding their invite: `... | sh -s -- setup --invite <their invite>`.
 
