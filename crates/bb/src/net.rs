@@ -122,6 +122,11 @@ pub struct ItemStatus {
     /// Whether "back up shortly after a change" can work for it (see `ItemSpec::watchable`).
     #[serde(default)]
     pub watchable: bool,
+    /// The schedule as configured, so the page can show what it is set to.
+    #[serde(default)]
+    pub every_secs: Option<u64>,
+    #[serde(default)]
+    pub watch: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -531,6 +536,8 @@ impl Ctl {
                         node: None,
                         stopped: i.is_stopped(),
                         watchable: w,
+                        every_secs: i.every_secs,
+                        watch: i.watch,
                     })
                     .collect::<Vec<_>>()
             })
@@ -1058,6 +1065,8 @@ fn node_item_status(i: &home::ItemCfg, st: &NodeStatus, home: &Home) -> ItemStat
         }),
         stopped: i.is_stopped(),
         watchable: i.spec(home).watchable(),
+        every_secs: i.every_secs,
+        watch: i.watch,
     }
 }
 

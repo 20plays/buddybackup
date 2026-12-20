@@ -58,6 +58,8 @@ h2 { font-size:13px; font-weight:700; color:var(--muted); margin:38px 0 6px; }
 .row .acts { display:flex; gap:8px; flex-shrink:0; }
 .bar { height:5px; background:var(--panel2); margin:7px 0 3px; width:220px; max-width:100%; } .bar i { display:block; height:100%; background:var(--ink); } .bar.warn i { background:var(--red); }
 
+.tags { display:flex; gap:6px; margin:4px 0 2px; }
+.tag { font-family:var(--mono); font-size:11px; border:1px solid var(--rule); padding:1px 7px; color:var(--ink); }
 .steps { margin-top:26px; padding:0; border-top:2px solid var(--ink); }
 .steps li { list-style:none; padding:16px 0; border-bottom:1px solid var(--rule); display:flex; gap:16px; }
 .steps .n { font-size:24px; font-weight:700; line-height:1.1; width:28px; flex-shrink:0; }
@@ -126,7 +128,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&
 const plain = (s) => String(s ?? "").replace(/`/g, "");
 const ago = (s) => s == null ? "never" : s < 60 ? "just now" : s < 3600 ? Math.floor(s/60) + " min ago" : s < 86400 ? Math.floor(s/3600) + " h ago" : Math.floor(s/86400) + " days ago";
 const clock = (s) => { const h = Math.floor(s/3600), m = Math.floor(s%3600/60); return h + " h " + m + " min"; };
-const mb = (b) => (b/1e6 >= 1000 ? (b/1e9).toFixed(1) + " GB" : (b/1e6).toFixed(b < 1e5 ? 2 : 0) + " MB");
+const mb = (b) => b >= 1e9 ? (b/1e9).toFixed(1) + " GB" : b >= 1e7 ? Math.round(b/1e6) + " MB" : b >= 1e6 ? (b/1e6).toFixed(1) + " MB" : b >= 1e3 ? Math.round(b/1e3) + " KB" : b + " bytes";
 
 async function api(path, body) {
   const r = await fetch(path, { method: body ? "POST" : "GET", headers: { "x-bb-token": TOKEN, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
@@ -195,7 +197,7 @@ function state(x) {
   if (s === "failing") return { word: "The last backup failed", bad: true };
   if (s === "overdue") return { word: "Hasn't backed up on time", bad: true };
   if (s === "never") return { word: "Not backed up yet", bad: true };
-  if (n && n.holders.length < n.wanted) return { word: `Only ${n.holders.length} of ${n.wanted} friends have it`, bad: true };
+  if (n && friendCount() > 0 && n.holders.length < n.wanted) return { word: `Only ${n.holders.length} of ${n.wanted} friends have it`, bad: true };
   return { word: "Safe", bad: false };
 }
 function needs() {
@@ -307,10 +309,12 @@ function computers() {
     <div class="acts" style="display:flex;gap:8px">${behind ? `<button class="btn" data-act="update-all">Update all</button>` : `<button class="btn o" data-act="check-all">Check for updates</button>`}<button class="btn ${behind ? "o" : ""}" data-act="enroll">Add a computer</button></div></div>`;
   h += ms.map(m => {
     if (m.error) return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st bad">Can't be reached: ${esc(plain(m.error))}</div></div>${m.name === ob().server ? `<div class="acts"><button class="btn o sm" data-act="repair">Reconnect with a new code</button></div>` : ""}</div>`;
-    const i = m.info, roles = i.roles.map(r => ({ agent: "backs up apps", node: "stores friends' copies", controller: "controller" }[r] || r)).join(", ");
+    const i = m.info, rl = [...(m.local ? ["controller"] : []), ...i.roles.filter(r => r !== "controller")];
+    const ROLE = { controller: "this app, where you manage everything", node: "stores the backups", agent: "sends backups to the node" };
+    const tags = rl.map(r => `<span class="tag" title="${esc(ROLE[r] || r)}">${esc(r)}</span>`).join(""), roles = rl.map(r => ROLE[r] || r).join(" · ");
     const rel = { behind: `Update available`, ahead: "Newer than this controller", current: "Up to date" }[m.relation];
     const st = agentSt(m), mine = st ? st.items.map(x => x.name) : null;
-    return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)} · ${esc(roles)}</div>${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
+    return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="tags">${tags}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)}</div><div class="st">${esc(roles)}</div>${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
       <div class="acts">${mine ? `<button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something here</button>` : ""}${m.relation === "behind" && i.can_update ? `<button class="btn sm" data-act="update" data-m="${esc(m.name)}">Update</button>` : ""}${i.previous ? `<button class="btn o sm" data-act="rollback" data-m="${esc(m.name)}">Go back to ${esc(i.previous)}</button>` : ""}</div></div>`;
   }).join("");
   h += `<div class="group"><p>${data.controller.latest ? `The newest release is bb ${esc(data.controller.latest)}.` : "Checks GitHub for the newest release."} "Update all" brings every computer you own (this one, your server, your containers) up to it, one at a time, and undoes itself if something goes wrong.</p>
@@ -406,16 +410,16 @@ function itemDlg(m, name, mode) {
   }
   open(`${closeBtn}<h3>${esc(name)}</h3><p class="${s.bad ? "red" : "muted"}">${esc(s.word)}</p>
     <div class="facts"><div><span>Last backup</span><span>${c.size ? ago(c.age_secs) + " · " + mb(c.size) : "none yet"}</span></div>
-    <div><span>Kept by friends</span><span>${n ? (n.holders.length ? esc(n.holders.join(", ")) : "nobody yet") : "not using friends"}</span></div>
+    <div><span>Kept by friends</span><span>${n ? (n.holders.length ? esc(n.holders.join(", ")) : friendCount() ? "nobody yet" : "no friends yet") : "not using friends"}</span></div>
     <div><span>Restore last tested</span><span>${x.h.last_verified_age != null ? ago(x.h.last_verified_age) : "never"}</span></div>
     <div><span>Runs on</span><span>${esc(m)}</span></div></div>
     <div class="actions"><button class="btn" type="button" data-act="backup" ${dataAttrs}>Back up now</button><button class="btn o" type="button" data-act="restore" ${dataAttrs}>Restore…</button></div>
     <details><summary>More</summary>
       <div class="group"><b>Make sure a restore will work</b><p>Opens the latest backup and checks it, without touching anything.</p><button class="btn o sm" type="button" data-act="verify" ${dataAttrs}>Test a restore</button></div>
       ${x.it.plugin === "files" ? `<div class="group"><b>What's included</b><p>See what is backed up, what was skipped for being too big, and decide. A file you delete is gone from the backup after the next one; freeze a safety copy first if you might want it back.</p><button class="btn o sm" type="button" data-act="files-dlg" ${dataAttrs}>See files…</button></div>` : ""}
-      <div class="group"><b>Change when it backs up</b><p>Backups also catch up by themselves if this computer was off.</p>
-        <select id="sch-e"><option value="__keep">Keep as it is</option><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
-        ${x.it.watchable ? `<label class="check" style="margin-top:10px"><input type="checkbox" id="sch-w"> Also back up soon after it changes</label>` : `<p style="margin-top:8px">Changes to this one can't be watched, so "soon after it changes" means every hour.</p><input type="checkbox" id="sch-w" hidden>`}
+      <div class="group"><b>Change when it backs up</b><p><b>Right now:</b> ${esc(schedNow(x.it))} Backups also catch up by themselves if this computer was off.</p>
+        <label for="sch-e" style="margin-top:6px">Timer</label><select id="sch-e">${schedOptions(x.it)}</select>
+        ${x.it.watchable ? `<label class="check" style="margin-top:10px"><input type="checkbox" id="sch-w" ${x.it.watch ? "checked" : ""}> Back up soon after it changes</label>` : `<p style="margin-top:8px">Changes to this one can't be watched, so "soon after it changes" means every hour.</p><input type="checkbox" id="sch-w" hidden>`}
         <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="schedule" ${dataAttrs}>Save</button></div></div>
       ${n ? `<div class="group"><b>Freeze a safety copy</b><p>Do this before an upgrade or a risky change. It stays until you remove it, even while normal backups continue.</p>${n.pinned ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn o sm" type="button" data-act="pin-replace" ${dataAttrs}>Replace it with the latest backup</button><button class="btn o sm" type="button" data-act="unpin" ${dataAttrs}>Remove the safety copy</button></div>` : `<button class="btn o sm" type="button" data-act="pin" ${dataAttrs}>Freeze the latest backup</button>`}</div>` : ""}
       <div class="group"><b>Stop protecting this</b><p>${n ? "It stops backing up here, and friends delete their copies after 6 hours. You can undo until then." : "It stops backing up."}</p>${x.stopped || (n && n.pending_delete_secs != null) ? `<button class="btn o sm" type="button" data-act="undelete" ${dataAttrs}>Undo (keep it)</button>` : `<button class="btn o sm" type="button" data-act="stop" data-n="${n ? 1 : 0}" ${dataAttrs}>Stop protecting</button>`}</div>
@@ -432,6 +436,17 @@ async function filesDlg(m, name) {
     ${held ? `<p class="red">${esc(held.replace("HELD: ", "Paused: "))}</p>` : ""}
     ${skipped.length ? `<div class="group"><b>Skipped because they're big</b>${skipped.map(k => `<div class="row" style="padding:10px 0"><div><div class="mono" style="word-break:break-all">${esc(k[1])}</div><div class="st">${esc(k[2])} MB</div></div><div class="acts"><button class="btn o sm" data-act="files-do" data-w="allow" data-arg="${esc(k[1])}" data-m="${esc(m)}" data-i="${esc(name)}">Back it up anyway</button><button class="btn o sm" data-act="files-do" data-w="never" data-arg="${esc(k[1])}" data-m="${esc(m)}" data-i="${esc(name)}">Never</button></div></div>`).join("")}</div>` : `<p class="muted">Nothing was skipped.</p>`}
     <details><summary>Change the size limit</summary><label for="f-l">Skip files bigger than (MB)</label><input type="text" id="f-l" value="100"><div class="actions"><button class="btn o sm" data-act="files-do" data-w="limit" data-m="${esc(m)}" data-i="${esc(name)}">Save limit</button></div></details>`);
+}
+const EVERY = { 3600: "Every hour", 21600: "Every 6 hours", 86400: "Once a day" };
+function schedNow(it) {
+  const e = it.every_secs, w = it.watchable && it.watch;
+  const every = e ? (EVERY[e] || "Every " + Math.round(e / 60) + " minutes").toLowerCase() : null;
+  if (w) return "backs up shortly after it changes" + (every ? ", and " + every + "." : ", and at least once a day as a safety net.");
+  return every ? every.charAt(0).toUpperCase() + every.slice(1) + "." : "only when you click Back up now.";
+}
+function schedOptions(it) {
+  const e = it.every_secs || 0, odd = e && !EVERY[e];
+  return [[3600, "Every hour"], [21600, "Every 6 hours"], [86400, "Once a day"], [0, it.watchable && it.watch ? "No extra timer (daily safety net only)" : "Only when I click"]].map(([v, l]) => `<option value="${v ? (v === 3600 ? "1h" : v === 21600 ? "6h" : "1d") : ""}" ${v === e ? "selected" : ""}>${l}</option>`).join("") + (odd ? `<option value="__keep" selected>${esc(EVERY[e] || "Every " + Math.round(e / 60) + " minutes")} (current)</option>` : "");
 }
 function scheduleBody(m, i) { const e = $("#sch-e").value; const b = { op: "edit", machine: m, item: i, watch_set: $("#sch-w").checked }; if (e !== "__keep") b.every = e; return b; }
 function joinDlg() {
