@@ -142,7 +142,10 @@ pub fn install_as(home: &Home, kind: Kind) -> Result<Installed> {
         wanted
     );
     std::fs::write(&path, unit)?;
-    if !systemctl(&["daemon-reload"]) || !systemctl(&["enable", "buddybackup.service"]) || !systemctl(&["restart", "buddybackup.service"]) {
+    if !systemctl(&["daemon-reload"])
+        || !systemctl(&["enable", "buddybackup.service"])
+        || !systemctl(&["restart", "buddybackup.service"])
+    {
         bail!("wrote {} but couldn't start it with systemctl. Try by hand: systemctl{} enable --now buddybackup", path.display(), if root { "" } else { " --user" });
     }
     if root {
