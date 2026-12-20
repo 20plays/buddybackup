@@ -51,6 +51,9 @@ printf '\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5' > "$PW/main.kdbx"; head -c 2000 /dev/u
 echo "keyfile-bytes" > "$PW/main.keyx"
 sleep 3
 get /api/find | grep -q "Passwords" && pass "the page finds the database folder by itself" || fail "find"
+post '{"op":"detect","plugin":"keepassxc"}' | grep -q "Passwords" && pass "detect finds the KeePass folder" || fail "detect keepass"
+post '{"op":"onboarding","arg":"{\"always_on\":\"yes\"}"}' >/dev/null; get /api/overview | grep -q '"always_on":"yes"' && pass "the first-run answers are remembered" || fail "onboarding not saved"
+S=$(date +%s%N); post '{"op":"invite","machine":"this computer"}' | grep -q bbinv1 && pass "invite made in $(( ($(date +%s%N)-S)/1000000 )) ms" || fail "invite"
 post "{\"op\":\"add-item\",\"machine\":\"this computer\",\"name\":\"keepass\",\"plugin\":\"keepassxc\",\"path\":\"$PW\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "added from the UI" || fail "add keepass"
 post '{"op":"backup","machine":"this computer","item":"keepass"}' | grep -q "Backed up 2 files" && pass "backed up: database and key file" || fail "backup keepass"
 post '{"op":"restore","machine":"this computer","item":"keepass"}' | grep -q "only ever restored into a folder" && pass "restoring over the live file is refused" || fail "in-place keepass restore"

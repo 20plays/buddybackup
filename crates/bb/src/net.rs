@@ -38,6 +38,8 @@ pub enum Req {
     Health,
     /// Decisions about a loose-file set.
     Files { item: String, op: FilesOp },
+    /// Look for an app on this computer (where its data is).
+    Detect { plugin: String },
     /// Start protecting something new (takes effect at once; no restart).
     AddItem(NewItem),
     /// Change an item's schedule (`every_secs: Some(None)` = only when asked) or file watching.
@@ -117,6 +119,7 @@ pub enum Resp {
     },
     Health(Vec<crate::sched::ItemHealth>),
     Text(String),
+    Found(Vec<crate::detect::Found>),
     Backup(BackupSummary),
     Restore(RestoreSummary),
     Err(String),
@@ -314,6 +317,7 @@ impl Ctl {
             Req::Health => Ok(Resp::Health(sched::health(&self.home, &cfg.items))),
             Req::Backup { item } => Ok(Resp::Backup(self.run_backup(&item).await?)),
             Req::Restore { item, kind, which } => Ok(Resp::Restore(self.restore(&cfg, &item, kind, which).await?)),
+            Req::Detect { plugin } => Ok(Resp::Found(tokio::task::spawn_blocking(move || crate::detect::detect(&plugin)).await?)),
             Req::AddItem(n) => {
                 let home = self.home.clone();
                 Ok(Resp::Text(tokio::task::spawn_blocking(move || add_item(&home, n)).await??))
@@ -563,7 +567,9 @@ fn files_op(home: &Home, set: &str, cfg: &bb_core::files::FileSetCfg, op: FilesO
 fn spawn_scheduler(ctl: Ctl) {
     tokio::spawn(async move {
         let tick: u64 = std::env::var("BB_SCHED_TICK").ok().and_then(|s| s.parse().ok()).unwrap_or(10);
-        let quiet: u64 = std::env::var("BB_WATCH_QUIET").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+        // Back up shortly after a change settles (quiet for 30s), but never more than once every 2 minutes.
+        let quiet: u64 = std::env::var("BB_WATCH_QUIET").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
+        let gap: u64 = std::env::var("BB_WATCH_GAP").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
         tokio::time::sleep(Duration::from_secs(2)).await;
         loop {
             if let Ok(cfg) = ctl.home.agent_cfg() {
@@ -575,7 +581,7 @@ fn spawn_scheduler(ctl: Ctl) {
                     if !go && it.watch && run.held.is_none() && run.fails == 0 {
                         let spec = it.spec(&ctl.home);
                         if let Ok(Ok(f)) = tokio::task::spawn_blocking(move || ops::fingerprint(&spec)).await {
-                            go = sched::watch_ready(&mut run, &f, now, quiet);
+                            go = sched::watch_ready(&mut run, &f, now, quiet) && now.saturating_sub(run.last_ok.unwrap_or(0)) >= gap;
                             let (w, c) = (run.watch_fp.clone(), run.watch_changed_at);
                             sched::update(&ctl.home, &it.name, |r| {
                                 r.watch_fp = w;

@@ -44,14 +44,20 @@ TICKET="$(grep -o 'bbenr1-[A-Za-z0-9_-]*' "$T/conn.out" | tail -1)"
 [ -n "$TICKET" ] && pass "it printed a code to paste back" || fail "no ticket printed"
 [ "$(grep -c . "$T/conn.out")" -le 3 ] && pass "the installer output is just the code to paste" || { cat "$T/conn.out"; fail "noisy installer"; }
 HOME="$T/h2" "$T/h2/.local/bin/bb" --home "$C" connect --key "$KEY" > "$T/conn2.out" 2>&1 && pass "running it again is harmless" || { cat "$T/conn2.out"; fail "second connect"; }
-(HOME="$T/h2" "$BB" --home "$C" run > "$T/c.log" 2>&1 & echo $! > "$T/c.pid"); PIDS="$PIDS $(cat "$T/c.pid")"
+mkdir -p "$T/vw"; sqlite3 "$T/vw/db.sqlite3" "CREATE TABLE c(n); INSERT INTO c VALUES (1);"; echo k > "$T/vw/rsa_key.pem"
+(HOME="$T/h2" BB_DETECT_DIRS="$T/vw" "$BB" --home "$C" run > "$T/c.log" 2>&1 & echo $! > "$T/c.pid"); PIDS="$PIDS $(cat "$T/c.pid")"
 wait_for "$T/c.log" "listening on" || fail "container agent did not start"
 CADDR="$(cat "$C/local-addr")"
 
 echo "== back on the page"
 post "{\"op\":\"enroll\",\"ticket\":\"$TICKET\",\"name\":\"vault\",\"addr\":\"$CADDR\"}" | grep -q Enrolled && pass "container added" || fail "enroll"
-echo "secret data" > "$T/h2/vaultdata.txt"; mkdir -p "$T/vw"; sqlite3 "$T/vw/db.sqlite3" "CREATE TABLE c(n); INSERT INTO c VALUES (1);"; echo "k" > "$T/vw/rsa_key.pem"
-post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\"}" | grep -q Added && pass "app protected from the page" || fail "add item"
+D1="$(post '{"op":"detect","plugin":"vaultwarden"}')"
+echo "$D1" | python3 -c '
+import json,sys
+r={m["machine"]:m for m in json.loads(json.load(sys.stdin)["text"])}
+assert not r["this computer"].get("found"), r
+f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop" || fail "detect: $D1"
+post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "app protected from the page" || fail "add item"
 R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
 rm -rf "$T/vw"
 R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"this computer","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "restored" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }

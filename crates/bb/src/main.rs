@@ -3,6 +3,7 @@ mod home;
 mod net;
 mod node;
 mod sched;
+mod detect;
 mod service;
 mod ui;
 mod update;

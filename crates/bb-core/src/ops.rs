@@ -205,6 +205,15 @@ pub fn fingerprint(spec: &ItemSpec) -> Result<String> {
         let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
         h.update(format!("{rel}:{}:{mt}\n", md.len()).as_bytes());
     }
+    // A live SQLite database in WAL mode keeps recent writes in "-wal" until a checkpoint, so the
+    // main file can look unchanged while the data has changed.
+    for db in &m.source.sqlite {
+        let wal = dir.join(format!("{db}-wal"));
+        if let Ok(md) = std::fs::metadata(&wal) {
+            let mt = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            h.update(format!("{db}-wal:{}:{mt}\n", md.len()).as_bytes());
+        }
+    }
     Ok(hex::encode(h.finalize()))
 }
 

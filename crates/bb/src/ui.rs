@@ -147,24 +147,7 @@ fn extract_only_plugins() -> Vec<String> {
 /// Folders under the user's home (a few levels deep) that contain a KeePass database, so the
 /// desktop user doesn't have to remember a path. Only meaningful when this is the same computer.
 fn find_kdbx() -> Vec<Value> {
-    let Some(root) = std::env::var_os("HOME").map(PathBuf::from) else { return vec![] };
-    let start = std::time::Instant::now();
-    let mut found: std::collections::BTreeMap<PathBuf, usize> = Default::default();
-    let skip = ["node_modules", "target", ".cache", ".cargo", ".rustup", ".local", ".npm", ".git", "snap", ".var", ".mozilla", ".config"];
-    let walker = walkdir::WalkDir::new(&root).max_depth(5).into_iter().filter_entry(|e| {
-        !(e.depth() > 0 && e.file_type().is_dir() && e.file_name().to_str().map_or(false, |n| skip.contains(&n)))
-    });
-    for e in walker.flatten() {
-        if start.elapsed() > Duration::from_secs(4) || found.len() >= 12 {
-            break;
-        }
-        if e.file_type().is_file() && e.file_name().to_str().map_or(false, |n| n.ends_with(".kdbx") && !n.ends_with(".old.kdbx")) {
-            if let Some(p) = e.path().parent() {
-                *found.entry(p.to_path_buf()).or_default() += 1;
-            }
-        }
-    }
-    found.into_iter().map(|(p, n)| json!({"folder": p.to_string_lossy(), "databases": n})).collect()
+    crate::detect::find_kdbx_folders().into_iter().map(|(p, n)| json!({"folder": p.to_string_lossy(), "databases": n})).collect()
 }
 
 async fn overview(home: &Home) -> Result<Value> {
@@ -201,7 +184,7 @@ async fn overview(home: &Home) -> Result<Value> {
         }
         machines.push(m);
     }
-    Ok(json!({"controller": {"version": crate::version::current(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "welcome_phrase": std::fs::read_to_string(home.0.join("recovery-phrase.txt")).ok().map(|p| p.trim().to_string()), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
+    Ok(json!({"controller": {"version": crate::version::current(), "target": crate::version::target()}, "machines": machines, "plugins": bb_core::builtin_plugin_names(), "extract_only": extract_only_plugins(), "home_dir": std::env::var("HOME").unwrap_or_default(), "onboarding": std::fs::read(home.0.join("onboarding.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or_else(|| json!({})), "welcome_phrase": std::fs::read_to_string(home.0.join("recovery-phrase.txt")).ok().map(|p| p.trim().to_string()), "have_key": home.config().ok().and_then(|c| c.agent).is_some()}))
 }
 
 #[derive(Deserialize)]
@@ -355,6 +338,40 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             let (t, n) = (a.ticket.clone().context("paste the ticket")?, a.name.clone().context("give it a name")?);
             net::enroll(home, &t, &n, a.addr.clone().filter(|x| !x.is_empty())).await?;
             format!("Enrolled `{n}`.")
+        }
+        "detect" => {
+            // Ask every computer that runs an agent whether the app is there.
+            let plugin = a.plugin.clone().context("which app?")?;
+            let only = a.machine.clone();
+            let mut out = vec![];
+            for m in home.agents() {
+                if only.as_ref().map_or(false, |o| o != &m.name) {
+                    continue;
+                }
+                let r = net::ask(home, &m.name, Req::Detect { plugin: plugin.clone() }, Duration::from_secs(20)).await;
+                out.push(match r {
+                    Ok(Resp::Found(f)) => json!({"machine": m.name, "found": f}),
+                    Ok(Resp::Err(e)) => json!({"machine": m.name, "error": e}),
+                    Ok(_) => json!({"machine": m.name, "found": []}),
+                    // Computers that only store backups for friends have no agent: nothing to look at.
+                    Err(e) if format!("{e:#}").contains("runs no agent") => continue,
+                    Err(e) => json!({"machine": m.name, "error": format!("{e:#}")}),
+                });
+            }
+            serde_json::to_string(&out)?
+        }
+        "onboarding" => {
+            // Remembers what the person told the first-run guide (small, private).
+            let path = home.0.join("onboarding.json");
+            let mut cur: Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+            let add: Value = serde_json::from_str(a.arg.as_deref().unwrap_or("{}")).context("bad onboarding data")?;
+            if let (Some(c), Some(n)) = (cur.as_object_mut(), add.as_object()) {
+                for (k, v) in n {
+                    c.insert(k.clone(), v.clone());
+                }
+            }
+            crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
+            String::new()
         }
         "phrase-saved" => {
             let _ = std::fs::remove_file(home.0.join("recovery-phrase.txt"));

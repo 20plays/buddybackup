@@ -90,6 +90,22 @@ pre.code { background:var(--panel); padding:12px 14px; font-family:var(--mono); 
 @media (max-width:560px) { .row, .need { flex-direction:column; align-items:flex-start; } h1 { font-size:28px; } }
 .words{columns:3;column-gap:22px;margin:14px 0 0;padding-left:26px;font-family:var(--mono,ui-monospace,monospace);font-size:15px;line-height:1.9}
 .words li{padding-left:2px}
+body.busy button { pointer-events:none; cursor:progress; }
+body.busy .btn, body.busy .choice { opacity:.5; }
+dialog.busy { background:#e4e3df; color:#777; }
+dialog.busy * { color:#777 !important; border-color:#cfcdc7 !important; }
+dialog.busy .btn { background:#bdbbb5 !important; }
+.working { position:relative; opacity:1 !important; }
+.working::before { content:""; display:inline-block; width:11px; height:11px; margin-right:8px; vertical-align:-1px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
+@keyframes spin { to { transform:rotate(360deg); } }
+.steps-card { border:1px solid var(--line,#d9d6ce); border-radius:10px; padding:16px 18px; margin:18px 0; }
+.steps-card h3 { margin:0 0 6px; }
+.todo { display:flex; align-items:center; gap:12px; padding:9px 0; border-top:1px solid var(--line,#e5e2da); }
+.todo:first-of-type { border-top:0; }
+.todo .tick { width:20px; height:20px; border-radius:50%; border:2px solid #b9b6ad; flex:none; text-align:center; font-size:12px; line-height:16px; }
+.todo.done .tick { background:#2f6b4f; border-color:#2f6b4f; color:#fff; }
+.todo .t { flex:1; } .todo.done .t { color:#8a877f; }
+.todo .t small { display:block; color:#6f6c64; }
 </style>
 </head>
 <body>
@@ -130,6 +146,7 @@ async function load() {
   try { data = await api("/api/overview"); } catch (e) { $("#main").innerHTML = `<h1 class="red">Can't load</h1><p class="sub">${esc(e.message)}</p>`; return; }
   render();
   if (data.welcome_phrase && !dlg().open) welcomeDlg();
+  else if (!data.welcome_phrase && !ob().seen && !dlg().open) { api("/api/do", { op: "onboarding", arg: JSON.stringify({ seen: true }) }); guideDlg(0); }
 }
 function welcomeDlg() {
   const w = data.welcome_phrase.split(/\s+/);
@@ -192,6 +209,40 @@ function needs() {
   return out;
 }
 
+
+// ---- first-run guide ------------------------------------------------------------------
+const ob = () => data.onboarding || {};
+const friendCount = () => { const n = data.machines.find(m => m.node); return n ? (n.node.peers || []).length : 0; };
+function setupCard() {
+  const have = items().length, fr = friendCount(), on = ob().always_on;
+  const rows = [
+    [on === "yes", "Keep this computer on", on === "no" ? "It isn't always on, so friends' backups to you wait while it's off." : "Friends' backups reach you through it.", on === "yes" ? "" : `<button class="btn o sm" data-act="guide" data-s="1">${on ? "Read why" : "Why?"}</button>`, on === "no"],
+    [fr >= 2, "Invite two friends", fr ? `${fr} joined so far. Two friends means two copies.` : "Two friends means two copies of everything.", fr >= 2 ? "" : `<button class="btn o sm" data-act="invite" data-m="${esc(nodeName())}">Invite a friend</button>`],
+    [have > 0, "Protect something", have ? "" : "Vaultwarden, KeePassXC, a git server, game saves…", have ? "" : `<button class="btn sm" data-act="add">Protect something</button>`],
+  ];
+  if (rows.every(r => r[0] && !r[4])) return "";
+  return `<div class="steps-card"><h3>Getting set up</h3>${rows.map(r => `<div class="todo ${r[0] ? "done" : ""}"><div class="tick">${r[0] ? "✓" : ""}</div><div class="t">${esc(r[1])}${r[2] ? `<small>${esc(r[2])}</small>` : ""}</div>${r[3]}</div>`).join("")}</div>`;
+}
+function guideDlg(step) {
+  const next = (label, s) => `<button class="btn" type="button" data-act="guide" data-s="${s}">${label}</button>`;
+  const pages = [
+    `<h3>How Buddybackup works</h3><p>You and a few friends back each other up. Everything is locked with your key before it leaves your computer, so a friend holding your backup can't read it. You hold encrypted copies of theirs too.</p>
+     <p class="muted">You can get your copy back any time, even if your own computer is gone, using your 24 words and one friend.</p><div class="actions">${next("Next", 1)}</div>`,
+    `<h3>One computer has to stay on</h3><p>Your backups are stored by a small program on a computer of yours (a "node"). Friends send their encrypted copies to it, and yours go out through it.</p>
+     <p><b>So it should be on most of the time</b>, like a home server, a mini PC, or a desktop you rarely switch off. If it's off, friends' backups to you wait, and yours reach them only when it's back.</p>
+     <p class="muted">Is this computer on most of the time?</p>
+     <div class="choices"><button class="choice" type="button" data-act="guide-ao" data-v="yes"><b>Yes, it stays on</b><span>Good. Nothing more to do.</span></button>
+     <button class="choice" type="button" data-act="guide-ao" data-v="no"><b>No, I switch it off or it's a laptop</b><span>It still works. For best protection, put Buddybackup on an always-on computer too.</span></button></div>`,
+    `<h3>Invite two friends</h3><p>Each backup is kept by two friends, so losing one friend's computer doesn't lose your data. Make an invite for each friend and send it to them, or join a group you were invited to.</p>
+     <div class="choices"><button class="choice" type="button" data-act="invite" data-m="${esc(nodeName())}"><b>Invite a friend</b><span>Makes a one-time code to send them</span></button>
+     <button class="choice" type="button" data-act="join"><b>I have an invite</b><span>Join a friend's group</span></button></div>
+     <div class="actions">${next("Next", 3)}</div>`,
+    `<h3>Then choose what to protect</h3><p>Vaultwarden, KeePassXC, Forgejo or Gitea, game saves, notes. Buddybackup looks for the app on your computers, so you rarely need to type a folder.</p>
+     <div class="actions"><button class="btn" type="button" data-act="add">Protect something</button><button class="btn o" type="button" data-act="close">Later</button></div>`,
+  ];
+  open(`${step < 3 ? closeBtn : ""}${pages[step]}`);
+}
+
 // ---- pages ----------------------------------------------------------------------------
 function nav() {
   const n = needs().length;
@@ -202,14 +253,11 @@ function render() { nav(); $("#main").innerHTML = ({ home, friends, computers }[
 
 function home() {
   const its = items(), nd = needs();
-  if (!data.machines.length) return `<h1>Let's set up your first backup</h1><p class="sub">Two minutes.</p>
-    <ol class="steps"><li><b>1</b><div>On this computer, run <code>bb setup</code>. It makes your keys, sets up storage for friends and starts in the background. Joining a friend's group? Add <code>--invite &lt;their invite&gt;</code>.</div></li>
-    <li><b>2</b><div>Reload this page. Then choose <b>Protect something</b>.</div></li>
-    <li><b>3</b><div>Servers and other computers: run <code>bb agent init</code> and <code>bb agent ticket</code> there, then add them under <button class="link" data-view="computers">Computers</button>.</div></li></ol>`;
   const bad = its.filter(x => state(x).bad).length;
   let h = `<div class="head-row"><div><h1 class="${nd.length ? "red" : ""}">${nd.length ? (nd.length === 1 ? "One thing needs you" : nd.length + " things need you") : its.length ? "Everything is safe" : "Nothing is protected yet"}</h1>
     <p class="sub">${its.length ? `${its.length} thing${its.length === 1 ? "" : "s"} protected${multi() ? ` on ${agentMachines().length} computers` : ""}${bad ? `, ${bad} not fully safe` : ""}.` : "Choose what you want to keep safe."}</p></div>
     <button class="btn" data-act="add">Protect something</button></div>`;
+  h += setupCard();
   if (nd.length) h += nd.map(a => `<div class="need"><div>${esc(a.text)}${a.sub ? `<small>${esc(a.sub)}</small>` : ""}</div>${a.act ? `<button class="btn ${a.act.r ? "r" : "o"} sm" data-act="${a.act.op}" data-m="${esc(a.act.machine || "")}" data-i="${esc(a.act.item || "")}">${esc(a.act.label)}</button>` : ""}</div>`).join("");
   if (its.length) {
     const row = (x) => { const s = state(x), c = x.it.copy; const line = c.size ? `Backed up ${ago(c.age_secs)}` : "No backup yet";
@@ -265,49 +313,56 @@ function open(html) { dlg().innerHTML = html; if (!dlg().open) dlg().showModal()
 const closeBtn = `<button class="link x" type="button" data-act="close">Close</button>`;
 
 const KINDS = [
-  { id: "vaultwarden", title: "Vaultwarden", sub: "Your password server", plugin: "vaultwarden", dir: "/var/lib/vaultwarden", label: "Where does Vaultwarden keep its data?", every: "6h", db: true },
-  { id: "forgejo", title: "Forgejo", sub: "Your git server", plugin: "forgejo", git: true },
-  { id: "gitea", title: "Gitea", sub: "Your git server", plugin: "gitea", git: true },
-  { id: "keepassxc", title: "KeePassXC", sub: "Your password database file", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", watch: true, every: "1d", folder: true },
-  { id: "onepassword", title: "1Password", sub: "Exports you save to a folder", plugin: "onepassword", label: "Which folder do you save exports to?", watch: true, every: "1d", folder: true },
-  { id: "files", title: "Files and folders", sub: "Game saves, notes, anything else", plugin: "files", label: "Which files or folders? (one per line)", watch: true, every: "1d", paths: true },
+  { id: "vaultwarden", title: "Vaultwarden", sub: "Your password server", plugin: "vaultwarden", dir: "/var/lib/vaultwarden", label: "Where does Vaultwarden keep its data?", db: true, detect: true },
+  { id: "forgejo", title: "Forgejo", sub: "Your git server", plugin: "forgejo", git: true, detect: true },
+  { id: "gitea", title: "Gitea", sub: "Your git server", plugin: "gitea", git: true, detect: true },
+  { id: "keepassxc", title: "KeePassXC", sub: "Your password database file", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", folder: true, detect: true },
+  { id: "onepassword", title: "1Password", sub: "Exports you save to a folder", plugin: "onepassword", label: "Which folder do you save exports to?", folder: true },
+  { id: "files", title: "Files and folders", sub: "Game saves, notes, anything else", plugin: "files", label: "Which files or folders? (one per line)", paths: true },
 ];
-let wiz = null;
-let wizMachine = null;
+let wiz = null, wizMachine = null, wizCands = [], wizPick = null;
 function addStart(machine) {
-  wiz = null;
-  const ag = agentMachines();
-  if (machine) wizMachine = machine; else if (ag.length === 1) wizMachine = ag[0].name; else wizMachine = null;
-  if (!wizMachine) {
-    return open(`${closeBtn}<h3>Which computer runs it?</h3><p class="muted">Each computer protects the apps that run on it.</p><div class="choices">${ag.map(m => `<button class="choice" type="button" data-act="add-on" data-m="${esc(m.name)}"><b>${esc(m.name)}</b><span>${agentSt(m).items.length ? "Protects: " + esc(agentSt(m).items.map(x => x.name).join(", ")) : "Nothing protected yet"}</span></button>`).join("")}</div>`);
-  }
-  open(`${closeBtn}<h3>What do you want to protect${multi() ? " on " + esc(wizMachine) : ""}?</h3><div class="choices">${KINDS.map(k => `<button class="choice" type="button" data-act="kind" data-k="${k.id}"><b>${esc(k.title)}</b><span>${esc(k.sub)}</span></button>`).join("")}</div>`);
+  wiz = null; wizMachine = machine || null;
+  open(`${closeBtn}<h3>What do you want to protect${wizMachine && multi() ? " on " + esc(wizMachine) : ""}?</h3><div class="choices">${KINDS.map(k => `<button class="choice" type="button" data-act="kind" data-k="${k.id}"><b>${esc(k.title)}</b><span>${esc(k.sub)}</span></button>`).join("")}</div>`);
 }
-function addForm(id) {
+// Look for the app on your computers first; only ask the person for a folder if that fails.
+async function addFind(id) {
   const k = KINDS.find(x => x.id === id); wiz = k;
-  const ag = agentMachines();
-  const known = new Set(data.plugins);
-  open(`${closeBtn}<h3>${esc(k.title)}</h3>${multi() ? `<p class="muted">On ${esc(wizMachine)}</p>` : ""}
-    ${k.git ? "" : `<label for="a-d">${esc(k.label)}</label>${k.paths ? `<textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>` : `<input type="text" id="a-d" value="${esc(k.dir || "")}" ${k.dir ? "" : 'placeholder="/path/to/folder"'}>`}`}
-    ${k.git ? `<label for="a-r">How much of your git server?</label><select id="a-r"><option value="">The latest version of every branch (small, recommended)</option><option value="full">Everything, including all history</option></select>` : ""}
-    <label for="a-e">Back up</label><select id="a-e"><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
-    ${k.watch ? `<label class="check"><input type="checkbox" id="a-w" checked> Also back up soon after it changes</label>` : ""}
-    <details><summary>More options</summary>
-      <label for="a-n">Name</label><input type="text" id="a-n" value="${esc(k.id)}">
-      <label for="a-t">It runs inside a container (leave empty if not)</label><input type="text" id="a-t" placeholder="lxc:name  or  docker:name">
-      ${k.db ? `<label for="a-p">Database</label><select id="a-p"><option value="vaultwarden">SQLite (the default)</option>${known.has("vaultwarden-postgres") ? `<option value="vaultwarden-postgres">PostgreSQL</option><option value="vaultwarden-mysql">MySQL or MariaDB</option>` : ""}</select>` : ""}
-    </details>
-    <div class="actions"><button class="btn" type="button" data-act="add-go">Start protecting</button><button class="btn o" type="button" data-act="add-on" data-m="${esc(wizMachine)}">Back</button></div>`);
-  $("#a-e").value = k.every || "6h";
-  if (k.id === "keepassxc" && (ag.find(x => x.name === wizMachine) || {}).local) findKdbx();
+  if (!k.detect) return addPanel(k, null);
+  open(`<h3>Looking for ${esc(k.title)}…</h3><p class="muted">Checking ${wizMachine ? esc(wizMachine) : multi() ? "your computers" : "this computer"}. This takes a few seconds.</p>`);
+  lastBtn = null; setBusy(true);
+  let res = [];
+  try { const r = await api("/api/do", { op: "detect", plugin: k.plugin, machine: wizMachine || undefined }); res = JSON.parse(r.text); } catch (e) { res = []; }
+  setBusy(false);
+  wizCands = []; res.forEach(m => (m.found || []).forEach(f => wizCands.push({ machine: m.machine, ...f })));
+  const down = res.filter(m => m.error).map(m => m.machine);
+  if (wizCands.length === 1) return addPanel(k, wizCands[0]);
+  if (wizCands.length > 1) return open(`${closeBtn}<h3>${esc(k.title)} is in a few places</h3><p class="muted">Which one do you want to protect?</p><div class="choices">${wizCands.map((c, n) => `<button class="choice" type="button" data-act="found" data-n="${n}"><b>${esc(c.machine)}</b><span>${esc(c.what)}${c.dir ? " · " + esc(c.dir) : ""}</span></button>`).join("")}</div>`);
+  open(`${closeBtn}<h3>Couldn't find ${esc(k.title)}</h3><p class="muted">I looked on ${wizMachine ? esc(wizMachine) : multi() ? "your computers" : "this computer"}${down.length ? ` (couldn't reach ${esc(down.join(", "))})` : ""}. If it runs on a server or in a container that isn't added yet, add that computer first and I'll look there.</p>
+    <div class="choices"><button class="choice" type="button" data-act="enroll"><b>Add the computer it runs on</b><span>One command to paste there</span></button>
+    <button class="choice" type="button" data-act="manual"><b>I know where it is</b><span>Type the folder</span></button></div>`);
 }
-async function findKdbx() {
-  try {
-    const r = await api("/api/find"); const d = $("#a-d"); if (!d || !r.folders.length) return;
-    const box = document.createElement("div"); box.className = "group";
-    box.innerHTML = `<p>Found on this computer:</p>` + r.folders.map(f => `<button type="button" class="choice" style="margin-bottom:6px" data-act="pick-folder" data-d="${esc(f.folder)}"><b class="mono">${esc(f.folder)}</b><span>${f.databases} database${f.databases === 1 ? "" : "s"}</span></button>`).join("");
-    d.insertAdjacentElement("afterend", box); if (!d.value && r.folders.length === 1) d.value = r.folders[0].folder;
-  } catch (e) {}
+// One screen: what was found and one button. Everything else is tucked under "More".
+function addPanel(k, c) {
+  const ag = agentMachines(), known = new Set(data.plugins), manual = !c;
+  const pick = manual && ag.length > 1 && !wizMachine ? `<label for="a-m">Which computer runs it?</label><select id="a-m"><option value="">Choose…</option>${ag.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>` : "";
+  const folder = k.git ? "" : k.paths ? `<label for="a-d">${esc(k.label)}</label><textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>`
+    : `<label for="a-d">${manual ? esc(k.label) : "Folder"}</label><input type="text" id="a-d" value="${esc(c && c.dir || "")}" placeholder="${esc(k.dir || "/path/to/folder")}">`;
+  const opts = `${k.git ? `<label for="a-r">How much of your git server?</label><select id="a-r"><option value="">The latest version of every branch (small, recommended)</option><option value="full">Everything, including all history</option></select>` : ""}
+    <label for="a-e">Back up</label><select id="a-e"><option value="change">Shortly after something changes (recommended)</option><option value="1h">Every hour</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
+    <label for="a-n">Name</label><input type="text" id="a-n" value="${esc(k.id)}">
+    <label for="a-t">It runs inside a container on that computer (leave empty if not)</label><input type="text" id="a-t" placeholder="lxc:name  or  docker:name">
+    ${k.db ? `<label for="a-p">Database</label><select id="a-p"><option value="vaultwarden">SQLite (the default)</option>${known.has("vaultwarden-postgres") ? `<option value="vaultwarden-postgres">PostgreSQL</option><option value="vaultwarden-mysql">MySQL / MariaDB</option>` : ""}</select>` : ""}`;
+  wizPick = c;
+  if (manual) {
+    open(`${closeBtn}<h3>${esc(k.title)}</h3>${pick}${folder}${opts}<div class="actions"><button class="btn" type="button" data-act="add-go">Start protecting</button></div>`);
+  } else {
+    open(`${closeBtn}<h3>Protect ${esc(k.title)}</h3>
+      <div class="facts"><div><span>Where</span><span>${esc(c.machine)}</span></div><div><span>Found</span><span>${esc(c.what)}</span></div>${c.dir ? `<div><span>Folder</span><span class="mono">${esc(c.dir)}</span></div>` : ""}</div>
+      <p class="muted">It's backed up shortly after anything changes, and friends keep encrypted copies. You can change that under More.</p>
+      <div class="actions"><button class="btn" type="button" data-act="add-go">Protect it</button><button class="btn o" type="button" data-act="manual">Not right</button></div>
+      <details><summary>More</summary>${folder}${opts}</details>`);
+  }
 }
 
 function itemDlg(m, name, mode) {
@@ -379,19 +434,25 @@ function enrollDlg() {
 }
 
 // ---- actions --------------------------------------------------------------------------
+let lastBtn = null;
+function setBusy(on, label) {
+  busy = on; document.body.classList.toggle("busy", on); dlg().classList.toggle("busy", on && dlg().open);
+  if (lastBtn) { lastBtn.classList.toggle("working", on); if (on) { lastBtn.dataset.was = lastBtn.textContent; if (label) lastBtn.textContent = label; } else if (lastBtn.dataset.was) { lastBtn.textContent = lastBtn.dataset.was; delete lastBtn.dataset.was; } }
+}
 async function run(body, working, done) {
-  if (busy) return null; busy = true; toast(working || "Working…", false, true);
+  if (busy) return null; setBusy(true, (working || "Working…").replace(/…$/, "") + "…"); toast(working || "Working…", false, true);
   try {
-    const r = await api("/api/do", body); busy = false;
+    const r = await api("/api/do", body); setBusy(false);
     if (dlg().open) dlg().close();
     const msg = done ? done(r.text) : r.text; if (msg) toast(msg); else untoast();
     await load(); return r.text;
-  } catch (err) { busy = false; toast(err.message, true); return null; }
+  } catch (err) { setBusy(false); toast(err.message, true); return null; }
 }
 const upd = () => ({ path: ($("#binpath") || {}).value || "", force: !!($("#force") || {}).checked });
 
 document.addEventListener("click", async (e) => {
   const t = e.target.closest("button"); if (!t) return;
+  if (busy) return; lastBtn = t;
   if (t.dataset.view) { view = t.dataset.view; render(); return; }
   const a = t.dataset.act; if (!a) return;
   const m = t.dataset.m, i = t.dataset.i;
@@ -405,11 +466,17 @@ document.addEventListener("click", async (e) => {
       for (const x of items()) { toast("Backing up " + x.it.name + "…", false, true); try { await api("/api/do", { op: "backup", machine: x.machine, item: x.it.name }); ok++; } catch (e) { bad.push(x.it.name + ": " + e.message); } }
       busy = false; toast(ok + " backed up." + (bad.length ? "\nProblems:\n" + bad.join("\n") : ""), bad.length > 0); await load(); return;
     }
-    case "kind": addForm(t.dataset.k); return;
+    case "kind": addFind(t.dataset.k); return;
+    case "found": addPanel(wiz, wizCands[+t.dataset.n]); return;
+    case "manual": addPanel(wiz, null); return;
     case "add-go": {
-      const k = wiz, d = ($("#a-d") || {}).value || "";
-      const b = { op: "add-item", machine: wizMachine, name: ($("#a-n").value.trim() || k.id), plugin: ($("#a-p") || {}).value || k.plugin,
-        target: $("#a-t").value.trim(), every: $("#a-e").value, watch: !!($("#a-w") || {}).checked, repos: ($("#a-r") || {}).value || "" };
+      const k = wiz, d = ($("#a-d") || {}).value || (wizPick && wizPick.dir) || "";
+      const machine = wizPick ? wizPick.machine : (($("#a-m") || {}).value || wizMachine || (agentMachines().length === 1 ? agentMachines()[0].name : ""));
+      if (!machine) { toast("Choose which computer runs it.", true); return; }
+      if ((k.folder || k.paths || k.dir) && !wizPick && !d.trim()) { toast("Tell me where it keeps its files.", true); return; }
+      const e = $("#a-e") ? $("#a-e").value : "change";
+      const b = { op: "add-item", machine, name: (($("#a-n") || {}).value || "").trim() || k.id, plugin: ($("#a-p") || {}).value || k.plugin,
+        target: (($("#a-t") || {}).value || "").trim(), every: e === "change" ? "1d" : e, watch: e === "change", repos: ($("#a-r") || {}).value || "" };
       if (k.paths) b.paths = d.split("\n").map(x => x.trim()).filter(Boolean); else if (d.trim()) b.path = d.trim();
       const ok = await run(b, "Adding…", () => k.title + " is now protected. Starting its first backup…");
       if (ok !== null) run({ op: "backup", machine: b.machine, item: b.name }, "Making the first backup…", () => k.title + " is backed up.");
@@ -452,6 +519,8 @@ document.addEventListener("click", async (e) => {
     case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => ""); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
     case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => ""); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
     case "enroll": enrollDlg(); return;
+    case "guide": guideDlg(+t.dataset.s); return;
+    case "guide-ao": { api("/api/do", { op: "onboarding", arg: JSON.stringify({ always_on: t.dataset.v }) }).then(load); guideDlg(2); return; }
     case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved" }, "…", () => ""); return;
     case "machine-command": { const nd = ($("#e-nd") || {}).value || data.machines.find(x => x.node).name; const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => ""); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
     case "enroll-go": await run({ op: "enroll", ticket: $("#e-t").value.trim(), name: $("#e-n").value.trim(), addr: ($("#e-a") || {}).value || "" }, "Adding…", (x) => x); return;

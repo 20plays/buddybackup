@@ -9,7 +9,7 @@ PIDS=""
 trap 'for p in $PIDS; do kill $p 2>/dev/null || true; done; rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
-export BB_LOCAL=1 BB_SCHED_TICK=1 BB_WATCH_QUIET=2
+export BB_LOCAL=1 BB_SCHED_TICK=1 BB_WATCH_QUIET=2 BB_WATCH_GAP=0
 PUB="$("$BB" keygen --out "$T/id.txt" | sed -n 's/^Public key.*: //p')"
 ID="$T/id.txt"
 
