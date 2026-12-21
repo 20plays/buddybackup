@@ -3,6 +3,8 @@
 # separate homes/node IDs. Checks replication, quotas, pin, delete/undelete, owner-only
 # fetch with fallback past a corrupt friend copy, and restore through the node.
 set -euo pipefail
+# Never install or restart a real background service on the machine running the tests.
+export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-m3.XXXXXX)"; PIDS=()
 trap 'for p in "${PIDS[@]:-}"; do kill "$p" 2>/dev/null || true; done; for p in "${PIDS[@]:-}"; do i=0; while kill -0 "$p" 2>/dev/null && [ $i -lt 20 ]; do sleep 0.25; i=$((i+1)); done; done; rm -rf "$T"' EXIT

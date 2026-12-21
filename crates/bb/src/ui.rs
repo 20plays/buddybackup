@@ -373,6 +373,8 @@ struct Action {
     alert_url: Option<String>,
     quota_gb: Option<f64>,
     copies: Option<usize>,
+    #[serde(default)]
+    admins: Option<Vec<String>>,
 }
 
 async fn act(home: &Home, a: Action) -> Result<Value> {
@@ -615,6 +617,21 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 .filter(|n| !n.is_empty())
                 .context("which friend?")?;
             match net::ask_node(home, &need_m()?, OwnerReq::Remove { name }, None).await? {
+                OwnerResp::Ok { note } => note,
+                OwnerResp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer"),
+            }
+        }
+        "leave-group" | "group-settings" => {
+            let req = if a.op == "leave-group" {
+                OwnerReq::Leave
+            } else {
+                OwnerReq::GroupSettings {
+                    policy: a.arg.clone().context("who may invite?")?,
+                    admins: a.admins.clone().unwrap_or_default(),
+                }
+            };
+            match net::ask_node(home, &need_m()?, req, None).await? {
                 OwnerResp::Ok { note } => note,
                 OwnerResp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),

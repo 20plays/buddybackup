@@ -271,7 +271,13 @@ function nav() {
   $("#nav").innerHTML = [["home","Home"],["friends","Friends"],["computers","Computers"],["settings","Settings"]].filter(([k]) => (k !== "friends" || hasServer()) && (k !== "settings" || data.machines.length)).map(([k,l]) =>
     `<button type="button" data-view="${k}" class="${view===k?"on":""}">${l}${k==="home"&&n?` <span class="red">(${n})</span>`:""}</button>`).join("");
 }
-function render() { nav(); $("#main").innerHTML = ({ home, friends, computers, settings }[view] || home)(); }
+// A refresh keeps "More" sections the person opened open.
+function render() {
+  const open = [...document.querySelectorAll("#main details[open] > summary")].map(x => x.textContent);
+  nav(); $("#main").innerHTML = ({ home, friends, computers, settings }[view] || home)();
+  const left = [...open];
+  for (const d of document.querySelectorAll("#main details")) { const i = left.indexOf(d.querySelector("summary").textContent); if (i >= 0) { d.open = true; left.splice(i, 1); } }
+}
 
 function home() {
   if (!hasServer()) return connectPage();
@@ -301,16 +307,47 @@ function home() {
 
 function friends() {
   const nodes = data.machines.filter(m => m.node);
-  let h = `<div class="head-row"><div><h1>Friends</h1><p class="sub">They keep encrypted copies of your backups. They can't read them.</p></div>${nodes.length ? `<button class="btn" data-act="invite" data-m="${esc(nodes[0].name)}">Invite a friend</button>` : ""}</div>`;
+  // Who may invite is the group's choice; a server from before 0.4 doesn't say, so offer it.
+  const g0 = nodes.length && nodes[0].node.group, canInv = nodes.length && (!g0 || g0.can_invite);
+  let h = `<div class="head-row"><div><h1>Friends</h1><p class="sub">They keep encrypted copies of your backups. They can't read them.${g0 && !g0.can_invite ? ` To bring someone in, ask ${esc(inviters(g0))} for an invite.` : ""}</p></div>${canInv ? `<button class="btn" data-act="invite" data-m="${esc(nodes[0].name)}">Invite a friend</button>` : ""}</div>`;
   if (!nodes.length) return h + `<p class="sub" style="margin-top:28px">Your server can't be reached right now, so this page can't show your friends. See <button class="link" data-view="computers">Computers</button>.</p>`;
   for (const m of nodes) {
     const ps = m.node.peers;
     h += ps.length ? ps.map(p => { const pct = p.quota ? Math.round(p.used / p.quota * 100) : 0;
-      return `<div class="row"><div><div class="nm">${esc(p.name)}</div>${p.reachable ? `<div class="bar ${pct >= 80 ? "warn" : ""}"><i style="width:${Math.min(pct,100)}%"></i></div><div class="st">Using ${mb(p.used)} of ${mb(p.quota)} for you · holds ${p.holding} item${p.holding === 1 ? "" : "s"} · ${p.version ? "bb " + esc(p.version) : "an old bb that can't update itself"}</div>` : `<div class="st bad">Can't be reached right now</div>`}</div></div>`; }).join("")
+      return `<div class="row"><div><div class="nm">${esc(p.name)}${roleTag(m.node.group, p.name)}</div>${p.reachable ? `<div class="bar ${pct >= 80 ? "warn" : ""}"><i style="width:${Math.min(pct,100)}%"></i></div><div class="st">Using ${mb(p.used)} of ${mb(p.quota)} for you · holds ${p.holding} item${p.holding === 1 ? "" : "s"} · ${p.version ? "bb " + esc(p.version) : "an old bb that can't update itself"}</div>` : `<div class="st bad">Can't be reached right now</div>`}</div></div>`; }).join("")
       : `<p class="sub" style="margin-top:28px">No friends yet. Invite one; you'll get a code to send them.</p>`;
-    h += `<details><summary>More</summary><div class="group"><p>Got an invite from a friend? Join their group.</p><button class="btn o sm" data-act="join">Join a friend's group</button></div><div class="group"><p>If you ever lose everything, a friend needs a recovery ticket to help you get back in. It contains no secrets.</p><button class="btn o sm" data-act="recovery-ticket" data-m="${esc(m.name)}">Make a recovery ticket</button></div></details>`;
+    const g = m.node.group;
+    const leave = !ps.length ? "" : g && g.role === "creator"
+      ? `<div class="group"><p>You started this group, so you can't leave it while others are in it. You can remove people in Settings, or appoint people there so the group can carry on inviting and removing without you.</p></div>`
+      : `<div class="group"><p>Leave this group. Your friends delete their copies of your backups after 6 hours, and you delete theirs. Your own server keeps your backups.</p><button class="btn o sm" data-act="leave-group" data-m="${esc(m.name)}">Leave the group</button></div>`;
+    h += `<details><summary>More</summary>${ps.length ? leave : `<div class="group"><p>Got an invite from a friend? Join their group.</p><button class="btn o sm" data-act="join">Join a friend's group</button></div>`}<div class="group"><p>If you ever lose everything, a friend needs a recovery ticket to help you get back in. It contains no secrets.</p><button class="btn o sm" data-act="recovery-ticket" data-m="${esc(m.name)}">Make a recovery ticket</button></div></details>`;
   }
   return h;
+}
+
+// Who may invite in this group, in words.
+function inviters(g, removing) {
+  if (!removing && g.policy === "everyone") return "anyone in the group";
+  const a = g.policy === "appointed" || removing ? g.admins : [];
+  return [g.creator, ...a].join(" or ");
+}
+function roleTag(g, name) {
+  if (!g) return "";
+  if (name === g.creator) return ` <span class="tag">started the group</span>`;
+  if (g.admins.includes(name)) return ` <span class="tag">appointed</span>`;
+  return "";
+}
+// The creator decides who may invite, and whom to appoint (appointed people may also remove).
+function groupSettings(m) {
+  const g = m.node.group, peers = m.node.peers || [];
+  if (!g) return "";
+  if (g.role !== "creator") return `<div class="group"><b>Who can invite</b><p class="muted">${g.policy === "everyone" ? "Everyone in the group." : g.policy === "appointed" && g.admins.length ? esc(g.creator) + " and the people they appointed: " + esc(g.admins.join(", ")) + "." : "Only " + esc(g.creator) + ", who started the group."} ${esc(g.creator)} decides this.</p></div>`;
+  if (!peers.length) return "";
+  const pol = [["owner", "Only me"], ["appointed", "Me and people I choose"], ["everyone", "Everyone in the group"]];
+  return `<div class="group"><b>Who can invite</b><p class="muted">People you choose can also remove members (not you, and not each other). They keep the group going if you're away.</p>
+    <label for="gp-p">Who can invite friends into the group</label><select id="gp-p">${pol.map(([v, t]) => `<option value="${v}" ${g.policy === v ? "selected" : ""}>${t}</option>`).join("")}</select>
+    <p style="margin:14px 0 4px">People you choose</p>${peers.map((p, n) => `<label class="check"><input type="checkbox" id="gp-a${n}" value="${esc(p.name)}" ${g.admins.includes(p.name) ? "checked" : ""}> ${esc(p.name)}</label>`).join("")}
+    <div class="actions"><button class="btn o sm" type="button" data-act="group-settings" data-m="${esc(m.name)}">Save</button></div></div>`;
 }
 
 function computers() {
@@ -357,8 +394,9 @@ function settings() {
       <label for="sc-${n}">Copies of each of your things kept by friends</label><select id="sc-${n}">${[1, 2, 3, 4, 5].map(c => `<option ${c === s.copies ? "selected" : ""}>${c}</option>`).join("")}</select>
       <p class="muted">More copies survive more friends going away, but use more of their space.</p>
       <div class="actions"><button class="btn o sm" type="button" data-act="set-node" data-m="${esc(m.name)}" data-n="${n}">Save</button></div></div>`;
-    if (peers.length) h += `<div class="group"><b>Friends in your group</b>${peers.map(p => `<div class="row" style="padding:10px 0"><div><div class="nm">${esc(p.name)}</div><div class="st">${p.version ? "bb " + esc(p.version) : p.reachable ? "an old bb that can't update itself" : "can't be reached right now"}</div></div><div class="acts"><button class="btn o sm" type="button" data-act="remove-friend" data-m="${esc(m.name)}" data-f="${esc(p.name)}">Remove</button></div></div>`).join("")}
-      <p class="muted">Removing someone stops them keeping your copies and you keeping theirs. Only the person who started the group can remove people.</p></div>`;
+    if (peers.length) h += `<div class="group"><b>Friends in your group</b>${peers.map(p => `<div class="row" style="padding:10px 0"><div><div class="nm">${esc(p.name)}</div><div class="st">${p.version ? "bb " + esc(p.version) : p.reachable ? "an old bb that can't update itself" : "can't be reached right now"}</div></div><div class="acts">${!m.node.group || m.node.group.can_remove.includes(p.name) ? `<button class="btn o sm" type="button" data-act="remove-friend" data-m="${esc(m.name)}" data-f="${esc(p.name)}">Remove</button>` : ""}</div></div>`).join("")}
+      <p class="muted">Removing someone stops them keeping your copies and you keeping theirs. ${m.node.group && m.node.group.role !== "creator" ? (m.node.group.can_remove.length ? "You can remove people because " + esc(m.node.group.creator) + " appointed you; not " + esc(m.node.group.creator) + " or others they appointed." : "Only " + esc(inviters(m.node.group, true)) + " can remove people.") : "You can remove anyone."}</p></div>`;
+    h += groupSettings(m);
   });
   h += `<h2>Computer names</h2><div class="group"><p class="muted">The names this app uses. Nothing changes on the computers themselves.</p>${data.machines.map((m, n) => `<div class="row" style="padding:8px 0;gap:8px"><input type="text" id="rn-${n}" value="${esc(m.name)}" aria-label="Name for ${esc(m.name)}"><div class="acts"><button class="btn o sm" type="button" data-act="rename" data-m="${esc(m.name)}" data-n="${n}">Rename</button></div></div>`).join("")}</div>`;
   return h;
@@ -705,6 +743,11 @@ document.addEventListener("click", async (e) => {
       if (!(q > 0)) { toast("Type the space in GB, like 2 or 0.5.", true); return; }
       await run({ op: "settings", machine: m, quota_gb: q, copies: +$("#sc-" + n).value }, "Saving…"); return;
     }
+    case "leave-group": if (!armed(t, "Click again: friends delete your copies in 6 hours")) return; await run({ op: "leave-group", machine: m }, "Leaving the group…", (x) => x); return;
+    case "group-settings": {
+      const admins = [...document.querySelectorAll('input[id^="gp-a"]:checked')].map(x => x.value);
+      await run({ op: "group-settings", machine: m, arg: $("#gp-p").value, admins }, "Saving…", (x) => x); return;
+    }
     case "remove-friend": if (!armed(t, "Click again to remove " + t.dataset.f)) return; await run({ op: "remove-friend", machine: m, name: t.dataset.f }, "Removing…"); return;
     case "rename": await run({ op: "rename-machine", machine: m, name: $("#rn-" + t.dataset.n).value.trim() }, "Renaming…"); return;
     case "stop":
@@ -736,7 +779,8 @@ document.addEventListener("click", async (e) => {
 });
 function invited(text, title, note) { if (text) { untoast(); codeDlg(title, text, note); } }
 $("#mode").addEventListener("click", () => { const r = document.documentElement, m = r.getAttribute("data-mode") === "dark" ? "light" : "dark"; r.setAttribute("data-mode", m); try { localStorage.setItem("bb-mode", m); } catch (e) {} });
-load(); setInterval(() => { if (!busy && !dlg().open && document.visibilityState === "visible") load(); }, 30000);
+// Not while a button waits for its second click: redrawing would quietly reset it.
+load(); setInterval(() => { if (!busy && !dlg().open && document.visibilityState === "visible" && !document.querySelector("[data-armed]")) load(); }, 30000);
 </script>
 </body>
 </html>

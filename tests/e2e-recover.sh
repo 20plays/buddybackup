@@ -2,6 +2,8 @@
 # Signed member list, creator-only invites, removal, and the total-loss recovery flow:
 # everything of the owner is destroyed; the phrase + one friend rebuild it. Loopback only.
 set -euo pipefail
+# Never install or restart a real background service on the machine running the tests.
+export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d -t bb-rec.XXXXXX)"
@@ -45,7 +47,7 @@ for n in f1:47832 f2:47833; do
 done
 pass "two friends joined with the owner's invites"
 "$BB" --home "$F1" node invite > "$T/o" 2>&1 && fail "a non-creator made an invite"
-grep -q "only the group's creator" "$T/o" && pass "only the creator can invite"
+grep -q "ask owner for an invite" "$T/o" && pass "only the creator can invite (by default)"
 [ "$("$BB" --home "$F1" node members | wc -l)" = 3 ] && pass "friend sees all 3 members (list signed by the owner)"
 
 echo "== a stranger can't be slipped into the list"

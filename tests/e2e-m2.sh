@@ -2,6 +2,8 @@
 # M2 end-to-end: one agent and one controller (separate homes, separate node IDs) talking
 # over iroh on loopback. No internet needed (BB_LOCAL=1). Leaves nothing behind.
 set -euo pipefail
+# Never install or restart a real background service on the machine running the tests.
+export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-m2.XXXXXX)"
 AGENT_PID=""

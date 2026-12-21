@@ -78,10 +78,13 @@ pub enum PeerReq {
     List,
     /// The group's signed member list.
     Members,
-    /// The creator pushes a new signed list; others adopt it only if it verifies.
+    /// A member pushes the group as it holds it; others take what verifies.
     SetMembers {
         members: Vec<Member>,
         meta: crate::group::GroupMeta,
+        /// Who may invite, and signed invites, removals and leaves (missing before 0.4).
+        #[serde(default)]
+        extra: crate::group::Extra,
     },
 }
 
@@ -104,6 +107,8 @@ pub enum PeerResp {
     Group {
         members: Vec<Member>,
         meta: Option<crate::group::GroupMeta>,
+        #[serde(default)]
+        extra: crate::group::Extra,
     },
     Blob {
         sha256: String,
@@ -168,9 +173,16 @@ pub enum OwnerReq {
     Joined {
         code: String,
     },
-    /// Remove a friend from the group (creator only).
+    /// Remove a friend from the group (the creator, or someone they appointed).
     Remove {
         name: String,
+    },
+    /// Leave the group this node is in, and start a group of one.
+    Leave,
+    /// Creator only: who may invite (owner, appointed, everyone) and whom they appoint (names).
+    GroupSettings {
+        policy: String,
+        admins: Vec<String>,
     },
 }
 
@@ -194,6 +206,51 @@ pub struct NodeStatus {
     /// This node holds the group key and can decrypt for key-less agents.
     #[serde(default)]
     pub has_key: bool,
+    /// Who runs the group and what this node may do in it (missing before 0.4).
+    #[serde(default)]
+    pub group: Option<GroupView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupView {
+    /// The creator's name.
+    pub creator: String,
+    /// "creator", "appointed" or "member".
+    pub role: String,
+    /// owner, appointed or everyone.
+    pub policy: String,
+    /// Names of the people the creator appointed.
+    pub admins: Vec<String>,
+    pub can_invite: bool,
+    /// Names this node may remove.
+    pub can_remove: Vec<String>,
+}
+
+pub fn group_view(home: &Home) -> Option<GroupView> {
+    let st = crate::group::State::load(home)?;
+    let me = home.secret_key().ok()?.public().to_string();
+    let eff = st.effective();
+    let name = |id: &str| eff.iter().find(|m| m.id == id).map(|m| m.name.clone());
+    let admins = st.admins();
+    Some(GroupView {
+        creator: name(st.creator()).unwrap_or_else(|| "the creator".into()),
+        role: if me == st.creator() {
+            "creator"
+        } else if admins.contains(&me) {
+            "appointed"
+        } else {
+            "member"
+        }
+        .into(),
+        policy: st.policy().as_str().into(),
+        admins: admins.iter().filter_map(|a| name(a)).collect(),
+        can_invite: st.can_invite(&me),
+        can_remove: eff
+            .iter()
+            .filter(|m| st.can_remove(&me, &m.id))
+            .map(|m| m.name.clone())
+            .collect(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -936,6 +993,7 @@ impl Node {
             wanted_copies: cfg.copies,
             warnings,
             has_key: cfg.identity.is_some(),
+            group: group_view(&self.home),
         };
         *self.last.lock().unwrap() = Some((home::now(), status.clone()));
         Ok(status)
@@ -993,6 +1051,10 @@ impl Node {
         let Some((at, mut s)) = cached else {
             return self.sync().await;
         };
+        // Who is in the group, and what we may do in it, can change between syncs.
+        s.group = group_view(&self.home);
+        let names: Vec<String> = self.home.members().into_iter().map(|m| m.name).collect();
+        s.peers.retain(|p| names.contains(&p.name));
         if home::now().saturating_sub(at) > STATUS_FRESH_SECS
             && !self.syncing.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
@@ -1037,10 +1099,16 @@ impl Node {
             if let Ok(PeerResp::Group {
                 members,
                 meta: Some(meta),
+                extra,
             }) = self.call(&m, &PeerReq::Members, None, None).await
             {
-                let _ = crate::group::adopt(&self.home, members, meta);
+                let _ = crate::group::adopt(&self.home, members, meta, extra);
             }
+        }
+        // The creator signs what is in effect as the new base list, so friends on older
+        // versions (which only read that list) see invites, removals and leaves too.
+        if let Ok(Some(st)) = crate::group::fold(&self.home) {
+            push_members(self, &st, None).await;
         }
     }
 
@@ -1201,7 +1269,11 @@ pub async fn owner_local(
             | OwnerReq::Phrase
             | OwnerReq::PhraseDone
             | OwnerReq::Join { .. }
-            | OwnerReq::Remove { .. } => bail!("only your controller can do that, not an agent"),
+            | OwnerReq::Remove { .. }
+            | OwnerReq::Leave
+            | OwnerReq::GroupSettings { .. } => {
+                bail!("only your controller can do that, not an agent")
+            }
             OwnerReq::Put { item, .. }
             | OwnerReq::Get { item, .. }
             | OwnerReq::GetPlain { item, .. }
@@ -1296,6 +1368,8 @@ async fn owner_local_inner(
             },
         },
         OwnerReq::Remove { name } => OwnerResp::Ok { note: remove_member(node, &name).await? },
+        OwnerReq::Leave => OwnerResp::Ok { note: leave_group(node).await? },
+        OwnerReq::GroupSettings { policy, admins } => OwnerResp::Ok { note: group_settings(node, &policy, &admins).await? },
         OwnerReq::Sync => {
             let s = node.sync().await?;
             OwnerResp::Ok { note: format!("synced; {} warning(s)", s.warnings.len()) }
@@ -1516,13 +1590,30 @@ async fn handle_peer(
             version: Some(crate::version::current().to_string()),
         },
         PeerReq::Members => PeerResp::Group {
-            members: node.home.members(),
+            members: node.home.group_base(),
             meta: node.home.group_meta(),
+            extra: node.home.group_extra(),
         },
-        PeerReq::SetMembers { members, meta } => {
+        PeerReq::SetMembers {
+            members,
+            meta,
+            extra,
+        } => {
             let _g = node.lock.lock().await;
-            match crate::group::adopt(&node.home, members, meta) {
-                Ok(_) => PeerResp::Ok,
+            match crate::group::adopt(&node.home, members, meta, extra) {
+                Ok(changed) => {
+                    // On the creator's node, sign the change into the base list right away
+                    // (friends on older versions only read that), and pass it on.
+                    if changed {
+                        if let Ok(Some(st)) = crate::group::fold(&node.home) {
+                            let n = node.clone();
+                            tokio::spawn(async move {
+                                push_members(&n, &st, None).await;
+                            });
+                        }
+                    }
+                    PeerResp::Ok
+                }
                 Err(e) => PeerResp::Err(format!("{e:#}")),
             }
         }
@@ -1591,11 +1682,14 @@ struct JoinReq {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // one answer per join
 enum JoinResp {
     Ok {
         inviter: Member,
         members: Vec<Member>,
         meta: crate::group::GroupMeta,
+        #[serde(default)]
+        extra: crate::group::Extra,
     },
     Err(String),
 }
@@ -1626,8 +1720,7 @@ impl ProtocolHandler for JoinHandler {
 
 async fn join_redeem(node: &Node, peer: &str, req: JoinReq) -> Result<JoinResp> {
     let new_member;
-    let members;
-    let meta;
+    let st;
     {
         let _g = node.lock.lock().await;
         let mut inv = node.home.invites();
@@ -1641,84 +1734,177 @@ async fn join_redeem(node: &Node, peer: &str, req: JoinReq) -> Result<JoinResp> 
             name: req.name,
             addr: None,
         };
-        // Only the creator can add people, and the list it sends is signed.
-        let (m, g) = crate::group::change(&node.home, |v| {
-            if !v.iter().any(|x| x.id == peer) {
-                v.push(new_member.clone());
-            }
-            Ok(())
-        })?;
-        members = m;
-        meta = g;
+        // The creator signs a new base list; anyone else the group lets invite signs a record.
+        let me = node.me();
+        st = if node.home.group_meta().is_some_and(|m| m.creator == me) {
+            crate::group::change(&node.home, |v| {
+                if !v.iter().any(|x| x.id == peer) {
+                    v.push(new_member.clone());
+                }
+                Ok(())
+            })?
+        } else {
+            crate::group::add_by_invite(&node.home, peer, &new_member.name)?
+        };
     }
     eprintln!("`{}` joined the group", new_member.name);
-    push_members(node, &members, &meta, Some(peer)).await;
-    let inviter = members.iter().find(|m| m.id == node.me()).cloned().unwrap();
+    push_members(node, &st, Some(peer)).await;
+    let me = node.me();
+    let inviter = st
+        .effective()
+        .into_iter()
+        .find(|m| m.id == me)
+        .context("this node isn't in its own group")?;
     Ok(JoinResp::Ok {
         inviter,
-        members,
-        meta,
+        members: st.base,
+        meta: st.meta,
+        extra: st.extra,
     })
 }
 
-/// Tell every other member about a new signed list (best effort; they also pull it on sync).
-async fn push_members(
-    node: &Node,
-    members: &[Member],
-    meta: &crate::group::GroupMeta,
-    skip: Option<&str>,
-) {
+/// Tell every other member about the group as we now hold it (best effort; they also pull it
+/// on sync). Returns how many took it.
+async fn push_members(node: &Node, st: &crate::group::State, skip: Option<&str>) -> usize {
     let me = node.me();
-    for m in members
+    let mut ok = 0;
+    for m in node
+        .home
+        .members()
         .iter()
         .filter(|m| m.id != me && Some(m.id.as_str()) != skip)
     {
-        let _ = node
+        if let Ok(PeerResp::Ok) = node
             .call(
                 m,
                 &PeerReq::SetMembers {
-                    members: members.to_vec(),
-                    meta: meta.clone(),
+                    members: st.base.clone(),
+                    meta: st.meta.clone(),
+                    extra: st.extra.clone(),
                 },
                 None,
                 None,
             )
-            .await;
+            .await
+        {
+            ok += 1;
+        }
     }
+    ok
 }
 
-/// Creator only: drop a member. They are refused from the next request on.
+/// Drop a member (the creator, or someone they appointed). They are refused from the next
+/// request on.
 pub async fn remove_member(node: &Node, name: &str) -> Result<String> {
-    let me = node.me();
     let victim = node
         .home
         .members()
         .into_iter()
         .find(|m| m.name == name)
         .with_context(|| format!("no member called `{name}`"))?;
-    ensure!(
-        victim.id != me,
-        "you can't remove yourself from your own group"
-    );
-    let _g = node.lock.lock().await;
-    let (members, meta) = crate::group::change(&node.home, |v| {
-        v.retain(|m| m.id != victim.id);
-        Ok(())
-    })?;
-    push_members(node, &members, &meta, Some(&victim.id)).await;
+    let st = {
+        let _g = node.lock.lock().await;
+        crate::group::remove(&node.home, &victim.id)?
+    };
+    // The removed member hears it too, so their server stops counting on this group.
+    push_members(node, &st, None).await;
+    let _ = node
+        .call(
+            &victim,
+            &PeerReq::SetMembers {
+                members: st.base.clone(),
+                meta: st.meta.clone(),
+                extra: st.extra.clone(),
+            },
+            None,
+            None,
+        )
+        .await;
     Ok(format!(
         "Removed {name}. Others learn it now or on their next sync."
     ))
 }
 
+/// Leave the group: tell the others (at least one must hear it, and they pass it on), then
+/// start a group of one. Friends' copies of our backups, and ours of theirs, go after 6 hours.
+pub async fn leave_group(node: &Node) -> Result<String> {
+    let me = node.me();
+    let mine = node
+        .home
+        .members()
+        .into_iter()
+        .find(|m| m.id == me)
+        .map(|m| m.name)
+        .unwrap_or_else(|| "me".into());
+    let others = node.home.members().iter().filter(|m| m.id != me).count();
+    if others == 0 {
+        return Ok("You're the only one in your group; there's nothing to leave.".into());
+    }
+    let _g = node.lock.lock().await;
+    let (st, _) = crate::group::leave_record(&node.home)?;
+    let told = push_members(node, &st, None).await;
+    // At least one must hear it; they pass it on to the rest.
+    ensure!(
+        told > 0,
+        "couldn't reach anyone in the group to tell them; try again when a friend's server is online"
+    );
+    crate::group::first_list(&node.home, &mine)?;
+    Ok("You left the group. Your friends delete their copies of your backups after 6 hours, and you delete theirs. Invite friends or join another group to have copies kept again.".into())
+}
+
+/// Creator only: who may invite, and whom they appoint (by name).
+pub async fn group_settings(node: &Node, policy: &str, admins: &[String]) -> Result<String> {
+    let policy = crate::group::Policy::parse(policy)?;
+    let eff = node.home.members();
+    let ids = admins
+        .iter()
+        .map(|n| {
+            eff.iter()
+                .find(|m| &m.name == n)
+                .map(|m| m.id.clone())
+                .with_context(|| format!("no member called `{n}`"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let st = {
+        let _g = node.lock.lock().await;
+        crate::group::set_charter(&node.home, policy, ids)?
+    };
+    push_members(node, &st, None).await;
+    Ok(match policy {
+        crate::group::Policy::Owner => "Only you can invite people now.".into(),
+        crate::group::Policy::Appointed if admins.is_empty() => {
+            "Only you can invite people now (no one is appointed).".into()
+        }
+        crate::group::Policy::Appointed => format!(
+            "You and {} can invite people and remove members.",
+            admins.join(", ")
+        ),
+        crate::group::Policy::Everyone => format!(
+            "Everyone in the group can invite people now.{}",
+            if admins.is_empty() {
+                String::new()
+            } else {
+                format!(" {} can also remove members.", admins.join(", "))
+            }
+        ),
+    })
+}
+
 pub fn make_invite(home: &Home) -> Result<String> {
     home.node_cfg()?;
     let id = home.secret_key()?.public();
-    let meta = home.group_meta().context("this node has no group yet")?;
-    ensure!(
-        meta.creator == id.to_string(),
-        "only the group's creator can invite people; ask them for an invite"
-    );
+    let st = crate::group::State::load(home).context("this node has no group yet")?;
+    if !st.can_invite(&id.to_string()) {
+        let v = group_view(home);
+        let who = match st.policy() {
+            crate::group::Policy::Appointed if v.as_ref().is_some_and(|v| !v.admins.is_empty()) => {
+                let v = v.unwrap();
+                format!("{} or {}", v.creator, v.admins.join(", "))
+            }
+            _ => v.map_or("the group's creator".into(), |v| v.creator),
+        };
+        bail!("in this group only some people can invite; ask {who} for an invite");
+    }
     let token = home::random_token()?;
     let mut inv = home.invites();
     inv.push(home::Ticket {
@@ -1743,6 +1929,11 @@ pub async fn join(
     inviter_addr: Option<String>,
 ) -> Result<String> {
     home.node_cfg()?;
+    let me = home.secret_key()?.public().to_string();
+    ensure!(
+        home.members().iter().all(|m| m.id == me),
+        "you're already in a group with friends; leave it first (Friends, then More)"
+    );
     let body = invite
         .trim()
         .strip_prefix(INVITE_PREFIX)
@@ -1784,31 +1975,28 @@ pub async fn join(
             mut inviter,
             members,
             meta,
+            extra,
         } => {
-            // The invite came from the creator; their key signs the list, and we pin it.
+            // We pin the creator the inviter names; the base list must be signed by them, and
+            // the inviter must be someone that group lets invite (checked by its members too).
             ensure!(
-                meta.creator == id.to_string(),
-                "the invite wasn't from the group's creator; refusing"
+                inviter.id == id.to_string(),
+                "the invite's answer came from someone else; refusing"
             );
-            crate::group::verify(&meta, &members)?;
+            let creator = meta.creator.clone();
+            let st = crate::group::adopt_fresh(home, members, meta, extra, &creator)?;
+            let eff = st.effective();
+            ensure!(
+                eff.iter().any(|m| m.id == inviter.id),
+                "the person who invited you isn't in that group; refusing"
+            );
             inviter.addr = inviter_addr;
-            let me = home.secret_key()?.public().to_string();
-            ensure!(
-                members.iter().any(|m| m.id == me),
-                "the creator's list doesn't include this node"
-            );
-            let v: Vec<Member> = members
-                .into_iter()
-                .map(|mut m| {
-                    if m.id == inviter.id {
-                        m.addr = inviter.addr.clone();
-                    }
-                    m
-                })
-                .collect();
+            let mut v = home.members();
+            if let Some(m) = v.iter_mut().find(|m| m.id == inviter.id) {
+                m.addr = inviter.addr.clone();
+            }
             let n = v.len();
             home.save_members(&v)?;
-            home.save_group_meta(&meta)?;
             Ok(format!("Joined {}'s group ({n} members).", inviter.name))
         }
     }
@@ -1890,12 +2078,12 @@ pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> 
     let node = Node::new(Arc::new(Home(home.0.clone())), ep.clone());
     let r = async {
         let f = Member { id: friend.to_string(), name: "friend".into(), addr: friend_addr.clone() };
-        let (members, meta) = match node.call(&f, &PeerReq::Members, None, None).await {
-            Ok(PeerResp::Group { members, meta: Some(meta) }) => (members, meta),
+        let (members, meta, extra) = match node.call(&f, &PeerReq::Members, None, None).await {
+            Ok(PeerResp::Group { members, meta: Some(meta), extra }) => (members, meta, extra),
             Ok(_) => bail!("that friend sent no member list"),
             Err(e) => bail!("couldn't reach the friend: {e:#}. They must be online and know this node's ID (is the phrase right?)"),
         };
-        crate::group::adopt_recovered(home, members, meta, &creator.to_string())?;
+        crate::group::adopt_recovered(home, members, meta, extra, &creator.to_string())?;
         // Keep the friend's direct address for LANs.
         let mut v = home.members();
         if let Some(m) = v.iter_mut().find(|m| m.id == f.id) {

@@ -320,8 +320,19 @@ enum NodeCmd {
         #[arg(long)]
         addr: Option<String>,
     },
-    /// Remove a member from the group (creator only).
+    /// Remove a member from the group (the creator, or someone they appointed).
     Remove { name: String },
+    /// Leave the group and start a group of one. Friends delete your copies after 6 hours.
+    Leave,
+    /// Creator only: who may invite people (owner, appointed, everyone), and whom to appoint.
+    /// Appointed people may also remove members.
+    Group {
+        #[arg(long)]
+        invite: Option<String>,
+        /// A member's name; repeat for more. Replaces who is appointed (left out: no change).
+        #[arg(long)]
+        appoint: Vec<String>,
+    },
     /// Give this node the group identity so it can decrypt for agents that hold no key.
     Key { identity: PathBuf },
     /// A ticket a friend can use to rebuild after a total loss (made on a friend's node).
@@ -1042,16 +1053,49 @@ fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
                 rt()?.block_on(node::join(&home, &invite, &name, addr))?
             );
         }
-        NodeCmd::Remove { name } => {
-            let msg = rt()?.block_on(async {
-                let ep = net::endpoint(&home, vec![]).await?;
-                let n = node::Node::new(std::sync::Arc::new(Home(home.0.clone())), ep.clone());
-                let r = node::remove_member(&n, &name).await;
-                ep.close().await;
-                r
-            })?;
-            println!("{msg}");
-        }
+        NodeCmd::Remove { name } => println!(
+            "{}",
+            with_node(
+                &home,
+                |n| async move { node::remove_member(&n, &name).await }
+            )?
+        ),
+        NodeCmd::Leave => println!(
+            "{}",
+            with_node(&home, |n| async move { node::leave_group(&n).await })?
+        ),
+        NodeCmd::Group { invite, appoint } => match invite {
+            None => {
+                let v = node::group_view(&home).context("this node isn't in a group")?;
+                println!(
+                    "creator: {}\nyou: {}\nwho may invite: {}\nappointed: {}",
+                    v.creator,
+                    v.role,
+                    v.policy,
+                    if v.admins.is_empty() {
+                        "nobody".into()
+                    } else {
+                        v.admins.join(", ")
+                    }
+                );
+            }
+            Some(p) => {
+                // Without --appoint, keep whoever is appointed now.
+                let appoint = if appoint.is_empty() {
+                    node::group_view(&home)
+                        .map(|v| v.admins)
+                        .unwrap_or_default()
+                } else {
+                    appoint
+                };
+                println!(
+                    "{}",
+                    with_node(&home, |n| async move {
+                        node::group_settings(&n, &p, &appoint).await
+                    })?
+                )
+            }
+        },
         NodeCmd::Key { identity } => {
             ops::load_identity(&identity)?; // must be a valid identity file
             let p = std::fs::canonicalize(&identity)?;
@@ -1600,4 +1644,19 @@ enum ServiceCmd {
     Install,
     /// Stop starting it at login.
     Uninstall,
+}
+
+/// Run one group change from the command line with a short-lived endpoint.
+fn with_node<F, Fut>(home: &Home, f: F) -> Result<String>
+where
+    F: FnOnce(node::Node) -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    rt()?.block_on(async {
+        let ep = net::endpoint(home, vec![]).await?;
+        let n = node::Node::new(std::sync::Arc::new(Home(home.0.clone())), ep.clone());
+        let r = f(n).await;
+        ep.close().await;
+        r
+    })
 }

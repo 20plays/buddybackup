@@ -46,6 +46,12 @@ Computers on a version before 0.3 can't update themselves yet: click "Update all
 
 On the Settings page, paste an ntfy topic address (install the free ntfy app, subscribe to a topic name nobody would guess, use `https://ntfy.sh/<that name>`) or any address that accepts a posted message. You get one message when a backup keeps failing, is paused waiting for you, or a friend's server has been out of reach for a day, and one when it's fixed.
 
+### Friends and groups
+
+A group is a few friends whose servers keep encrypted copies of each other's backups (2 copies each by default; nobody can read what they hold). The person who starts a group decides who may invite others, on the Settings page: only them, them and people they choose, or everyone. People they choose can also remove members (not the creator, and not each other), so the group keeps going while the creator is away. Anyone except the creator can leave (Friends, then More); friends then delete their copies of your backups after 6 hours, and you delete theirs. To join another group, leave yours first.
+
+Everyone should be on 0.4 or later. A friend on an older version still takes part, and sees new members once the creator's server has signed them in (within seconds while it's online), but can't use an invite from someone other than the creator.
+
 ## What it does
 
 - Each backup is encrypted to your key before it leaves the machine, kept on your server, and copied to 2 friends once you've invited them.

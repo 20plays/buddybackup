@@ -390,6 +390,32 @@ impl Home {
         write_private(&self.p("group.json"), &serde_json::to_string_pretty(v)?)
     }
 
+    /// The member list exactly as the group's creator signed it (`members()` is the list in
+    /// effect, which also counts signed invites, removals and leaves). Before 0.4 the two
+    /// were one file.
+    pub fn group_base(&self) -> Vec<Member> {
+        read_json(&self.p("group.base.json")).unwrap_or_else(|| self.members())
+    }
+
+    pub fn save_group_base(&self, v: &[Member]) -> Result<()> {
+        write_private(
+            &self.p("group.base.json"),
+            &serde_json::to_string_pretty(v)?,
+        )
+    }
+
+    /// Who may invite, and the signed invites, removals and leaves beside the base list.
+    pub fn group_extra(&self) -> crate::group::Extra {
+        read_json(&self.p("group.extra.json")).unwrap_or_default()
+    }
+
+    pub fn save_group_extra(&self, e: &crate::group::Extra) -> Result<()> {
+        write_private(
+            &self.p("group.extra.json"),
+            &serde_json::to_string_pretty(e)?,
+        )
+    }
+
     pub fn group_meta(&self) -> Option<crate::group::GroupMeta> {
         read_json(&self.p("group.meta.json"))
     }

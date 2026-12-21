@@ -2,6 +2,8 @@
 # M4 end to end: new plugins, loose files with guardrails, container targets, scheduling,
 # health, and key-less restore through the node. Loopback only; leaves nothing behind.
 set -euo pipefail
+# Never install or restart a real background service on the machine running the tests.
+export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d -t bb-m4.XXXXXX)"

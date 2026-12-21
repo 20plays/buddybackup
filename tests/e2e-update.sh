@@ -2,6 +2,8 @@
 # Update management end to end: an agent and a node (separate homes, own copies of the
 # binary) are updated, refused, and rolled back from the controller. Loopback only.
 set -euo pipefail
+# Never install or restart a real background service on the machine running the tests.
+export BB_NO_SERVICE=1
 BB0="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-upd.XXXXXX)"
 PIDS=""

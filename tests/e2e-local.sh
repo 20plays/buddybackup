@@ -2,6 +2,8 @@
 # End-to-end test of the Vaultwarden plugin against a FAKE data folder in a temp dir.
 # Needs: sqlite3, a built `bb` (BB=path/to/bb, default: target/debug/bb). Leaves nothing behind.
 set -euo pipefail
+# Never install or restart a real background service on the machine running the tests.
+export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-e2e.XXXXXX)"; trap 'rm -rf "$T"' EXIT
 pass() { echo "  ok: $*"; }

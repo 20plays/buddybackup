@@ -101,6 +101,7 @@ Design intent:
 - [x] ~~**Replication:** each owner has a set of N peers (default 2). Placement is deterministic so a restoring owner can compute where data lives. Peers enforce a size quota per owner. Warn if fewer than N peers are reachable.~~
 - [x] ~~**Fetch / restore:** the owner asks peers for the current blob, verifies its hash, decrypts it, and the plugin's restore step applies it. Peers serve blobs only to the owner's node ID.~~
 - [x] ~~**Joining:** the group's creator runs `bb node invite`; the new friend runs `bb node join <invite>`. The new node is added to a shared peer list signed by the creator (members can't forge it); only the creator can invite or remove.~~
+- [x] ~~**Group permissions (0.4):** the creator chooses who may invite (`owner`, `appointed`, `everyone`) and whom to appoint, in a creator-signed charter. Invites by others, removals by appointed people, and leaves are separate signed records merged as a set; the list in effect is the creator's signed base list plus valid invites minus valid removals and leaves. The creator's node folds them into a new base list as they arrive (and co-signs removals so they survive later changes of who is appointed), so older versions, which read only the base list, keep up. The base list's signed bytes are unchanged (pinned by a unit test). Only a creator-signed base list brings back someone who was removed or left. The creator can't leave while others are in the group. Tested in `tests/e2e-group.sh`, and by hand with a 0.3.0 server in a group.~~
 
 ## Plugins
 
@@ -300,7 +301,7 @@ Decided:
 - [x] ~~**Quota and limits:** 2 GB total quota per owner per friend; 100 MB per-file sanity default that skips and asks.~~
 - [x] ~~**Pin scope:** one pin per item; remind about pins older than 30 days.~~
 - [x] ~~**1Password flow:** a watched export folder (1Password has no supported unattended dump).~~
-- [x] ~~**Invites:** only the group's creator can invite or remove members (so the member list can be signed by one key).~~
+- [x] ~~**Invites:** decided in 0.4: the creator chooses (only them, them and appointed people, or everyone); removal is the creator's and appointed people's. See Joining, above.~~
 
 Known limits (not bugs; decide if any matter to you):
 
