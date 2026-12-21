@@ -62,6 +62,7 @@ post '{"op":"onboarding","arg":"{\"always_on\":\"yes\"}"}' >/dev/null; get /api/
 S=$(date +%s%N); post '{"op":"invite","machine":"srv"}' | grep -q bbinv1 && pass "invite made in $(( ($(date +%s%N)-S)/1000000 )) ms" || fail "invite"
 post "{\"op\":\"add-item\",\"machine\":\"this computer\",\"name\":\"keepass\",\"plugin\":\"keepassxc\",\"path\":\"$PW\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "added from the UI" || fail "add keepass"
 post '{"op":"backup","machine":"this computer","item":"keepass"}' | grep -q "Backed up 2 files" && pass "backed up: database and key file" || fail "backup keepass"
+post '{"op":"contents","machine":"this computer","item":"keepass"}' | grep -q 'main.kdbx' && pass "the page can list what a backup holds, with sizes" || fail "contents"
 post '{"op":"restore","machine":"this computer","item":"keepass"}' | grep -q "only ever restored into a folder" && pass "restoring over the live file is refused" || fail "in-place keepass restore"
 post "{\"op\":\"restore\",\"machine\":\"this computer\",\"item\":\"keepass\",\"to\":\"$HOME/bb-restored/keepass\"}" | grep -q "Saved 2 files" && cmp -s "$PW/main.kdbx" "$HOME/bb-restored/keepass/main.kdbx" && pass "restored into a folder, identical to the original" || fail "keepass restore to folder"
 # the watcher: saving the database triggers a backup by itself

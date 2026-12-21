@@ -409,6 +409,28 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             Resp::Err(e) => anyhow::bail!("{e}"),
             _ => anyhow::bail!("unexpected answer"),
         },
+        // What the latest backup holds: "<bytes>\t<path>" per line, for the page to show as a tree.
+        "contents" => match net::ask(
+            home,
+            &need_m()?,
+            Req::Restore {
+                item: need_i()?,
+                kind: RestoreKind::List,
+                which: net::Which::Current,
+            },
+            long,
+        )
+        .await?
+        {
+            Resp::Restore(r) => r
+                .listing
+                .iter()
+                .map(|(p, n)| format!("{n}\t{p}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Resp::Err(e) => anyhow::bail!("{e}"),
+            _ => anyhow::bail!("unexpected answer"),
+        },
         "confirm-held" => match net::ask(
             home,
             &need_m()?,

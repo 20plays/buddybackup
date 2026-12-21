@@ -163,6 +163,8 @@ pub enum RestoreKind {
     Extract(PathBuf),
     /// Replace the live data (stop, move aside, place, start, health).
     InPlace,
+    /// Only list what the backup holds (paths and sizes).
+    List,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +176,9 @@ pub struct RestoreSummary {
     pub healthy: bool,
     pub aside: Option<PathBuf>,
     pub warnings: Vec<String>,
+    /// For `RestoreKind::List`: every file in the backup and its size.
+    #[serde(default)]
+    pub listing: Vec<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,10 +301,24 @@ fn restore_input(
     input: restore::Input<'_>,
     kind: RestoreKind,
 ) -> Result<RestoreSummary> {
+    if matches!(kind, RestoreKind::List) {
+        let listing = restore::list(input)?;
+        return Ok(RestoreSummary {
+            item: spec.name.clone(),
+            kind,
+            files: listing.len(),
+            sqlite_checked: 0,
+            healthy: false,
+            aside: None,
+            warnings: vec![],
+            listing,
+        });
+    }
     let mode = match &kind {
         RestoreKind::Verify => restore::Mode::VerifyOnly,
         RestoreKind::Extract(p) => restore::Mode::ExtractTo(p.clone()),
         RestoreKind::InPlace => restore::Mode::InPlace,
+        RestoreKind::List => unreachable!("handled above"),
     };
     if spec.plugin == "files" {
         let r = files::restore(input, mode)?;
@@ -311,6 +330,7 @@ fn restore_input(
             healthy: false,
             aside: r.aside,
             warnings: r.warnings,
+            listing: vec![],
         });
     }
     let manifest = spec.manifest()?;
@@ -329,6 +349,7 @@ fn restore_input(
         healthy: rep.health_checked,
         aside: rep.aside,
         warnings: rep.warnings,
+        listing: vec![],
     })
 }
 

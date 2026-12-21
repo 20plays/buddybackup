@@ -58,6 +58,14 @@ h2 { font-size:13px; font-weight:700; color:var(--muted); margin:38px 0 6px; }
 .row .acts { display:flex; gap:8px; flex-shrink:0; }
 .bar { height:5px; background:var(--panel2); margin:7px 0 3px; width:220px; max-width:100%; } .bar i { display:block; height:100%; background:var(--ink); } .bar.warn i { background:var(--red); }
 
+.tree { margin:12px 0; font-family:var(--mono); font-size:12.5px; max-height:50vh; overflow:auto; border-top:1px solid var(--rule); }
+.tree .tr, .tree summary { display:flex; justify-content:space-between; gap:16px; padding:5px 0; border-bottom:1px solid var(--rule); }
+.tree details.tr { display:block; padding:0; border-bottom:0; }
+.tree summary { cursor:pointer; list-style:none; font-weight:700; }
+.tree summary::-webkit-details-marker { display:none; }
+.tree details { margin:0; }
+.tree .tk { padding-left:18px; }
+.tree .tn { overflow-wrap:anywhere; } .tree .ts { color:var(--muted); white-space:nowrap; }
 .tags { display:flex; gap:6px; margin:4px 0 2px; }
 .tag { font-family:var(--mono); font-size:11px; border:1px solid var(--rule); padding:1px 7px; color:var(--ink); }
 .steps { margin-top:26px; padding:0; border-top:2px solid var(--ink); }
@@ -413,7 +421,7 @@ function itemDlg(m, name, mode) {
     <div><span>Kept by friends</span><span>${n ? (n.holders.length ? esc(n.holders.join(", ")) : friendCount() ? "nobody yet" : "no friends yet") : "not using friends"}</span></div>
     <div><span>Restore last tested</span><span>${x.h.last_verified_age != null ? ago(x.h.last_verified_age) : "never"}</span></div>
     <div><span>Runs on</span><span>${esc(m)}</span></div></div>
-    <div class="actions"><button class="btn" type="button" data-act="backup" ${dataAttrs}>Back up now</button><button class="btn o" type="button" data-act="restore" ${dataAttrs}>Restore…</button></div>
+    <div class="actions"><button class="btn" type="button" data-act="backup" ${dataAttrs}>Back up now</button><button class="btn o" type="button" data-act="restore" ${dataAttrs}>Restore…</button><button class="btn o" type="button" data-act="contents" ${dataAttrs}>What's in it</button></div>
     <details><summary>More</summary>
       <div class="group"><b>Make sure a restore will work</b><p>Opens the latest backup and checks it, without touching anything.</p><button class="btn o sm" type="button" data-act="verify" ${dataAttrs}>Test a restore</button></div>
       ${x.it.plugin === "files" ? `<div class="group"><b>What's included</b><p>See what is backed up, what was skipped for being too big, and decide. A file you delete is gone from the backup after the next one; freeze a safety copy first if you might want it back.</p><button class="btn o sm" type="button" data-act="files-dlg" ${dataAttrs}>See files…</button></div>` : ""}
@@ -424,6 +432,30 @@ function itemDlg(m, name, mode) {
       ${n ? `<div class="group"><b>Freeze a safety copy</b><p>Do this before an upgrade or a risky change. It stays until you remove it, even while normal backups continue.</p>${n.pinned ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn o sm" type="button" data-act="pin-replace" ${dataAttrs}>Replace it with the latest backup</button><button class="btn o sm" type="button" data-act="unpin" ${dataAttrs}>Remove the safety copy</button></div>` : `<button class="btn o sm" type="button" data-act="pin" ${dataAttrs}>Freeze the latest backup</button>`}</div>` : ""}
       <div class="group"><b>Stop protecting this</b><p>${n ? "It stops backing up here, and friends delete their copies after 6 hours. You can undo until then." : "It stops backing up."}</p>${x.stopped || (n && n.pending_delete_secs != null) ? `<button class="btn o sm" type="button" data-act="undelete" ${dataAttrs}>Undo (keep it)</button>` : `<button class="btn o sm" type="button" data-act="stop" data-n="${n ? 1 : 0}" ${dataAttrs}>Stop protecting</button>`}</div>
     </details>`);
+}
+// The latest backup as a folder tree with sizes, biggest first.
+async function contentsDlg(m, name) {
+  open(`<h3>What's in ${esc(name)}</h3><p class="muted">Opening the latest backup to read its list of files. Nothing is changed.</p>`);
+  lastBtn = null; setBusy(true);
+  let r; try { r = await api("/api/do", { op: "contents", machine: m, item: name }); } catch (e) { setBusy(false); return open(`${closeBtn}<h3>What's in ${esc(name)}</h3><p class="red">${esc(plain(e.message))}</p>`); }
+  setBusy(false);
+  const root = { n: "", size: 0, kids: new Map(), files: 0 };
+  for (const line of r.text.split("\n").filter(Boolean)) {
+    const t = line.indexOf("\t"), size = +line.slice(0, t), parts = line.slice(t + 1).split("/").filter(Boolean);
+    let d = root; d.size += size; d.files++;
+    parts.forEach((p, i) => { if (!d.kids.has(p)) d.kids.set(p, { n: p, size: 0, kids: new Map(), files: 0, leaf: false }); d = d.kids.get(p); d.size += size; d.files++; if (i === parts.length - 1) d.leaf = true; });
+  }
+  const node = (d, depth) => {
+    let name = d.n, cur = d; // fold folders that only hold one folder
+    while (!cur.leaf && cur.kids.size === 1 && ![...cur.kids.values()][0].leaf) { cur = [...cur.kids.values()][0]; name += "/" + cur.n; }
+    const kids = [...cur.kids.values()].sort((a, b) => b.size - a.size);
+    if (cur.leaf && !kids.length) return `<div class="tr"><span class="tn">${esc(name)}</span><span class="ts">${mb(cur.size)}</span></div>`;
+    return `<details class="tr" ${depth < 1 ? "open" : ""}><summary><span class="tn">${esc(name)}/</span><span class="ts">${mb(cur.size)} · ${cur.files} file${cur.files === 1 ? "" : "s"}</span></summary><div class="tk">${kids.map(k => node(k, depth + 1)).join("")}</div></details>`;
+  };
+  const tops = [...root.kids.values()].sort((a, b) => b.size - a.size);
+  open(`${closeBtn}<h3>What's in ${esc(name)}</h3><p class="muted">${root.files} file${root.files === 1 ? "" : "s"}, ${mb(root.size)} before compression, in the latest backup.</p>
+    <div class="tree">${tops.length ? tops.map(k => node(k, 0)).join("") : "<p class='muted'>The backup is empty.</p>"}</div>
+    <div class="actions"><button class="btn o" type="button" data-act="item" data-m="${esc(m)}" data-i="${esc(name)}">Back</button></div>`);
 }
 async function filesDlg(m, name) {
   toast("Looking…", false, true);
@@ -552,6 +584,7 @@ document.addEventListener("click", async (e) => {
     case "pin-replace": if (!armed(t, "Click again: the old safety copy is lost")) return; await run({ op: "pin-replace", machine: m, item: i, node: nodeName() }, "Freezing…"); return;
     case "unpin": await run({ op: "unpin", machine: m, item: i, node: nodeName() }, "Removing…"); return;
     case "undelete": await run({ op: "undelete", machine: m, item: i, node: nodeName() }, "Undoing…"); return;
+    case "contents": contentsDlg(m, i); return;
     case "files-dlg": await filesDlg(m, i); return;
     case "files-do": {
       const arg = t.dataset.w === "limit" ? $("#f-l").value : t.dataset.arg;

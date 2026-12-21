@@ -66,11 +66,20 @@ impl Target {
     }
 
     pub fn run(&self, what: &str, cmd: &str) -> Result<()> {
-        let st = self
+        let out = self
             .shell(cmd)
-            .status()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
             .with_context(|| format!("running {what} command"))?;
-        anyhow::ensure!(st.success(), "{what} command failed ({st}): {cmd}");
+        // The program's own complaint is what the person needs; the long command is not.
+        anyhow::ensure!(
+            out.status.success(),
+            "{what} command failed ({}){}",
+            out.status,
+            tail_of(&out.stderr)
+        );
         Ok(())
     }
 
@@ -179,5 +188,21 @@ mod tests {
         );
         assert!(Target::parse("lxc:bad name").is_err());
         assert!(Target::parse("ssh:box").is_err());
+    }
+}
+
+/// The last few lines a failed command wrote to stderr, as ": <text>" (or nothing).
+pub fn tail_of(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(8)..];
+    if tail.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", tail.join(" / "))
     }
 }

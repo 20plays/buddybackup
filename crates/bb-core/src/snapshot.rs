@@ -141,16 +141,21 @@ pub fn create(
         let stage = scratch.path().join("dump");
         std::fs::create_dir_all(&stage)?;
         if target.is_host() {
-            let st = std::process::Command::new("sh")
+            let out = std::process::Command::new("sh")
                 .arg("-c")
                 .arg(&cmd)
                 .env("BB_STAGE", &stage)
                 .env("BB_DATA_DIR", &remote_dir)
-                .status()
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()
                 .context("running the dump command")?;
             anyhow::ensure!(
-                st.success(),
-                "the dump command failed ({st}); refusing to replace the last good backup"
+                out.status.success(),
+                "the dump command failed ({}){}; refusing to replace the last good backup",
+                out.status,
+                crate::exec::tail_of(&out.stderr)
             );
         } else {
             let rs = Target::scratch_name();

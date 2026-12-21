@@ -63,6 +63,12 @@ mk sideways 1024
 "$BB" backup "$T/forgejo.toml" --store "$T/s5g" --recipient "$PUB" >/dev/null 2>&1 && fail "bad repos_mode accepted" || pass "an unknown repos mode is refused"
 mk tips 1024; sed -i 's|PKNOREPOS|NOTAZIP|' "$T/forgejo.toml"
 "$BB" backup "$T/forgejo.toml" --store "$T/s2" --recipient "$PUB" >/dev/null 2>&1 && fail "bad dump accepted" || pass "a non-zip dump is refused"
+# The shipped dump command finds app.ini and the program itself, and says why when it can't.
+FB="$T/fakebin"; mkdir -p "$FB" "$T/fstage"; printf '[server]\nRUN_USER = nobody\n' > "$T/fapp.ini"
+printf '#!/bin/sh\n[ -f "$FAKE_FAIL" ] && { echo "Failed to load config: permission denied" >&2; exit 1; }\nprintf PKdump\n' > "$FB/forgejo"; chmod +x "$FB/forgejo"
+DUMP="$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['source']['dump'])" "$ROOT/plugins/forgejo.toml")"
+BB_APP_INI="$T/fapp.ini" PATH="$FB:$PATH" BB_STAGE="$T/fstage" sh -c "$DUMP" && [ "$(cat "$T/fstage/forgejo-dump.zip")" = PKdump ] && pass "forgejo dump finds its settings file and program" || fail "forgejo dump discovery"
+touch "$T/ffail"; E="$(FAKE_FAIL="$T/ffail" BB_APP_INI="$T/fapp.ini" PATH="$FB:$PATH" BB_STAGE="$T/fstage" sh -c "$DUMP" 2>&1)" && fail "failed dump reported success" || { echo "$E" | grep -q "permission denied" && pass "a failing dump shows the program's own error" || fail "no stderr: $E"; }
 for n in forgejo gitea 1password; do :; done
 "$BB" plugins > "$T/o"; grep -q gitea "$T/o" && grep -q onepassword "$T/o" && pass "gitea and onepassword are built in"
 

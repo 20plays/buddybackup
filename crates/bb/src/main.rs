@@ -480,6 +480,7 @@ fn print_restore(r: &ops::RestoreSummary) {
         RestoreKind::Verify => "Verified",
         RestoreKind::Extract(_) => "Extracted",
         RestoreKind::InPlace => "Restored",
+        RestoreKind::List => "Listed",
     };
     println!(
         "{label} `{}`: {} files, {} databases passed integrity check{}.",

@@ -249,6 +249,38 @@ pub fn unpack(input: Input<'_>, staging: &Path) -> Result<SnapshotMeta> {
     }
 }
 
+/// What a backup holds: every file's path and size, read straight from the archive
+/// (nothing is written to disk).
+pub fn list(input: Input<'_>) -> Result<Vec<(String, u64)>> {
+    fn go<R: Read>(r: R) -> Result<Vec<(String, u64)>> {
+        let z = zstd::Decoder::new(r)?;
+        let mut ar = tar::Archive::new(z);
+        let mut out = vec![];
+        for ent in ar.entries()? {
+            let ent = ent.context("reading snapshot (corrupt or truncated?)")?;
+            if !ent.header().entry_type().is_file() {
+                continue;
+            }
+            let path = ent.path()?.to_string_lossy().into_owned();
+            if path != META_NAME {
+                out.push((path, ent.header().size()?));
+            }
+        }
+        Ok(out)
+    }
+    match input {
+        Input::Encrypted(blob, identity) => {
+            let f = File::open(blob).with_context(|| format!("opening {}", blob.display()))?;
+            let dec =
+                age::Decryptor::new(f).map_err(|e| anyhow!("not a valid backup file: {e}"))?;
+            go(dec
+                .decrypt(std::iter::once(identity as &dyn age::Identity))
+                .map_err(|e| anyhow!("cannot decrypt this backup with the given identity: {e}"))?)
+        }
+        Input::Plain(p) => go(File::open(p).with_context(|| format!("opening {}", p.display()))?),
+    }
+}
+
 fn unpack_stream<R: Read>(r: R, staging: &Path) -> Result<SnapshotMeta> {
     let z = zstd::Decoder::new(r)?;
     let mut ar = tar::Archive::new(z);
