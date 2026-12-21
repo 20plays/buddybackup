@@ -15,6 +15,18 @@ pub struct Config {
     pub roles: Vec<String>,
     pub agent: Option<AgentCfg>,
     pub node: Option<NodeCfg>,
+    /// Install new signed releases by itself (on unless turned off).
+    #[serde(default)]
+    pub auto_update: Option<bool>,
+    /// Where to send alerts: an ntfy topic URL, or any URL that accepts a POSTed message.
+    #[serde(default)]
+    pub alert_url: Option<String>,
+}
+
+impl Config {
+    pub fn auto_update_on(&self) -> bool {
+        self.auto_update != Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

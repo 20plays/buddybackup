@@ -23,6 +23,47 @@ pub struct Run {
     pub watch_fp: Option<String>,
     pub watch_changed_at: u64,
     pub backed_fp: Option<String>,
+    /// An alert went out that this item is failing (so the next one says it's fixed, once).
+    #[serde(default)]
+    pub alerted: bool,
+}
+
+/// What, if anything, to tell the owner after a backup: (title, message, urgent).
+pub fn alert_for(
+    item: &str,
+    machine: &str,
+    before: &Run,
+    after: &Run,
+) -> Option<(String, String, bool)> {
+    if after.fails >= 2 && !after.alerted {
+        return Some((
+            format!("Backup of {item} is failing"),
+            format!(
+                "{item} on {machine} has failed {} times in a row: {}",
+                after.fails,
+                after.last_err.clone().unwrap_or_default()
+            ),
+            true,
+        ));
+    }
+    if after.fails == 0 && before.alerted {
+        return Some((
+            format!("{item} is backing up again"),
+            format!("{item} on {machine} backed up fine again."),
+            false,
+        ));
+    }
+    if after.held.is_some() && before.held.is_none() {
+        return Some((
+            format!("{item} is paused"),
+            format!(
+                "{item} on {machine} is waiting for you: {}. Open Buddybackup to let it go ahead.",
+                after.held.clone().unwrap_or_default()
+            ),
+            true,
+        ));
+    }
+    None
 }
 
 fn path(home: &Home) -> std::path::PathBuf {
@@ -55,7 +96,9 @@ pub const UNWATCHABLE_EVERY: u64 = 3600;
 
 pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>) {
     let now = home::now();
+    let mut alert = None;
     update(home, item, |run| {
+        let before = run.clone();
         run.last_try = Some(now);
         match r {
             Ok(s) => {
@@ -75,7 +118,16 @@ pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>)
                 run.last_err = Some(format!("{e:#}"));
             }
         }
+        alert = alert_for(item, &crate::alerts::machine(), &before, run);
+        if run.fails >= 2 {
+            run.alerted = true;
+        } else if run.fails == 0 {
+            run.alerted = false;
+        }
     });
+    if let Some((title, body, urgent)) = alert {
+        crate::alerts::notify(home, &title, &body, urgent);
+    }
 }
 
 pub fn record_verify(home: &Home, item: &str) {
@@ -238,6 +290,57 @@ mod tests {
             ..Default::default()
         };
         assert!(!due_(&it(Some(60)), &h, 99999));
+    }
+    #[test]
+    fn alerts_once_when_it_starts_failing_and_once_when_fixed() {
+        let ok = Run::default();
+        let f1 = Run {
+            fails: 1,
+            ..Default::default()
+        };
+        let f2 = Run {
+            fails: 2,
+            last_err: Some("disk full".into()),
+            ..Default::default()
+        };
+        assert!(
+            alert_for("vw", "srv", &ok, &f1).is_none(),
+            "one failure can be a blip"
+        );
+        let (t, b, urgent) = alert_for("vw", "srv", &f1, &f2).unwrap();
+        assert!(t.contains("failing") && b.contains("disk full") && urgent);
+        let f3 = Run {
+            fails: 3,
+            alerted: true,
+            ..Default::default()
+        };
+        assert!(
+            alert_for(
+                "vw",
+                "srv",
+                &f3,
+                &Run {
+                    fails: 4,
+                    alerted: true,
+                    ..Default::default()
+                }
+            )
+            .is_none(),
+            "not on every retry"
+        );
+        assert!(alert_for("vw", "srv", &f3, &ok)
+            .unwrap()
+            .0
+            .contains("again"));
+        let held = Run {
+            held: Some("grew 20x".into()),
+            ..Default::default()
+        };
+        assert!(alert_for("set", "pc", &ok, &held)
+            .unwrap()
+            .1
+            .contains("grew 20x"));
+        assert!(alert_for("set", "pc", &held, &held).is_none());
     }
     #[test]
     fn watch_waits_for_quiet() {

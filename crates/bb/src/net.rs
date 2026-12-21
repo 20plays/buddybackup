@@ -49,11 +49,14 @@ pub enum Req {
     },
     /// Start protecting something new (takes effect at once; no restart).
     AddItem(NewItem),
-    /// Change an item's schedule (`every_secs: Some(None)` = only when asked) or file watching.
+    /// Change an item: its schedule (`every_secs: Some(None)` = only when asked), file watching,
+    /// and (from 0.3) where its data is and, for file sets, what is in them. Only fields given change.
     Edit {
         item: String,
         every_secs: Option<Option<u64>>,
         watch: Option<bool>,
+        #[serde(default)]
+        change: ItemChange,
     },
     /// Stop backing an item up from this agent (its copies on friends are deleted separately).
     /// When backups go to a node, the item stays listed (not backed up) through the 6-hour
@@ -86,6 +89,41 @@ pub struct NewItem {
     /// stop and start the container instead of a systemd service.
     #[serde(default)]
     pub docker: Option<String>,
+}
+
+/// The rest of what can be changed about an item after it was added.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ItemChange {
+    /// Its data folder (`Some(None)` = the plugin's default).
+    #[serde(default)]
+    pub data_dir: Option<Option<std::path::PathBuf>>,
+    /// `host`, `lxc:<name>` or `docker:<name>` (`Some(None)` = this machine).
+    #[serde(default)]
+    pub target: Option<Option<String>>,
+    /// Git servers: `tips` or `full`.
+    #[serde(default)]
+    pub repos: Option<String>,
+    /// File sets: what to back up, what to leave out, the per-file limit (MB), priority.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub exclude: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_file_mb: Option<Option<u64>>,
+    #[serde(default)]
+    pub priority: Option<u8>,
+}
+
+impl ItemChange {
+    pub fn is_empty(&self) -> bool {
+        self.data_dir.is_none()
+            && self.target.is_none()
+            && self.repos.is_none()
+            && self.paths.is_none()
+            && self.exclude.is_none()
+            && self.max_file_mb.is_none()
+            && self.priority.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -127,6 +165,9 @@ pub struct ItemStatus {
     pub every_secs: Option<u64>,
     #[serde(default)]
     pub watch: bool,
+    /// How it is set up (folder, container, file-set paths ...), so the page can show and edit it.
+    #[serde(default)]
+    pub cfg: Option<home::ItemCfg>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -321,6 +362,11 @@ pub async fn run(home: Home) -> Result<()> {
             .accept(node::JOIN_ALPN, node::JoinHandler(n.clone()));
         local_node = Some(n);
     }
+    // Automatic updates wait for these to be free before restarting.
+    let mut busy: Vec<crate::update::Busy> = vec![];
+    if let Some(n) = &local_node {
+        busy.push(n.lock.clone());
+    }
     if agent {
         let ctl = Ctl {
             home: home.clone(),
@@ -328,9 +374,13 @@ pub async fn run(home: Home) -> Result<()> {
             node: local_node,
             busy: Arc::new(tokio::sync::Mutex::new(())),
         };
+        // The agent's lock first: a backup holds it and then waits for the node's (the put syncs),
+        // so taking them in any other order could leave both waiting for ever.
+        busy.insert(0, ctl.busy.clone());
         spawn_scheduler(ctl.clone());
         rb = rb.accept(CTL_ALPN, ctl);
     }
+    crate::update::spawn_auto(home.clone(), ep.id().to_string(), busy);
     let router = rb.spawn();
     println!(
         "running roles: {}. node id: {}",
@@ -477,11 +527,14 @@ impl Ctl {
                 item,
                 every_secs,
                 watch,
+                change,
             } => {
                 let home = self.home.clone();
                 Ok(Resp::Text(
-                    tokio::task::spawn_blocking(move || edit_item(&home, &item, every_secs, watch))
-                        .await??,
+                    tokio::task::spawn_blocking(move || {
+                        edit_item(&home, &item, every_secs, watch, change)
+                    })
+                    .await??,
                 ))
             }
             Req::Remove { item } => {
@@ -538,6 +591,7 @@ impl Ctl {
                         watchable: w,
                         every_secs: i.every_secs,
                         watch: i.watch,
+                        cfg: Some(i.clone()),
                     })
                     .collect::<Vec<_>>()
             })
@@ -825,7 +879,31 @@ fn edit_item(
     item: &str,
     every: Option<Option<u64>>,
     watch: Option<bool>,
+    ch: ItemChange,
 ) -> Result<String> {
+    let clean = |v: &[String]| -> Vec<String> {
+        v.iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    if let Some(Some(t)) = &ch.target {
+        bb_core::exec::Target::parse(t)?;
+    }
+    crate::check_repos_mode(ch.repos.as_deref())?;
+    if let Some(Some(d)) = &ch.data_dir {
+        ensure!(
+            d.is_absolute(),
+            "the folder must be a full path, like /var/lib/app"
+        );
+    }
+    if let Some(p) = &ch.paths {
+        ensure!(!clean(p).is_empty(), "a file set needs at least one path");
+    }
+    if let Some(Some(m)) = ch.max_file_mb {
+        ensure!(m >= 1, "the per-file limit must be at least 1 MB");
+    }
+    let schedule_only = ch.is_empty();
     home.edit_config(|cfg| {
         let a = cfg.agent.as_mut().context("this machine runs no agent")?;
         let it = a
@@ -839,9 +917,48 @@ fn edit_item(
         if let Some(w) = watch {
             it.watch = w;
         }
+        let is_files = it.plugin == "files";
+        if ch.paths.is_some()
+            || ch.exclude.is_some()
+            || ch.max_file_mb.is_some()
+            || ch.priority.is_some()
+        {
+            ensure!(is_files, "`{item}` isn't a file set");
+            let f = it.files.get_or_insert_with(Default::default);
+            if let Some(p) = &ch.paths {
+                f.paths = clean(p);
+            }
+            if let Some(x) = &ch.exclude {
+                f.exclude = clean(x);
+            }
+            if let Some(m) = ch.max_file_mb {
+                f.max_file_mb = m;
+            }
+            if let Some(p) = ch.priority {
+                f.priority = p;
+            }
+        }
+        if ch.data_dir.is_some() || ch.target.is_some() || ch.repos.is_some() {
+            ensure!(!is_files, "a file set has paths, not a data folder");
+        }
+        if let Some(d) = &ch.data_dir {
+            it.data_dir = d.clone();
+        }
+        if let Some(t) = &ch.target {
+            it.target = t
+                .clone()
+                .filter(|t| t.trim() != "host" && !t.trim().is_empty());
+        }
+        if let Some(r) = &ch.repos {
+            it.repos_mode = Some(r.clone());
+        }
         Ok(())
     })?;
-    Ok(format!("Saved the schedule for `{item}`."))
+    Ok(if schedule_only {
+        format!("Saved the schedule for `{item}`.")
+    } else {
+        format!("Saved the changes to `{item}`. The next backup uses them.")
+    })
 }
 
 fn remove_item(home: &Home, item: &str) -> Result<String> {
@@ -1067,6 +1184,7 @@ fn node_item_status(i: &home::ItemCfg, st: &NodeStatus, home: &Home) -> ItemStat
         watchable: i.spec(home).watchable(),
         every_secs: i.every_secs,
         watch: i.watch,
+        cfg: Some(i.clone()),
     }
 }
 

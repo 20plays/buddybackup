@@ -39,8 +39,24 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/bb bb-${{ matrix.arch }}-linux
           sha256sum bb-${{ matrix.arch }}-linux > bb-${{ matrix.arch }}-linux.sha256
-      - uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          files: |
+          name: bb-${{ matrix.arch }}
+          path: |
             bb-${{ matrix.arch }}-linux
             bb-${{ matrix.arch }}-linux.sha256
+  # One job makes the release, as a DRAFT: machines never see it until it is signed on the
+  # maintainer's own computer and published (scripts/sign-release.sh). The key is never here.
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            bb-*-linux
+            bb-*-linux.sha256

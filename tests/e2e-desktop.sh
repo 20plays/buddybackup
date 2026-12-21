@@ -90,6 +90,47 @@ post '{"op":"undelete","machine":"this computer","item":"saves","node":"srv"}' |
 get /api/overview | python3 -c "import json,sys; d=json.load(sys.stdin); m=[x for x in d['machines'] if x['name']=='this computer'][0]; it={i['name']:i for i in m['agent']['Status']['items']}; s=it['saves']; assert not s['stopped'] and s['node']['pending_delete_secs'] is None, s" && pass "...and the countdown is gone" || fail "undo state"
 get /api/overview | python3 -c "import json,sys; d=json.load(sys.stdin); n=[x for x in d['machines'] if x.get('node')][0]['node']; names=[i['name'] for i in n['items']]; assert not any(x.startswith('__bb') for x in names), names" && pass "bb's own name list isn't shown as a backup" || fail "names item shown"
 post '{"op":"join","machine":"srv","ticket":"not-an-invite","name":"x"}' | grep -q error && pass "a bad invite is a clear error, not a crash" || fail "join error"
+echo "== Settings: updates, alerts, the server, item setup, names"
+get /api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); s={m["name"]: m["info"]["settings"] for m in d["machines"]}; assert all(v["auto_update"] for v in s.values()), s; assert s["srv"]["quota_bytes"] == 2000000000 and s["srv"]["copies"] == 2, s; assert s["this computer"]["quota_bytes"] is None' && pass "every computer reports its settings (auto-update on by default)" || fail "settings in overview"
+post '{"op":"settings-all","auto_update":false}' | grep -q "this computer: automatic updates paused" && get /api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); assert not any(m["info"]["settings"]["auto_update"] for m in d["machines"])' && pass "automatic updates paused on every computer at once" || fail "pause all"
+post '{"op":"settings-all","auto_update":true}' >/dev/null
+post '{"op":"settings","machine":"srv","quota_gb":5,"copies":3}' | grep -q "5.0 GB" && grep -q "quota_bytes = 5000000000" "$SH/config.toml" && grep -q "copies = 3" "$SH/config.toml" && pass "friend space and copies changed on the server" || fail "node settings"
+post '{"op":"settings","machine":"srv","copies":0}' | grep -q "between 1 and 10" && pass "nonsense settings are refused" || fail "bad copies accepted"
+post '{"op":"settings","machine":"this computer","quota_gb":5}' | grep -q "only a server" && pass "a desktop has no friend space to set" || fail "desktop quota"
+# a tiny alert receiver
+python3 -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("content-length", 0)); b = self.rfile.read(n).decode()
+        open(sys.argv[1], "a").write(self.headers.get("Title", "") + " | " + b + "\n"); self.send_response(200); self.end_headers()
+    def log_message(self, *a): pass
+http.server.HTTPServer(("127.0.0.1", 47873), H).serve_forever()' "$T/alerts.txt" & PIDS="$PIDS $!"
+sleep 0.5
+post '{"op":"settings-all","alert_url":"ftp://nope"}' | grep -q "not changed" && pass "a bad alert address is refused" || fail "bad alert url"
+post '{"op":"test-alert","alert_url":"http://127.0.0.1:47873/t"}' | grep -q Sent && grep -q "Buddybackup test alert | If you can read this" "$T/alerts.txt" && pass "a test alert arrives" || fail "test alert"
+post '{"op":"settings-all","alert_url":"http://127.0.0.1:47873/t"}' | grep -q "alerts address saved" || fail "save alert url"
+post "{\"op\":\"edit-item\",\"machine\":\"this computer\",\"item\":\"keepass\",\"path\":\"$T/gone\"}" | grep -q "Saved the changes" && grep -q "data_dir = \"$T/gone\"" "$H/config.toml" && pass "an item's folder can be changed after it was added" || fail "edit folder"
+post '{"op":"backup","machine":"this computer","item":"keepass"}' >/dev/null; post '{"op":"backup","machine":"this computer","item":"keepass"}' >/dev/null
+for i in $(seq 1 20); do grep -q "Backup of keepass is failing" "$T/alerts.txt" 2>/dev/null && break; sleep 0.25; done
+grep -q "Backup of keepass is failing" "$T/alerts.txt" && [ "$(grep -c 'is failing' "$T/alerts.txt")" = 1 ] && pass "two failures in a row send one alert" || { cat "$T/alerts.txt"; fail "no failing alert"; }
+post '{"op":"backup","machine":"this computer","item":"keepass"}' >/dev/null; sleep 0.5; [ "$(grep -c 'is failing' "$T/alerts.txt")" = 1 ] && pass "...and not one more on every retry" || fail "alert repeated"
+post "{\"op\":\"edit-item\",\"machine\":\"this computer\",\"item\":\"keepass\",\"path\":\"$PW\"}" >/dev/null
+post '{"op":"backup","machine":"this computer","item":"keepass"}' | grep -qi "backed up\|nothing changed" || fail "keepass back"
+for i in $(seq 1 20); do grep -q "keepass is backing up again" "$T/alerts.txt" 2>/dev/null && break; sleep 0.25; done
+grep -q "keepass is backing up again" "$T/alerts.txt" && pass "once fixed, one all-clear" || { cat "$T/alerts.txt"; fail "no all-clear"; }
+post "{\"op\":\"edit-item\",\"machine\":\"this computer\",\"item\":\"saves\",\"paths\":[\"$HOME/saves\",\"$HOME/notes\"],\"exclude\":[\"**/*.tmp\"],\"max_mb\":\"7\",\"priority\":5}" | grep -q "Saved the changes" && python3 - "$H/config.toml" <<'PY' && pass "a file set's paths, exclusions, size limit and priority can be changed" || fail "edit file set"
+import sys, tomllib
+c = tomllib.load(open(sys.argv[1], "rb"))
+f = [i for i in c["agent"]["item"] if i["name"] == "saves"][0]["files"]
+assert f["paths"][1].endswith("/notes") and f["exclude"] == ["**/*.tmp"] and f["max_file_mb"] == 7 and f["priority"] == 5, f
+PY
+post '{"op":"edit-item","machine":"this computer","item":"saves","path":"/x"}' | grep -q "has paths, not a data folder" && pass "a file set can't be given a data folder" || fail "files + folder"
+post '{"op":"edit-item","machine":"this computer","item":"keepass","target":"ssh:box"}' | grep -q "unknown target kind" && pass "a wrong container name is refused" || fail "bad target"
+post '{"op":"rename-machine","machine":"srv","name":"attic"}' | grep -q "now called attic" && get /api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["onboarding"]["server"] == "attic" and any(m["name"] == "attic" and m.get("node") for m in d["machines"])' && pass "a computer can be renamed in the app (the server keeps working under its new name)" || fail "rename"
+post '{"op":"rename-machine","machine":"attic","name":"this computer"}' | grep -q "already called" && pass "two computers can't share a name" || fail "duplicate name"
+post '{"op":"rename-machine","machine":"attic","name":"srv"}' >/dev/null
+post '{"op":"remove-friend","machine":"srv","name":"nobody"}' | grep -q '"error"' && pass "removing someone who isn't in the group is a clear error" || fail "remove-friend"
 
 echo "== no terminal needed: an app-menu entry and \`bb open\`"
 DE="$HOME/.local/share/applications/buddybackup.desktop"

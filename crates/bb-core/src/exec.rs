@@ -175,22 +175,6 @@ pub fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn parses_targets() {
-        assert_eq!(Target::parse("").unwrap(), Target::Host);
-        assert_eq!(Target::parse("lxc:vw").unwrap(), Target::Lxc("vw".into()));
-        assert_eq!(
-            Target::parse("docker:forgejo-1").unwrap(),
-            Target::Docker("forgejo-1".into())
-        );
-        assert!(Target::parse("lxc:bad name").is_err());
-        assert!(Target::parse("ssh:box").is_err());
-    }
-}
-
 /// The last few lines a failed command wrote to stderr, as ": <text>" (or nothing).
 pub fn tail_of(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -204,5 +188,21 @@ pub fn tail_of(stderr: &[u8]) -> String {
         String::new()
     } else {
         format!(": {}", tail.join(" / "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn parses_targets() {
+        assert_eq!(Target::parse("").unwrap(), Target::Host);
+        assert_eq!(Target::parse("lxc:vw").unwrap(), Target::Lxc("vw".into()));
+        assert_eq!(
+            Target::parse("docker:forgejo-1").unwrap(),
+            Target::Docker("forgejo-1".into())
+        );
+        assert!(Target::parse("lxc:bad name").is_err());
+        assert!(Target::parse("ssh:box").is_err());
     }
 }

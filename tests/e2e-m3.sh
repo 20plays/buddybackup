@@ -53,6 +53,7 @@ KEY="$(ls "$T/O-store/own" | grep -E '^[0-9a-f]{32}$' | head -1)"
 n=0; for f in F1 F2 F3; do ls "$T"/$f-store/replicas/*/"$KEY"/current.json >/dev/null 2>&1 && n=$((n+1)); done
 [ "$n" = 2 ] && pass "exactly 2 friends hold the item (F3 quota never exceeded)" || fail "expected 2 friend copies, got $n"
 b C ctl status vault | tee "$T/o"; grep -q "friend copies 2/2" "$T/o" && pass "status shows 2/2 friend copies"
+b C ctl node-status node > "$T/o" 2>&1; V="$("$BB" selftest | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"; [ "$(grep -c "MB used, bb $V" "$T/o")" -ge 2 ] && pass "the node knows which bb version each friend runs" || { cat "$T/o"; fail "friend versions"; }
 grep -rq "bank" "$T"/F?-store "$T/O-store" 2>/dev/null && fail "plaintext found" || pass "nodes hold ciphertext only"
 
 # --- pin: survives the next backup --------------------------------------------------------

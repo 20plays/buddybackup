@@ -47,13 +47,16 @@ pub fn target() -> String {
     )
 }
 
+/// "v1.2.3" -> [1, 2, 3]. Unparseable parts count as 0.
+pub fn parse_parts(s: &str) -> Vec<u64> {
+    s.split('.')
+        .map(|x| x.trim_start_matches('v').parse().unwrap_or(0))
+        .collect()
+}
+
 /// Compare "1.2.3" style versions. Unparseable parts count as 0.
 pub fn cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let p = |s: &str| -> Vec<u64> {
-        s.split('.')
-            .map(|x| x.trim_start_matches('v').parse().unwrap_or(0))
-            .collect()
-    };
+    let p = parse_parts;
     let (mut x, mut y) = (p(a), p(b));
     let n = x.len().max(y.len());
     x.resize(n, 0);

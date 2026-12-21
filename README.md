@@ -38,7 +38,13 @@ It asks for the words, pulls your encrypted backups back from friends, lists you
 
 ### Updating
 
-The app's Computers page updates everything you own (desktop, server, containers) from the newest GitHub release, one machine at a time, and rolls back by itself if something goes wrong.
+Nothing to do: from 0.3 on, every computer (yours and your friends') installs new releases by itself, each at its own time within about 12 hours, and goes back to the old version by itself if the new one won't start. Only releases signed with buddybackup's release key are installed. You can pause it on the Settings page (or `bb settings --auto-update off` on a server). The Computers page's "Update all" updates everything you own right away.
+
+Computers on a version before 0.3 can't update themselves yet: click "Update all" once (each friend does the same in their own app).
+
+### Alerts
+
+On the Settings page, paste an ntfy topic address (install the free ntfy app, subscribe to a topic name nobody would guess, use `https://ntfy.sh/<that name>`) or any address that accepts a posted message. You get one message when a backup keeps failing, is paused waiting for you, or a friend's server has been out of reach for a day, and one when it's fixed.
 
 ## What it does
 
@@ -48,6 +54,13 @@ The app's Computers page updates everything you own (desktop, server, containers
 - Lose everything? Your 24 words plus a friend's recovery ticket bring it all back (see "Lost your server?").
 
 See [PLAN.md](PLAN.md) for the full design and status, and [docs/TESTING-M4.md](docs/TESTING-M4.md) for the real-machine test steps.
+
+## Releasing (maintainer)
+
+1. Push a tag: `git tag v0.3.0 && git push origin v0.3.0`. CI runs every test, builds the binaries and makes a **draft** release. Nobody sees a draft.
+2. On your own computer, where the signing key is (`~/.config/buddybackup-release/release.key`; back it up offline, never commit it): `scripts/sign-release.sh v0.3.0`. It checks the checksums, signs, uploads the signatures and publishes. Every machine then updates itself within about 12 hours.
+
+A release must keep working with the one before it, because machines run mixed versions for those hours (see "Compatibility rule" in PLAN.md). If the key is ever lost or exposed: make a new one with `bb release keygen --out <file>`, add its public key to `RELEASE_KEYS` in `crates/bb/src/release.rs` next to the old one, release, sign that release with the old key, and drop the old key a few releases later.
 
 ## Build
 

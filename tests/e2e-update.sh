@@ -114,6 +114,9 @@ ARCH="$(uname -m)"; REL="$T/release"; mkdir -p "$REL/download/v0.9.5"
 cp "$BB0" "$REL/download/v0.9.5/bb-$ARCH-linux"; perl -0pi -e 's/\@\@bbver:0\.1\.0/\@\@bbver:0.9.5/' "$REL/download/v0.9.5/bb-$ARCH-linux"
 (cd "$REL/download/v0.9.5" && sha256sum "bb-$ARCH-linux" > "bb-$ARCH-linux.sha256")
 echo '{"tag_name":"v0.9.5"}' > "$REL/latest.json"
+# A test signing key (test builds accept BB_RELEASE_PUBKEY; release builds only trust the built-in key).
+RPK="$("$BB0" release keygen --out "$T/relkey" | tail -1)"; export BB_RELEASE_PUBKEY="$RPK"
+"$BB0" release keygen --out "$T/otherkey" >/dev/null
 BB_RELEASE_API="file://$REL/latest.json" BB_RELEASE_URL="file://$REL" BB_UPDATE_ANY_TARGET=1 "$CTL" --home "$CH" ui --port 47851 > "$T/ui2.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 1 30); do grep -q "Controller UI" "$T/ui2.log" 2>/dev/null && break; sleep 0.2; done
 TOK2="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui2.log" | head -1)"; U2=http://127.0.0.1:47851
@@ -123,7 +126,35 @@ curl -s -H "x-bb-token: $TOK2" $U2/api/overview | python3 -c 'import json,sys; d
 post2 '{"op":"check"}' | grep -q "app: would go 0.1.0 -> 0.9.5" && pass "check reads the release, not the controller's own version" || fail "check"
 cmp -s "$T/agent-bin/bb" "$BB0" || fail "check changed something"
 R="$(post2 '{"op":"update-all"}')"
+echo "$R" | grep -q "no signature" && cmp -s "$T/agent-bin/bb" "$BB0" && pass "an unsigned release is not installed anywhere" || { echo "$R"; fail "unsigned release installed"; }
+BB_RELEASE_PUBKEY="$("$BB0" release keygen --out "$T/k3" | tail -1)" "$BB0" release sign --key "$T/k3" --tag v0.9.5 "$REL/download/v0.9.5/bb-$ARCH-linux" >/dev/null
+R="$(post2 '{"op":"update-all"}')"
+echo "$R" | grep -q "isn't signed by the buddybackup release key" && cmp -s "$T/agent-bin/bb" "$BB0" && pass "a release signed by some other key is refused" || { echo "$R"; fail "wrong-key release installed"; }
+"$BB0" release sign --key "$T/relkey" --tag v0.9.5 "$REL/download/v0.9.5/bb-$ARCH-linux" >/dev/null
+"$BB0" release sign --key "$T/otherkey" --tag v0.9.5 "$REL/download/v0.9.5/bb-$ARCH-linux" >/dev/null 2>&1 && fail "signed with an untrusted key" || pass "bb won't sign with a key machines don't trust"
+R="$(post2 '{"op":"update-all"}')"
 echo "$R" | grep -q "app: .*0.9.5" && echo "$R" | grep -q "node: .*0.9.5" && pass "update-all downloaded the release, checked it and updated agent then node" || { echo "$R"; fail "release update"; }
 "$CTL" --home "$CH" ctl versions | grep -c "0.9.5" | grep -q "^2$" && pass "everything is on the release version" || fail "versions after release update"
 post2 '{"op":"update-all"}' | grep -q "up to date" && pass "and a second run says up to date" || fail "not idempotent"
+# --- a machine updates itself from a signed release, waits for a signature, and can be paused ----
+mkdir -p "$T/a3-bin" "$REL/download/v0.9.7"; cp "$BB0" "$T/a3-bin/bb"; A3="$T/ah3"
+"$T/a3-bin/bb" --home "$A3" agent init --store "$T/store3" --recipient "$PUB" >/dev/null
+cp "$BB0" "$REL/download/v0.9.7/bb-$ARCH-linux"; perl -0pi -e 's/\@\@bbver:0\.1\.0/\@\@bbver:0.9.7/' "$REL/download/v0.9.7/bb-$ARCH-linux"
+(cd "$REL/download/v0.9.7" && sha256sum "bb-$ARCH-linux" > "bb-$ARCH-linux.sha256")
+echo '{"tag_name":"v0.9.7"}' > "$REL/latest7.json"
+BB_RELEASE_API="file://$REL/latest7.json" BB_RELEASE_URL="file://$REL" BB_UPDATE_ANY_TARGET=1 BB_AUTO_FIRST_SECS=1 BB_AUTO_CHECK_SECS=1 BB_AUTO_STAGGER_SECS=0 \
+  BB_BIND=127.0.0.1:47813 "$T/a3-bin/bb" --home "$A3" run > "$T/a3.log" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 1 40); do grep -q "no signature" "$A3/updates/auto.json" 2>/dev/null && break; sleep 0.25; done
+grep -q "no signature" "$A3/updates/auto.json" && cmp -s "$T/a3-bin/bb" "$BB0" && pass "auto-update leaves an unsigned release alone and says why" || { cat "$A3/updates/auto.json" 2>&1; fail "unsigned auto-update"; }
+"$BB0" release sign --key "$T/relkey" --tag v0.9.7 "$REL/download/v0.9.7/bb-$ARCH-linux" >/dev/null
+for i in $(seq 1 60); do grep -q "installed 0.9.7 by itself" "$T/a3.log" && break; sleep 0.25; done
+[ "$("$T/a3-bin/bb" selftest | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')" = 0.9.7 ] && pass "once signed, the machine installed it by itself" || { tail -5 "$T/a3.log"; fail "no auto-update"; }
+for i in $(seq 1 40); do grep -q "has settled" "$T/a3.log" && break; sleep 0.25; done
+grep -q "version 0.9.7 has settled" "$T/a3.log" && pass "...restarted in place on the new version and settled" || { tail -5 "$T/a3.log"; fail "not back up"; }
+"$T/a3-bin/bb" --home "$A3" settings --auto-update off > "$T/o" && grep -q "paused" "$T/o" || fail "pause"
+mkdir -p "$REL/download/v0.9.8"; cp "$BB0" "$REL/download/v0.9.8/bb-$ARCH-linux"; perl -0pi -e 's/\@\@bbver:0\.1\.0/\@\@bbver:0.9.8/' "$REL/download/v0.9.8/bb-$ARCH-linux"
+(cd "$REL/download/v0.9.8" && sha256sum "bb-$ARCH-linux" > "bb-$ARCH-linux.sha256"); "$BB0" release sign --key "$T/relkey" --tag v0.9.8 "$REL/download/v0.9.8/bb-$ARCH-linux" >/dev/null
+echo '{"tag_name":"v0.9.8"}' > "$REL/latest7.json"
+for i in $(seq 1 40); do grep -q "paused" "$A3/updates/auto.json" 2>/dev/null && break; sleep 0.25; done; sleep 1.5
+grep -q "paused" "$A3/updates/auto.json" && [ "$("$T/a3-bin/bb" selftest | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')" = 0.9.7 ] && pass "paused: a newer release is not installed" || fail "pause ignored"
 echo "ALL PASSED"

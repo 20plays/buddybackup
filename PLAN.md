@@ -180,6 +180,21 @@ For things that aren't an app: game saves, notes, text files that might matter. 
   - [x] ~~Only enrolled controllers can push (node-ID check before anything is read).~~
   - [x] ~~The same from the web UI ("Machines & updates": version table, Update, Update all, Check only, Roll back).~~
   - [ ] Try it on your real machines (`docs/TESTING-M4.md`, section 9).
+- [x] ~~**Automatic updates (0.3).** Every machine (`bb run`) checks for a new release every hour and installs it by itself, through the same checks and rollback as a pushed update. Each machine waits its own fixed share of 0 to 12 hours after first seeing a release (from its node ID and the tag), so a bad release never reaches everyone at once. A release that failed to start on a machine is never retried there. A machine waits for a running backup or friend sync to finish before restarting. Paused per machine from Settings or `bb settings --auto-update off`. Machines built by hand (not from a release) never replace themselves.~~
+- [x] ~~**Signed releases.** A machine installs a release only if it is signed (ed25519) by a key built into `bb`, over the tag, the CPU architecture and the sha256, so an old or other-architecture binary can't be passed off as new. The key lives on the maintainer's computer, never on GitHub: CI makes a draft release, `scripts/sign-release.sh vX.Y.Z` signs and publishes it. Machines only look at the newest published release, so they never see an unsigned one. Several keys can be trusted at once for rotation.~~
+- [x] ~~**Versions between machines.** Friends' nodes tell each other their version; a mismatch shows as a plain warning ("Ana is on 0.3.0 and this server on 0.3.1; theirs updates itself..."), and a friend on a version before 0.3 is told to update once by hand.~~
+- **Compatibility rule for every release from 0.3 on:** machines run mixed versions for up to about 12 hours after each release, so a release must still work with the one before it: new message fields get `#[serde(default)]`, new requests are only sent to machines that report a version that knows them, and nothing old is removed in the same release that replaces it.
+
+## Settings and alerts (0.3)
+
+- [x] ~~Settings page (and `bb settings` on any machine): automatic updates on or paused (all your computers at once), where alerts go, the server's friend space and friend copies, removing a friend, computer names in the app.~~
+- [x] ~~An item's setup can be changed after it was added: data folder, container, git mode; for file sets the paths, what's left out, the per-file limit and priority (Details, More).~~
+- [x] ~~Alerts to an ntfy topic or any URL that takes a POST, plus a desktop notification where there is a desktop: a backup that failed twice in a row (once, not on every retry), a set paused for your decision, a friend's server out of reach for a day; and one all-clear when each is over. "Send a test" on the Settings page.~~
+- Not changeable on purpose: an item's name (it is how the backup is found on your server and friends' servers), and your server's name as friends see it (it is in the group's signed member list, which only the group's creator signs).
+
+## Transfers
+
+- [x] ~~A transfer fails only when nothing has moved for 2 minutes, not after a fixed time, so a large backup over a slow relayed connection finishes. Waiting for an answer is still limited (10 minutes between friends), so a friend that hangs can't block syncing.~~
 
 ## UI
 

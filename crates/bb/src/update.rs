@@ -44,11 +44,113 @@ pub enum UpdReq {
         force: bool,
     },
     Rollback,
+    /// Change this machine's settings (only the fields given).
+    Settings(SettingsPatch),
+}
+
+/// Settings a controller can change on one of its machines.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub auto_update: Option<bool>,
+    /// `Some(None)` clears it.
+    #[serde(default)]
+    pub alert_url: Option<Option<String>>,
+    /// Servers only: how much each friend may store here.
+    #[serde(default)]
+    pub quota_bytes: Option<u64>,
+    /// Servers only: friend copies wanted of each item.
+    #[serde(default)]
+    pub copies: Option<usize>,
+}
+
+/// A machine's current settings, as shown on the Settings page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Settings {
+    pub auto_update: bool,
+    pub alert_url: Option<String>,
+    pub quota_bytes: Option<u64>,
+    pub copies: Option<usize>,
+}
+
+pub fn settings(home: &Home) -> Settings {
+    let c = home.config().unwrap_or_default();
+    Settings {
+        auto_update: c.auto_update_on(),
+        alert_url: c.alert_url.clone(),
+        quota_bytes: c.node.as_ref().map(|n| n.quota_bytes),
+        copies: c.node.as_ref().map(|n| n.copies),
+    }
+}
+
+/// Check and save a settings change. Returns what changed, in plain words.
+pub fn apply_settings(home: &Home, p: &SettingsPatch) -> Result<String> {
+    if let Some(Some(u)) = &p.alert_url {
+        ensure!(
+            (u.starts_with("https://") || u.starts_with("http://"))
+                && u.len() < 500
+                && !u.contains(char::is_whitespace),
+            "the alert address should be a web address starting with https://"
+        );
+    }
+    if let Some(q) = p.quota_bytes {
+        ensure!(q >= 100_000_000, "give each friend at least 0.1 GB");
+    }
+    if let Some(c) = p.copies {
+        ensure!(
+            (1..=10).contains(&c),
+            "friend copies must be between 1 and 10"
+        );
+    }
+    home.edit_config(|cfg| {
+        let mut done = vec![];
+        if let Some(a) = p.auto_update {
+            cfg.auto_update = Some(a);
+            done.push(
+                if a {
+                    "automatic updates on"
+                } else {
+                    "automatic updates paused"
+                }
+                .to_string(),
+            );
+        }
+        if let Some(u) = &p.alert_url {
+            cfg.alert_url = u.clone().filter(|s| !s.trim().is_empty());
+            done.push(
+                if cfg.alert_url.is_some() {
+                    "alerts address saved"
+                } else {
+                    "alerts turned off"
+                }
+                .to_string(),
+            );
+        }
+        if p.quota_bytes.is_some() || p.copies.is_some() {
+            let n = cfg
+                .node
+                .as_mut()
+                .context("only a server has friend space and copies")?;
+            if let Some(q) = p.quota_bytes {
+                n.quota_bytes = q;
+                done.push(format!("each friend may store {:.1} GB", q as f64 / 1e9));
+            }
+            if let Some(c) = p.copies {
+                n.copies = c;
+                done.push(format!("{c} friend copies of each item"));
+            }
+        }
+        Ok(if done.is_empty() {
+            "nothing to change".into()
+        } else {
+            done.join(", ")
+        })
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum UpdResp {
-    Info(Info),
+    Info(Box<Info>),
     Ok {
         note: String,
         /// The machine is restarting on the new version (older versions only said so in `note`).
@@ -77,6 +179,22 @@ pub struct Info {
     pub last_update: Option<UpdateState>,
     /// False when the binary's folder isn't writable here (an update would fail).
     pub can_update: bool,
+    /// This machine's settings (older versions don't send them).
+    #[serde(default)]
+    pub settings: Option<Settings>,
+    /// What automatic updating last did here.
+    #[serde(default)]
+    pub auto: Option<AutoState>,
+}
+
+/// What automatic updating last did on this machine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AutoState {
+    pub last_check: Option<u64>,
+    /// In plain words: "up to date", "waiting to install 0.3.1 (around 14:00)", an error ...
+    pub note: Option<String>,
+    /// The newest release seen and when this machine first saw it (the wait counts from then).
+    pub seen: Option<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -153,7 +271,23 @@ pub fn info(home: &Home) -> Info {
             .filter(|_| prev_path(home).exists()),
         last_update: read_state(home),
         can_update: exe_path().map(|p| can_write_next_to(&p)).unwrap_or(false),
+        settings: Some(settings(home)),
+        auto: read_auto(home),
     }
+}
+
+fn auto_path(home: &Home) -> PathBuf {
+    dir(home).join("auto.json")
+}
+pub fn read_auto(home: &Home) -> Option<AutoState> {
+    serde_json::from_slice(&std::fs::read(auto_path(home)).ok()?).ok()
+}
+fn write_auto(home: &Home, s: &AutoState) {
+    let _ = std::fs::create_dir_all(dir(home));
+    let _ = home::write_private(
+        &auto_path(home),
+        &serde_json::to_string_pretty(s).unwrap_or_default(),
+    );
 }
 
 // --------------------------------------------------------------- startup guard
@@ -370,6 +504,173 @@ pub fn reexec(args: &[std::ffi::OsString], envs: &[(&str, &str)]) -> std::io::Er
         .exec()
 }
 
+// --------------------------------------------------------- automatic updates
+
+/// Something that must be free before this process may restart (a backup, a sync pass).
+/// Taken in the order given, which must be the order the rest of the program takes them in.
+pub type Busy = Arc<tokio::sync::Mutex<()>>;
+
+fn secs_env(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// How long after first seeing a release this machine waits before installing it: a fixed
+/// spread per machine and release (up to `window` seconds), so a bad release never reaches
+/// every machine at once and friends' servers don't all restart together.
+pub fn stagger(id: &str, tag: &str, window: u64) -> u64 {
+    use sha2::Digest;
+    if window == 0 {
+        return 0;
+    }
+    let h = sha2::Sha256::digest(format!("{id}/{tag}").as_bytes());
+    u64::from_be_bytes(h[..8].try_into().unwrap_or([0; 8])) % window
+}
+
+#[derive(Debug, PartialEq)]
+pub enum AutoDecision {
+    UpToDate,
+    Wait { until: u64 },
+    Skip(String),
+    Install,
+}
+
+/// Pure decision: what to do about the newest release. Updates `st.seen`.
+#[allow(clippy::too_many_arguments)]
+pub fn auto_decide(
+    current: &str,
+    latest: &str,
+    tag: &str,
+    st: &mut AutoState,
+    last: Option<&UpdateState>,
+    id: &str,
+    now: u64,
+    window: u64,
+) -> AutoDecision {
+    if version::cmp(latest, current) != std::cmp::Ordering::Greater {
+        return AutoDecision::UpToDate;
+    }
+    if last.is_some_and(|l| l.status == "rolled_back" && l.to == latest) {
+        return AutoDecision::Skip(format!(
+            "{latest} failed to start here and was undone; waiting for the next release"
+        ));
+    }
+    if st.seen.as_ref().map(|s| s.0.as_str()) != Some(tag) {
+        st.seen = Some((tag.to_string(), now));
+    }
+    let first = st.seen.as_ref().map_or(now, |s| s.1);
+    let until = first + stagger(id, tag, window);
+    if now < until {
+        return AutoDecision::Wait { until };
+    }
+    AutoDecision::Install
+}
+
+fn in_words(secs: u64) -> String {
+    match secs {
+        0..=89 => "a minute".into(),
+        90..=5399 => format!("{} minutes", secs.div_ceil(60)),
+        _ => format!("{} hours", secs.div_ceil(3600)),
+    }
+}
+
+/// Check for a new signed release now and then, and install it when this machine's turn
+/// comes (`bb run`). Restarts in place afterwards; the startup guard undoes a bad version.
+pub fn spawn_auto(home: Arc<Home>, id: String, busy: Vec<Busy>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(secs_env("BB_AUTO_FIRST_SECS", 600))).await;
+        loop {
+            if let Err(e) = auto_once(&home, &id, &busy).await {
+                let mut st = read_auto(&home).unwrap_or_default();
+                st.last_check = Some(home::now());
+                st.note = Some(format!("couldn't update by itself: {e:#}"));
+                write_auto(&home, &st);
+            }
+            tokio::time::sleep(Duration::from_secs(secs_env("BB_AUTO_CHECK_SECS", 3600))).await;
+        }
+    });
+}
+
+async fn auto_once(home: &Arc<Home>, id: &str, busy: &[Busy]) -> Result<()> {
+    let cfg = home.config()?;
+    let mut st = read_auto(home).unwrap_or_default();
+    st.last_check = Some(home::now());
+    let note = |st: &mut AutoState, n: String| {
+        st.note = Some(n);
+        write_auto(home, st);
+    };
+    if !cfg.auto_update_on() {
+        note(&mut st, "automatic updates are paused".into());
+        return Ok(());
+    }
+    if !version::target().ends_with("linux-musl")
+        && std::env::var_os("BB_UPDATE_ANY_TARGET").is_none()
+    {
+        note(
+            &mut st,
+            "built on this machine, not installed from a release, so it doesn't update itself"
+                .into(),
+        );
+        return Ok(());
+    }
+    let exe = exe_path()?;
+    if !can_write_next_to(&exe) {
+        note(
+            &mut st,
+            format!(
+                "can't update itself: {} isn't writable by the user it runs as",
+                exe.display()
+            ),
+        );
+        return Ok(());
+    }
+    let (ver, tag) = latest_release().await?;
+    let window = secs_env("BB_AUTO_STAGGER_SECS", 12 * 3600);
+    let now = home::now();
+    match auto_decide(
+        version::current(),
+        &ver,
+        &tag,
+        &mut st,
+        read_state(home).as_ref(),
+        id,
+        now,
+        window,
+    ) {
+        AutoDecision::UpToDate => note(&mut st, format!("up to date ({})", version::current())),
+        AutoDecision::Skip(why) => note(&mut st, why),
+        AutoDecision::Wait { until } => note(
+            &mut st,
+            format!(
+                "will install {ver} by itself in about {}",
+                in_words(until - now)
+            ),
+        ),
+        AutoDecision::Install => {
+            let bin = fetch_release_binary(home, &tag, std::env::consts::ARCH).await?;
+            let (sha, size) = bb_core::store::sha256_file(&bin)?;
+            // Let a running backup or friend sync finish, and keep new ones from starting.
+            let mut held = vec![];
+            for b in busy {
+                held.push(b.clone().lock_owned().await);
+            }
+            let (h2, v2) = (home.clone(), ver.clone());
+            let (n, restarting) =
+                tokio::task::spawn_blocking(move || apply_push(&h2, &v2, &sha, size, false, &bin))
+                    .await??;
+            note(&mut st, n);
+            if restarting {
+                eprintln!("installed {ver} by itself; restarting");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                restart();
+            }
+        }
+    }
+    Ok(())
+}
+
 // ------------------------------------------------------------------ handler
 
 #[derive(Clone)]
@@ -400,7 +701,7 @@ impl ProtocolHandler for UpdateHandler {
             let (mut send, mut recv) = conn.accept_bi().await?;
             let req: UpdReq = read_msg(&mut recv).await?;
             let resp = match req {
-                UpdReq::Info => UpdResp::Info(info(&home)),
+                UpdReq::Info => UpdResp::Info(Box::new(info(&home))),
                 UpdReq::Push {
                     version,
                     sha256,
@@ -429,6 +730,13 @@ impl ProtocolHandler for UpdateHandler {
                             }
                             Err(e) => UpdResp::Err(format!("{e:#}")),
                         }
+                    }
+                }
+                UpdReq::Settings(p) => {
+                    let h2 = home.clone();
+                    match tokio::task::spawn_blocking(move || apply_settings(&h2, &p)).await? {
+                        Ok(note) => UpdResp::ok(note, false),
+                        Err(e) => UpdResp::Err(format!("{e:#}")),
                     }
                 }
                 UpdReq::Rollback => match swap_in_previous(&home) {
@@ -499,7 +807,7 @@ async fn call(
 
 pub async fn get_info(home: &Home, agent: &str) -> Result<Info> {
     match call(home, agent, &UpdReq::Info, None, Duration::from_secs(30)).await? {
-        UpdResp::Info(i) => Ok(i),
+        UpdResp::Info(i) => Ok(*i),
         UpdResp::Err(e) => bail!("{e}"),
         _ => bail!("unexpected answer"),
     }
@@ -586,6 +894,11 @@ pub async fn fetch_release_binary(home: &Home, tag: &str, arch: &str) -> Result<
             .unwrap_or("")
             .to_string();
         ensure!(want.len() == 64, "the release has no checksum for {arch}");
+        // The signature proves who built it (the checksum only that the download is whole).
+        let sig = curl(&[&format!("{base}.sig")])
+            .map_err(|_| anyhow::anyhow!("the release {tag} has no signature for {arch} yet (it may still be being signed); not installing it"))?;
+        let sig = String::from_utf8_lossy(&sig).to_string();
+        crate::release::verify(&tag, &arch, &want, &sig)?;
         if bin.exists()
             && bb_core::store::sha256_file(&bin)
                 .map(|(h, _)| h == want)
@@ -679,6 +992,26 @@ pub async fn update_one(
     }
 }
 
+/// Change settings on one of this controller's machines.
+pub async fn set_settings(home: &Home, agent: &str, p: SettingsPatch) -> Result<String> {
+    match call(
+        home,
+        agent,
+        &UpdReq::Settings(p),
+        None,
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        Ok(UpdResp::Ok { note, .. }) => Ok(note),
+        Ok(UpdResp::Err(e)) => bail!("{e}"),
+        Ok(_) => bail!("unexpected answer"),
+        Err(e) => {
+            bail!("{e:#} (a machine on a version before 0.3 has no settings; update it first)")
+        }
+    }
+}
+
 pub async fn rollback_one(home: &Home, agent: &str) -> Result<String> {
     match call(
         home,
@@ -719,6 +1052,45 @@ mod tests {
             assert_eq!(decide(&mut s, "0.2.0"), StartAction::Continue);
         }
         assert_eq!(decide(&mut s, "0.2.0"), StartAction::Rollback);
+    }
+    #[test]
+    fn auto_update_waits_its_turn_and_never_retries_a_failed_release() {
+        let mut a = AutoState::default();
+        let d = |a: &mut AutoState, last: Option<&UpdateState>, now| {
+            auto_decide("0.3.0", "0.3.1", "v0.3.1", a, last, "me", now, 1000)
+        };
+        assert_eq!(
+            auto_decide("0.3.1", "0.3.1", "v0.3.1", &mut a, None, "me", 5, 1000),
+            AutoDecision::UpToDate
+        );
+        assert_eq!(
+            auto_decide("0.3.2", "0.3.1", "v0.3.1", &mut a, None, "me", 5, 1000),
+            AutoDecision::UpToDate,
+            "never goes back"
+        );
+        let wait = stagger("me", "v0.3.1", 1000);
+        match d(&mut a, None, 100) {
+            AutoDecision::Wait { until } => assert_eq!(until, 100 + wait),
+            AutoDecision::Install => assert_eq!(wait, 0),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            d(&mut a, None, 100 + wait),
+            AutoDecision::Install,
+            "the wait counts from first sight"
+        );
+        let failed = st("rolled_back", "0.3.1", 4).unwrap();
+        assert!(matches!(
+            d(&mut a, Some(&failed), 99999),
+            AutoDecision::Skip(_)
+        ));
+        assert!(stagger("a", "v1.0.0", 43200) < 43200);
+        assert_ne!(
+            stagger("a", "v1.0.0", 1 << 40),
+            stagger("b", "v1.0.0", 1 << 40),
+            "machines spread out"
+        );
+        assert_eq!(stagger("a", "v1.0.0", 0), 0);
     }
     #[test]
     fn settled_or_unrelated_state_is_left_alone() {

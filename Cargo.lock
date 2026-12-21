@@ -252,6 +252,7 @@ dependencies = [
  "base64 0.23.1",
  "bb-core",
  "clap",
+ "ed25519-dalek",
  "getrandom 0.4.4",
  "hex",
  "iroh",

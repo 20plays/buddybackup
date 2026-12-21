@@ -266,10 +266,10 @@ function friendsNote() {
 // ---- pages ----------------------------------------------------------------------------
 function nav() {
   const n = needs().length;
-  $("#nav").innerHTML = [["home","Home"],["friends","Friends"],["computers","Computers"]].filter(([k]) => k !== "friends" || hasServer()).map(([k,l]) =>
+  $("#nav").innerHTML = [["home","Home"],["friends","Friends"],["computers","Computers"],["settings","Settings"]].filter(([k]) => (k !== "friends" || hasServer()) && (k !== "settings" || data.machines.length)).map(([k,l]) =>
     `<button type="button" data-view="${k}" class="${view===k?"on":""}">${l}${k==="home"&&n?` <span class="red">(${n})</span>`:""}</button>`).join("");
 }
-function render() { nav(); $("#main").innerHTML = ({ home, friends, computers }[view])(); }
+function render() { nav(); $("#main").innerHTML = ({ home, friends, computers, settings }[view] || home)(); }
 
 function home() {
   if (!hasServer()) return connectPage();
@@ -304,7 +304,7 @@ function friends() {
   for (const m of nodes) {
     const ps = m.node.peers;
     h += ps.length ? ps.map(p => { const pct = p.quota ? Math.round(p.used / p.quota * 100) : 0;
-      return `<div class="row"><div><div class="nm">${esc(p.name)}</div>${p.reachable ? `<div class="bar ${pct >= 80 ? "warn" : ""}"><i style="width:${Math.min(pct,100)}%"></i></div><div class="st">Using ${mb(p.used)} of ${mb(p.quota)} for you · holds ${p.holding} item${p.holding === 1 ? "" : "s"}</div>` : `<div class="st bad">Can't be reached right now</div>`}</div></div>`; }).join("")
+      return `<div class="row"><div><div class="nm">${esc(p.name)}</div>${p.reachable ? `<div class="bar ${pct >= 80 ? "warn" : ""}"><i style="width:${Math.min(pct,100)}%"></i></div><div class="st">Using ${mb(p.used)} of ${mb(p.quota)} for you · holds ${p.holding} item${p.holding === 1 ? "" : "s"} · ${p.version ? "bb " + esc(p.version) : "an old bb that can't update itself"}</div>` : `<div class="st bad">Can't be reached right now</div>`}</div></div>`; }).join("")
       : `<p class="sub" style="margin-top:28px">No friends yet. Invite one; you'll get a code to send them.</p>`;
     h += `<details><summary>More</summary><div class="group"><p>Got an invite from a friend? Join their group.</p><button class="btn o sm" data-act="join">Join a friend's group</button></div><div class="group"><p>If you ever lose everything, a friend needs a recovery ticket to help you get back in. It contains no secrets.</p><button class="btn o sm" data-act="recovery-ticket" data-m="${esc(m.name)}">Make a recovery ticket</button></div></details>`;
   }
@@ -322,14 +322,43 @@ function computers() {
     const tags = rl.map(r => `<span class="tag" title="${esc(ROLE[r] || r)}">${esc(r)}</span>`).join(""), roles = rl.map(r => ROLE[r] || r).join(" · ");
     const rel = { behind: `Update available`, ahead: "Newer than this controller", current: "Up to date" }[m.relation];
     const st = agentSt(m), mine = st ? st.items.map(x => x.name) : null;
-    return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="tags">${tags}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)}</div><div class="st">${esc(roles)}</div>${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
+    return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="tags">${tags}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)}</div><div class="st">${esc(roles)}</div>${i.auto && i.auto.note ? `<div class="st">Updates: ${esc(i.auto.note)}</div>` : i.settings ? "" : `<div class="st bad">Can't update itself yet (before 0.3): use Update once</div>`}${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
       <div class="acts">${mine ? `<button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something here</button>` : ""}${m.relation === "behind" && i.can_update ? `<button class="btn sm" data-act="update" data-m="${esc(m.name)}">Update</button>` : ""}${i.previous ? `<button class="btn o sm" data-act="rollback" data-m="${esc(m.name)}">Go back to ${esc(i.previous)}</button>` : ""}</div></div>`;
   }).join("");
-  h += `<div class="group"><p>${data.controller.latest ? `The newest release is bb ${esc(data.controller.latest)}.` : "Checks GitHub for the newest release."} "Update all" brings every computer you own (this one, your server, your containers) up to it, one at a time, and undoes itself if something goes wrong.</p>
+  h += `<div class="group"><p>${data.controller.latest ? `The newest release is bb ${esc(data.controller.latest)}.` : "Checks GitHub for the newest release."} Your computers install new versions by themselves (see Settings). "Update all" does it now: every computer you own, one at a time, and it undoes itself if something goes wrong.</p>
     <div class="actions"><button class="btn o sm" data-act="check-all">Check for updates</button></div></div>
     <details><summary>Install a specific file instead</summary><div class="group"><label for="binpath">Program file to install (optional)</label><input type="text" id="binpath" placeholder="/path/to/bb">
     <label class="check"><input type="checkbox" id="force"> allow installing an older version</label>
     </div></details>`;
+  return h;
+}
+
+function settings() {
+  const ms = data.machines.filter(m => m.info), set = (m) => m.info.settings;
+  const reach = ms.filter(set), old = ms.filter(m => !set(m)), servers = reach.filter(m => set(m).quota_bytes != null);
+  const allOn = reach.length > 0 && reach.every(m => set(m).auto_update);
+  const url = ((reach.find(m => set(m).alert_url) || {}).info || { settings: {} }).settings.alert_url || "";
+  let h = `<div class="head-row"><div><h1>Settings</h1><p class="sub">For the computers you own. Your friends' computers keep their own settings.</p></div></div>`;
+  h += `<h2>Updates</h2><div class="group"><label class="check"><input type="checkbox" id="s-au" ${allOn ? "checked" : ""}> Install new versions automatically</label>
+    <p class="muted">Each computer looks for a new release every hour and installs it within about 12 hours, at its own time, so they don't all restart at once. Only releases signed by buddybackup's own key are installed. If a new version won't start, it goes back to the old one by itself.</p>
+    ${reach.map(m => `<div class="st">${esc(m.name)}: ${esc((m.info.auto && m.info.auto.note) || (set(m).auto_update ? "on, not checked yet" : "paused"))}</div>`).join("")}
+    ${old.length ? `<p class="red" style="margin-top:8px">${esc(old.map(m => m.name).join(", "))} ${old.length === 1 ? "runs" : "run"} a version from before 0.3, which can't update itself or change settings. Use Update all on the Computers page once.</p>` : ""}
+    <div class="actions"><button class="btn o sm" type="button" data-act="set-au">Save</button></div></div>`;
+  h += `<h2>Alerts</h2><div class="group"><p>Get a message when a backup keeps failing, is paused waiting for you, or a friend's server has been out of reach for a day.</p>
+    <p class="muted">Easiest: install the free ntfy app on your phone, subscribe to a topic name nobody would guess, and paste <span class="mono">https://ntfy.sh/</span> followed by that name. Any address that accepts a posted message works too.</p>
+    <label for="s-url">Send alerts to</label><input type="text" id="s-url" value="${esc(url)}" placeholder="https://ntfy.sh/a-name-nobody-would-guess" spellcheck="false" autocomplete="off">
+    <div class="actions"><button class="btn o sm" type="button" data-act="set-url">Save</button><button class="btn o sm" type="button" data-act="test-alert">Send a test</button></div></div>`;
+  servers.forEach((m, n) => {
+    const s = set(m), peers = (m.node && m.node.peers) || [];
+    h += `<h2>${servers.length > 1 ? "Server " + esc(m.name) : "Your server"}</h2><div class="group">
+      <label for="sq-${n}">Space each friend may use on it (GB)</label><input type="text" id="sq-${n}" value="${(s.quota_bytes / 1e9).toFixed(1).replace(/\.0$/, "")}" inputmode="decimal">
+      <label for="sc-${n}">Copies of each of your things kept by friends</label><select id="sc-${n}">${[1, 2, 3, 4, 5].map(c => `<option ${c === s.copies ? "selected" : ""}>${c}</option>`).join("")}</select>
+      <p class="muted">More copies survive more friends going away, but use more of their space.</p>
+      <div class="actions"><button class="btn o sm" type="button" data-act="set-node" data-m="${esc(m.name)}" data-n="${n}">Save</button></div></div>`;
+    if (peers.length) h += `<div class="group"><b>Friends in your group</b>${peers.map(p => `<div class="row" style="padding:10px 0"><div><div class="nm">${esc(p.name)}</div><div class="st">${p.version ? "bb " + esc(p.version) : p.reachable ? "an old bb that can't update itself" : "can't be reached right now"}</div></div><div class="acts"><button class="btn o sm" type="button" data-act="remove-friend" data-m="${esc(m.name)}" data-f="${esc(p.name)}">Remove</button></div></div>`).join("")}
+      <p class="muted">Removing someone stops them keeping your copies and you keeping theirs. Only the person who started the group can remove people.</p></div>`;
+  });
+  h += `<h2>Computer names</h2><div class="group"><p class="muted">The names this app uses. Nothing changes on the computers themselves.</p>${data.machines.map((m, n) => `<div class="row" style="padding:8px 0;gap:8px"><input type="text" id="rn-${n}" value="${esc(m.name)}" aria-label="Name for ${esc(m.name)}"><div class="acts"><button class="btn o sm" type="button" data-act="rename" data-m="${esc(m.name)}" data-n="${n}">Rename</button></div></div>`).join("")}</div>`;
   return h;
 }
 
@@ -425,6 +454,7 @@ function itemDlg(m, name, mode) {
     <details><summary>More</summary>
       <div class="group"><b>Make sure a restore will work</b><p>Opens the latest backup and checks it, without touching anything.</p><button class="btn o sm" type="button" data-act="verify" ${dataAttrs}>Test a restore</button></div>
       ${x.it.plugin === "files" ? `<div class="group"><b>What's included</b><p>See what is backed up, what was skipped for being too big, and decide. A file you delete is gone from the backup after the next one; freeze a safety copy first if you might want it back.</p><button class="btn o sm" type="button" data-act="files-dlg" ${dataAttrs}>See files…</button></div>` : ""}
+      ${setupGroup(x, dataAttrs)}
       <div class="group"><b>Change when it backs up</b><p><b>Right now:</b> ${esc(schedNow(x.it))} Backups also catch up by themselves if this computer was off.</p>
         <label for="sch-e" style="margin-top:6px">Timer</label><select id="sch-e">${schedOptions(x.it)}</select>
         ${x.it.watchable ? `<label class="check" style="margin-top:10px"><input type="checkbox" id="sch-w" ${x.it.watch ? "checked" : ""}> Back up soon after it changes</label>` : `<p style="margin-top:8px">Changes to this one can't be watched, so "soon after it changes" means every hour.</p><input type="checkbox" id="sch-w" hidden>`}
@@ -468,6 +498,25 @@ async function filesDlg(m, name) {
     ${held ? `<p class="red">${esc(held.replace("HELD: ", "Paused: "))}</p>` : ""}
     ${skipped.length ? `<div class="group"><b>Skipped because they're big</b>${skipped.map(k => `<div class="row" style="padding:10px 0"><div><div class="mono" style="word-break:break-all">${esc(k[1])}</div><div class="st">${esc(k[2])} MB</div></div><div class="acts"><button class="btn o sm" data-act="files-do" data-w="allow" data-arg="${esc(k[1])}" data-m="${esc(m)}" data-i="${esc(name)}">Back it up anyway</button><button class="btn o sm" data-act="files-do" data-w="never" data-arg="${esc(k[1])}" data-m="${esc(m)}" data-i="${esc(name)}">Never</button></div></div>`).join("")}</div>` : `<p class="muted">Nothing was skipped.</p>`}
     <details><summary>Change the size limit</summary><label for="f-l">Skip files bigger than (MB)</label><input type="text" id="f-l" value="100"><div class="actions"><button class="btn o sm" data-act="files-do" data-w="limit" data-m="${esc(m)}" data-i="${esc(name)}">Save limit</button></div></details>`);
+}
+// Where an item's data is, or (file sets) what is in it. Prefilled from how it is set up now.
+function setupGroup(x, dataAttrs) {
+  const c = x.it.cfg; if (!c) return "";
+  if (x.it.plugin === "files") {
+    const f = c.files || { paths: [], exclude: [] };
+    return `<div class="group"><b>What's in it</b>
+      <label for="ed-p">Files and folders (one per line)</label><textarea id="ed-p" spellcheck="false">${esc((f.paths || []).join("\n"))}</textarea>
+      <label for="ed-x">Leave out (one pattern per line, like **/cache/**)</label><textarea id="ed-x" spellcheck="false">${esc((f.exclude || []).join("\n"))}</textarea>
+      <label for="ed-m">Skip single files bigger than (MB)</label><input type="text" id="ed-m" value="${f.max_file_mb || ""}" placeholder="100" inputmode="numeric">
+      <label for="ed-r">When a friend is running out of space</label><select id="ed-r"><option value="0" ${!f.priority ? "selected" : ""}>This can wait</option><option value="5" ${f.priority ? "selected" : ""}>Send this before other file sets</option></select>
+      <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="edit-item" data-k="files" ${dataAttrs}>Save</button></div></div>`;
+  }
+  const git = ["forgejo", "gitea"].includes(x.it.plugin);
+  return `<div class="group"><b>Where it is</b>
+    <label for="ed-d">Data folder (leave empty for the usual place)</label><input type="text" id="ed-d" value="${esc(c.data_dir || "")}" spellcheck="false">
+    <label for="ed-t">Runs in a container (lxc:name or docker:name; empty if it runs on the computer itself)</label><input type="text" id="ed-t" value="${esc(c.target || "")}" spellcheck="false">
+    ${git ? `<label for="ed-g">How much of the git server</label><select id="ed-g"><option value="tips" ${c.repos_mode !== "full" ? "selected" : ""}>The latest version of every branch (small)</option><option value="full" ${c.repos_mode === "full" ? "selected" : ""}>Everything, including all history</option></select>` : ""}
+    <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="edit-item" data-k="app" ${dataAttrs}>Save</button></div></div>`;
 }
 const EVERY = { 3600: "Every hour", 21600: "Every 6 hours", 86400: "Once a day" };
 function schedNow(it) {
@@ -592,6 +641,24 @@ document.addEventListener("click", async (e) => {
       if (ok !== null) filesDlg(m, i); return;
     }
     case "schedule": await run(scheduleBody(m, i), "Saving…"); return;
+    case "edit-item": {
+      const lines = (id) => $(id).value.split("\n").map(l => l.trim()).filter(Boolean);
+      const b = t.dataset.k === "files"
+        ? { op: "edit-item", machine: m, item: i, paths: lines("#ed-p"), exclude: lines("#ed-x"), max_mb: $("#ed-m").value.trim(), priority: +$("#ed-r").value }
+        : { op: "edit-item", machine: m, item: i, path: $("#ed-d").value.trim(), target: $("#ed-t").value.trim(), ...($("#ed-g") ? { repos: $("#ed-g").value } : {}) };
+      if (b.paths && !b.paths.length) { toast("A file set needs at least one file or folder.", true); return; }
+      await run(b, "Saving…"); return;
+    }
+    case "set-au": await run({ op: "settings-all", auto_update: $("#s-au").checked }, "Saving on every computer…", (x) => x); return;
+    case "set-url": await run({ op: "settings-all", alert_url: $("#s-url").value.trim() }, "Saving on every computer…", (x) => x); return;
+    case "test-alert": await run({ op: "test-alert", alert_url: $("#s-url").value.trim() }, "Sending a test alert…"); return;
+    case "set-node": {
+      const n = t.dataset.n, q = parseFloat($("#sq-" + n).value.replace(",", "."));
+      if (!(q > 0)) { toast("Type the space in GB, like 2 or 0.5.", true); return; }
+      await run({ op: "settings", machine: m, quota_gb: q, copies: +$("#sc-" + n).value }, "Saving…"); return;
+    }
+    case "remove-friend": if (!armed(t, "Click again to remove " + t.dataset.f)) return; await run({ op: "remove-friend", machine: m, name: t.dataset.f }, "Removing…"); return;
+    case "rename": await run({ op: "rename-machine", machine: m, name: $("#rn-" + t.dataset.n).value.trim() }, "Renaming…"); return;
     case "stop":
       if (!armed(t, "Click again to stop protecting " + i)) return;
       await run(t.dataset.n === "1" ? { op: "delete", machine: m, item: i, node: nodeName() } : { op: "remove", machine: m, item: i }); return;

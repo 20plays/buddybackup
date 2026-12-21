@@ -364,6 +364,15 @@ struct Action {
     watch_set: Option<bool>,
     arg: Option<String>,
     which: Option<String>,
+    // edit-item (file sets)
+    exclude: Option<Vec<String>>,
+    max_mb: Option<String>,
+    priority: Option<u8>,
+    // settings
+    auto_update: Option<bool>,
+    alert_url: Option<String>,
+    quota_gb: Option<f64>,
+    copies: Option<usize>,
 }
 
 async fn act(home: &Home, a: Action) -> Result<Value> {
@@ -502,6 +511,7 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                     item: need_i()?,
                     every_secs: every,
                     watch: a.watch_set,
+                    change: Default::default(),
                 },
                 Duration::from_secs(60),
             )
@@ -511,6 +521,145 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
             }
+        }
+        // Where an item's data is (folder, container, git mode) or, for a file set, what is in it.
+        "edit-item" => {
+            let blank = |s: &Option<String>| {
+                s.as_deref()
+                    .map(str::trim)
+                    .map(|t| (!t.is_empty()).then(|| t.to_string()))
+            };
+            let change = net::ItemChange {
+                data_dir: blank(&a.path).map(|d| d.map(std::path::PathBuf::from)),
+                target: blank(&a.target),
+                repos: a.repos.clone().filter(|r| !r.is_empty()),
+                paths: a.paths.clone(),
+                exclude: a.exclude.clone(),
+                max_file_mb: match blank(&a.max_mb) {
+                    None => None,
+                    Some(None) => Some(None),
+                    Some(Some(m)) => Some(Some(
+                        m.parse()
+                            .ok()
+                            .filter(|&n: &u64| n >= 1)
+                            .context("the size limit should be a number of MB")?,
+                    )),
+                },
+                priority: a.priority,
+            };
+            match net::ask(
+                home,
+                &need_m()?,
+                Req::Edit {
+                    item: need_i()?,
+                    every_secs: None,
+                    watch: None,
+                    change,
+                },
+                Duration::from_secs(60),
+            )
+            .await?
+            {
+                // A computer before 0.3 ignores the changes and only says it saved the schedule.
+                Resp::Text(t) if t.contains("Saved the changes") => t,
+                Resp::Text(_) => anyhow::bail!(
+                    "{} runs a version before 0.3, which can't change this. Update it first (Computers, Update), then try again",
+                    need_m()?
+                ),
+                Resp::Err(e) => anyhow::bail!(
+                    "{e} (a computer on a version before 0.3 can't change this; update it first)"
+                ),
+                _ => anyhow::bail!("unexpected answer"),
+            }
+        }
+        "settings" | "settings-all" => {
+            let p = update::SettingsPatch {
+                auto_update: a.auto_update,
+                alert_url: a
+                    .alert_url
+                    .clone()
+                    .map(|u| Some(u.trim().to_string()).filter(|u| !u.is_empty())),
+                quota_bytes: a.quota_gb.map(|g| (g * 1e9) as u64),
+                copies: a.copies,
+            };
+            if a.op == "settings" {
+                update::set_settings(home, &need_m()?, p).await?
+            } else {
+                // Updates and alerts are set the same on every computer you own.
+                let mut lines = vec![];
+                for m in home.agents() {
+                    lines.push(match update::set_settings(home, &m.name, p.clone()).await {
+                        Ok(t) => format!("{}: {t}", m.name),
+                        Err(e) => format!("{}: not changed ({e:#})", m.name),
+                    });
+                }
+                lines.join("\n")
+            }
+        }
+        "test-alert" => {
+            let url = a
+                .alert_url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .context("type the alert address first")?;
+            tokio::task::spawn_blocking(move || {
+                crate::alerts::send(url.trim(), "Buddybackup test alert", "If you can read this, alerts work. You'll hear from Buddybackup here when a backup keeps failing, is paused for your decision, or a friend's server is out of reach.", false)
+            })
+            .await??;
+            "Sent. Check that it arrived.".into()
+        }
+        "remove-friend" => {
+            let name = a
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .context("which friend?")?;
+            match net::ask_node(home, &need_m()?, OwnerReq::Remove { name }, None).await? {
+                OwnerResp::Ok { note } => note,
+                OwnerResp::Err(e) => anyhow::bail!("{e}"),
+                _ => anyhow::bail!("unexpected answer"),
+            }
+        }
+        // The name this app uses for one of your computers (only here; nothing else changes).
+        "rename-machine" => {
+            let old = need_m()?;
+            let new = a
+                .name
+                .clone()
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .context("type the new name")?;
+            anyhow::ensure!(
+                new.len() <= 40
+                    && new
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || " -_.".contains(c)),
+                "use letters, numbers, spaces, - _ or . (up to 40)"
+            );
+            home.locked(|| {
+                let mut v = home.agents();
+                anyhow::ensure!(
+                    !v.iter().any(|x| x.name == new),
+                    "another computer is already called {new}"
+                );
+                let m = v
+                    .iter_mut()
+                    .find(|x| x.name == old)
+                    .context("no such computer")?;
+                m.name = new.clone();
+                home.save_agents(&v)
+            })?;
+            let path = home.0.join("onboarding.json");
+            if let Some(mut cur) = std::fs::read(&path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            {
+                if cur["server"] == json!(old) {
+                    cur["server"] = json!(new);
+                    crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
+                }
+            }
+            format!("{old} is now called {new}.")
         }
         "remove" => match net::ask(
             home,

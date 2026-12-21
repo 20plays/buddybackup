@@ -97,6 +97,9 @@ pub enum PeerResp {
         items: Vec<(String, ItemState)>,
         used: u64,
         quota: u64,
+        /// The friend's bb version (missing from versions before 0.3).
+        #[serde(default)]
+        version: Option<String>,
     },
     Group {
         members: Vec<Member>,
@@ -175,8 +178,8 @@ pub enum OwnerResp {
     Status(NodeStatus),
 }
 
-/// What one friend holds for us: item states, bytes used, quota.
-type PeerList = (HashMap<String, ItemState>, u64, u64);
+/// What one friend holds for us: item states, bytes used, quota, their bb version.
+type PeerList = (HashMap<String, ItemState>, u64, u64, Option<String>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -197,6 +200,9 @@ pub struct PeerInfo {
     pub quota: u64,
     /// What this friend holds for you.
     pub holding: usize,
+    /// Their bb version, when they could be reached (None: unreachable, or older than 0.3).
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,9 +239,61 @@ pub(crate) async fn read_msg<T: for<'a> Deserialize<'a>>(
     Ok(serde_json::from_slice(&b)?)
 }
 
+/// A transfer may take as long as it needs while it keeps moving; it fails after this long
+/// with nothing moving (so a big backup over a slow relay isn't cut off, but a dead link is noticed).
+fn stall_limit() -> Duration {
+    Duration::from_secs(
+        std::env::var("BB_STALL_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(120),
+    )
+}
+
+/// How long to wait for an answer (not counting the time a body takes to move).
+pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(600);
+
+/// Copy everything from `r` to `w`, failing only if nothing moves for `stall_limit()`.
+async fn copy_moving<R, W>(r: &mut R, w: &mut W) -> Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    copy_moving_within(r, w, stall_limit()).await
+}
+
+async fn copy_moving_within<R, W>(r: &mut R, w: &mut W, stall: Duration) -> Result<u64>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let stalled = || {
+        anyhow::anyhow!(
+            "the transfer stalled (nothing moved for {} seconds)",
+            stall.as_secs()
+        )
+    };
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut n = 0u64;
+    loop {
+        let k = tokio::time::timeout(stall, r.read(&mut buf))
+            .await
+            .map_err(|_| stalled())??;
+        if k == 0 {
+            break;
+        }
+        tokio::time::timeout(stall, w.write_all(&buf[..k]))
+            .await
+            .map_err(|_| stalled())??;
+        n += k as u64;
+    }
+    Ok(n)
+}
+
 pub(crate) async fn send_file(send: &mut iroh::endpoint::SendStream, path: &Path) -> Result<()> {
     let mut f = tokio::fs::File::open(path).await?;
-    tokio::io::copy(&mut f, send).await?;
+    copy_moving(&mut f, send).await?;
     Ok(())
 }
 
@@ -247,10 +305,66 @@ pub(crate) async fn recv_file(
 ) -> Result<()> {
     let mut f = tokio::fs::File::create(dest).await?;
     let mut limited = recv.take(size);
-    let n = tokio::io::copy(&mut limited, &mut f).await?;
+    let n = copy_moving(&mut limited, &mut f).await?;
     ensure!(n == size, "the transfer ended early ({n} of {size} bytes)");
     f.sync_all().await?;
     Ok(())
+}
+
+/// One request and its answer on `conn`, with an optional body each way. Waiting for the
+/// answer is limited to `answer_within`; a body takes as long as it needs while it moves.
+pub(crate) async fn exchange<Q: Serialize, A: for<'a> Deserialize<'a>>(
+    conn: &Connection,
+    req: &Q,
+    upload: Option<&Path>,
+    answer_within: Duration,
+    body_size: impl Fn(&A) -> Option<u64>,
+    download: Option<&Path>,
+) -> Result<A> {
+    let slow = || anyhow::anyhow!("took too long to answer");
+    let (mut send, mut recv) = tokio::time::timeout(answer_within, conn.open_bi())
+        .await
+        .map_err(|_| slow())??;
+    tokio::time::timeout(answer_within, write_msg(&mut send, req))
+        .await
+        .map_err(|_| slow())??;
+    if let Some(p) = upload {
+        send_file(&mut send, p).await?;
+    }
+    send.finish()?;
+    let resp: A = tokio::time::timeout(answer_within, read_msg(&mut recv))
+        .await
+        .map_err(|_| slow())??;
+    if let (Some(size), Some(d)) = (body_size(&resp), download) {
+        recv_file(&mut recv, d, size).await?;
+    }
+    Ok(resp)
+}
+
+/// Machines on different releases may not understand each other fully. Everyone updates
+/// themselves from 0.3 on (each within about 12 hours of a release), so a small difference is
+/// normal for a while; a friend on a version that can't update itself has to do it once by hand.
+pub fn version_warning(name: &str, reachable: bool, theirs: Option<&str>) -> Option<String> {
+    if !reachable {
+        return None;
+    }
+    let mine = crate::version::current();
+    let Some(t) = theirs else {
+        return Some(format!("{name} runs an old bb (before 0.3) that can't update itself. Ask them to click \"Update all\" on the Computers page of their app once; after that it keeps itself up to date"));
+    };
+    let minor = |v: &str| {
+        crate::version::parse_parts(v)
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>()
+    };
+    if minor(t) == minor(mine) {
+        return None;
+    }
+    Some(match crate::version::cmp(t, mine) {
+        std::cmp::Ordering::Less => format!("{name} is on bb {t} and this server on {mine}. Theirs updates itself, usually within 12 hours; until then some things may not work between you"),
+        _ => format!("{name} is already on bb {t} and this server on {mine}. This one updates itself, usually within 12 hours"),
+    })
 }
 
 // -------------------------------------------------------------- node state
@@ -259,10 +373,12 @@ pub(crate) async fn recv_file(
 pub struct Node {
     pub home: Arc<Home>,
     pub ep: Endpoint,
-    lock: Arc<tokio::sync::Mutex<()>>, // serialises group.json / invites / sync passes
+    pub(crate) lock: Arc<tokio::sync::Mutex<()>>, // serialises group.json / invites / sync passes
     /// The last sync's result, so a status request doesn't have to call every friend.
     last: Arc<std::sync::Mutex<Option<(u64, NodeStatus)>>>,
     syncing: Arc<std::sync::atomic::AtomicBool>,
+    /// Per friend: when they were last reachable, and whether an alert went out about them.
+    seen: Arc<std::sync::Mutex<HashMap<String, (u64, bool)>>>,
 }
 
 impl std::fmt::Debug for Node {
@@ -286,6 +402,7 @@ impl Node {
             lock: Arc::new(tokio::sync::Mutex::new(())),
             last: Arc::default(),
             syncing: Arc::default(),
+            seen: Arc::default(),
         }
     }
 
@@ -479,27 +596,23 @@ impl Node {
         download: Option<&Path>,
     ) -> Result<PeerResp> {
         let conn = self.connect(m, PEER_ALPN).await?;
-        let r = tokio::time::timeout(Duration::from_secs(600), async {
-            let (mut send, mut recv) = conn.open_bi().await?;
-            write_msg(&mut send, req).await?;
-            if let Some(p) = upload {
-                send_file(&mut send, p).await?;
-            }
-            send.finish()?;
-            let resp: PeerResp = read_msg(&mut recv).await?;
-            if let (PeerResp::Blob { size, .. }, Some(d)) = (&resp, download) {
-                recv_file(&mut recv, d, *size).await?;
-            }
-            anyhow::Ok(resp)
-        })
-        .await;
+        let blob = |r: &PeerResp| match r {
+            PeerResp::Blob { size, .. } => Some(*size),
+            _ => None,
+        };
+        let r = exchange(&conn, req, upload, ANSWER_WITHIN, blob, download).await;
         conn.close(0u32.into(), b"done");
-        r.map_err(|_| anyhow::anyhow!("{} took too long", m.name))?
+        r.map_err(|e| anyhow::anyhow!("{}: {e:#}", m.name))
     }
 
     async fn peer_list(&self, m: &Member) -> Result<PeerList> {
         match self.call(m, &PeerReq::List, None, None).await? {
-            PeerResp::List { items, used, quota } => Ok((items.into_iter().collect(), used, quota)),
+            PeerResp::List {
+                items,
+                used,
+                quota,
+                version,
+            } => Ok((items.into_iter().collect(), used, quota, version)),
             PeerResp::Err(e) => bail!("{e}"),
             _ => bail!("unexpected answer"),
         }
@@ -566,7 +679,7 @@ impl Node {
             if let Some(cur) = &st.current {
                 let mut have = 0usize;
                 for m in &order {
-                    let Some(Some((theirs, _, _))) = views.get(&m.id) else {
+                    let Some(Some((theirs, _, _, _))) = views.get(&m.id) else {
                         continue;
                     };
                     let t = theirs.get(key);
@@ -629,7 +742,7 @@ impl Node {
                         if cur_holders.contains(&m.name) {
                             continue;
                         }
-                        let Some(Some((theirs, _, _))) = views.get(&m.id) else {
+                        let Some(Some((theirs, _, _, _))) = views.get(&m.id) else {
                             continue;
                         };
                         let stale = theirs.get(key).is_some_and(|t| {
@@ -646,7 +759,7 @@ impl Node {
             }
             // Pin, delete countdown, tombstones: apply to every friend that holds something.
             for m in &order {
-                let Some(Some((theirs, _, _))) = views.get(&m.id) else {
+                let Some(Some((theirs, _, _, _))) = views.get(&m.id) else {
                     continue;
                 };
                 let t = theirs.get(key).cloned().unwrap_or(ItemState {
@@ -733,7 +846,7 @@ impl Node {
         // Items swept here that some friend still holds: tell them to delete.
         for key in tombs.keys() {
             for m in &friends {
-                if let Some(Some((theirs, _, _))) = views.get(&m.id) {
+                if let Some(Some((theirs, _, _, _))) = views.get(&m.id) {
                     if theirs
                         .get(key)
                         .is_some_and(|t| t.current.is_some() && t.pending_delete.is_none())
@@ -748,7 +861,7 @@ impl Node {
         let mut peers = vec![];
         for m in &friends {
             match views.get(&m.id) {
-                Some(Some((theirs, used, quota))) => {
+                Some(Some((theirs, used, quota, version))) => {
                     let holding = theirs
                         .values()
                         .filter(|t| t.current.is_some() || t.pinned.is_some())
@@ -759,6 +872,7 @@ impl Node {
                         used: *used,
                         quota: *quota,
                         holding,
+                        version: version.clone(),
                     });
                 }
                 _ => peers.push(PeerInfo {
@@ -767,9 +881,11 @@ impl Node {
                     used: 0,
                     quota: 0,
                     holding: 0,
+                    version: None,
                 }),
             }
         }
+        self.alert_unreachable(&peers);
         // With no friends in the group yet, missing friend copies are expected, not a warning.
         if !friends.is_empty() {
             let reachable = peers.iter().filter(|p| p.reachable).count();
@@ -797,6 +913,11 @@ impl Node {
             }
         }
         for p in &peers {
+            if let Some(w) = version_warning(&p.name, p.reachable, p.version.as_deref()) {
+                warnings.push(w);
+            }
+        }
+        for p in &peers {
             if p.reachable && p.quota > 0 && p.used * 5 >= p.quota * 4 {
                 warnings.push(format!(
                     "{} is {}% full for you",
@@ -814,6 +935,51 @@ impl Node {
         };
         *self.last.lock().unwrap() = Some((home::now(), status.clone()));
         Ok(status)
+    }
+
+    /// Tell the owner once when a friend has been out of reach for a day, and once when they're back.
+    fn alert_unreachable(&self, peers: &[PeerInfo]) {
+        let after = std::env::var("BB_UNREACHABLE_ALERT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24 * 3600u64);
+        let now = home::now();
+        let mut out = vec![];
+        // Kept on disk too, so a restart (an update) neither forgets an outage nor announces it twice.
+        let file = self
+            .cfg()
+            .map(|c| c.store.join("own").join("friends-seen.json"))
+            .ok();
+        {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.is_empty() {
+                if let Some(m) = file
+                    .as_ref()
+                    .and_then(|f| std::fs::read(f).ok())
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                {
+                    *seen = m;
+                }
+            }
+            for p in peers {
+                let e = seen.entry(p.name.clone()).or_insert((now, false));
+                if p.reachable {
+                    if e.1 {
+                        out.push((format!("{} is reachable again", p.name), format!("{}'s server can be reached again; their copies of your backups are being checked.", p.name), false));
+                    }
+                    *e = (now, false);
+                } else if !e.1 && now.saturating_sub(e.0) >= after {
+                    e.1 = true;
+                    out.push((format!("{} can't be reached", p.name), format!("{}'s server hasn't been reachable for {} hours, so it isn't keeping your copies up to date. It may be off or offline; ask them.", p.name, now.saturating_sub(e.0) / 3600), true));
+                }
+            }
+            if let (Some(f), Ok(text)) = (&file, serde_json::to_string(&*seen)) {
+                let _ = home::write_private(f, &text);
+            }
+        }
+        for (t, b, u) in out {
+            crate::alerts::notify(&self.home, &t, &b, u);
+        }
     }
 
     /// What friends hold, without calling them all every time: the last sync's answer with
@@ -1336,6 +1502,7 @@ async fn handle_peer(
                 .collect(),
             used: st.usage(),
             quota: cfg.quota_bytes,
+            version: Some(crate::version::current().to_string()),
         },
         PeerReq::Members => PeerResp::Group {
             members: node.home.members(),
@@ -1657,29 +1824,22 @@ pub async fn owner_call(
         Ok(Err(e)) => bail!("couldn't reach the node: {e:#}"),
         Ok(Ok(c)) => c,
     };
-    let r = tokio::time::timeout(timeout, async {
-        let (mut send, mut recv) = conn.open_bi().await?;
-        write_msg(&mut send, req).await?;
-        if let Some(p) = upload {
-            send_file(&mut send, p).await?;
-        }
-        send.finish()?;
-        let resp: OwnerResp = read_msg(&mut recv).await?;
-        if let (OwnerResp::Blob { size, .. }, Some(d)) = (&resp, download) {
-            recv_file(&mut recv, d, *size).await?;
-        }
-        anyhow::Ok(resp)
-    })
-    .await;
+    let blob = |r: &OwnerResp| match r {
+        OwnerResp::Blob { size, .. } => Some(*size),
+        _ => None,
+    };
+    let r = exchange(&conn, req, upload, timeout, blob, download).await;
     conn.close(0u32.into(), b"done");
     match r {
-        Err(_) => bail!("the node took too long to answer"),
-        Ok(Err(e)) if format!("{e:#}").contains("not one of your machines") => {
+        Err(e) if format!("{e:#}").contains("took too long to answer") => {
+            bail!("the node took too long to answer")
+        }
+        Err(e) if format!("{e:#}").contains("not one of your machines") => {
             bail!(
                 "the node doesn't know this machine. Enroll it with a ticket from `bb node ticket`"
             )
         }
-        Ok(r) => r,
+        r => r,
     }
 }
 
@@ -1735,7 +1895,7 @@ pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> 
         let me = node.me();
         let (mut got, mut skipped) = (0usize, 0usize);
         for m in home.members().into_iter().filter(|m| m.id != me) {
-            let Ok((theirs, _, _)) = node.peer_list(&m).await else { continue };
+            let Ok((theirs, _, _, _)) = node.peer_list(&m).await else { continue };
             for (key, st) in theirs {
                 for (slot, meta) in [("current", st.current.as_ref()), ("pinned", st.pinned.as_ref())] {
                     let Some(meta) = meta else { continue };
@@ -1787,4 +1947,53 @@ pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> 
     .await;
     ep.close().await;
     r
+}
+
+#[cfg(test)]
+mod version_tests {
+    #[tokio::test]
+    async fn a_slow_transfer_is_fine_but_a_stalled_one_fails() {
+        use tokio::io::AsyncWriteExt;
+        let stall = std::time::Duration::from_millis(300);
+        // Slow but moving: 10 chunks, 100 ms apart (1 s in all, well past the stall limit).
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            for _ in 0..10 {
+                tx.write_all(b"chunk").await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        });
+        let mut out = vec![];
+        assert_eq!(
+            super::copy_moving_within(&mut rx, &mut out, stall)
+                .await
+                .unwrap(),
+            50
+        );
+        // Stalled: the sender stays connected but sends nothing.
+        let (tx2, mut rx2) = tokio::io::duplex(64);
+        let e = super::copy_moving_within(&mut rx2, &mut out, stall)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("stalled"));
+        drop(tx2);
+    }
+    #[test]
+    fn friend_versions_are_explained() {
+        let me = crate::version::current();
+        assert!(super::version_warning("Ana", true, Some(me)).is_none());
+        assert!(
+            super::version_warning("Ana", false, None).is_none(),
+            "unreachable: nothing to say about versions"
+        );
+        assert!(super::version_warning("Ana", true, None)
+            .unwrap()
+            .contains("Update all"));
+        assert!(super::version_warning("Ana", true, Some("0.0.1"))
+            .unwrap()
+            .contains("Theirs updates itself"));
+        assert!(super::version_warning("Ana", true, Some("99.0.0"))
+            .unwrap()
+            .contains("This one updates itself"));
+    }
 }

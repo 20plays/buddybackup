@@ -1,8 +1,10 @@
+mod alerts;
 mod detect;
 mod group;
 mod home;
 mod net;
 mod node;
+mod release;
 mod sched;
 mod service;
 mod ui;
@@ -160,6 +162,47 @@ enum Cmd {
     /// Controller: manage enrolled agents from this machine.
     #[command(subcommand)]
     Ctl(CtlCmd),
+    /// Show or change this machine's settings (the app's Settings page does the same).
+    Settings {
+        /// Install new releases by itself: on or off.
+        #[arg(long)]
+        auto_update: Option<String>,
+        /// Where to send alerts (an ntfy topic URL or any URL that takes a POST). "off" clears it.
+        #[arg(long)]
+        alert_url: Option<String>,
+        /// Servers: how much each friend may store here, in GB.
+        #[arg(long)]
+        quota_gb: Option<f64>,
+        /// Servers: friend copies wanted of each item.
+        #[arg(long)]
+        copies: Option<usize>,
+    },
+    /// For the maintainer: make the release signing key, sign and check release binaries.
+    #[command(subcommand, hide = true)]
+    Release(ReleaseCmd),
+}
+
+#[derive(Subcommand)]
+enum ReleaseCmd {
+    /// Make a new release signing key (the secret goes to --out; the public key is printed).
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Sign release binaries (bb-<arch>-linux): writes <file>.sig beside each.
+    Sign {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        tag: String,
+        files: Vec<PathBuf>,
+    },
+    /// Check release binaries against their .sig files.
+    Verify {
+        #[arg(long)]
+        tag: String,
+        files: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -576,6 +619,74 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Ctl(c) => ctl_cmd(Home::resolve(cli.home)?, c),
+        Cmd::Settings {
+            auto_update,
+            alert_url,
+            quota_gb,
+            copies,
+        } => {
+            let home = Home::resolve(cli.home)?;
+            let auto_update = match auto_update.as_deref() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(x) => anyhow::bail!("--auto-update takes on or off, not `{x}`"),
+            };
+            let p = update::SettingsPatch {
+                auto_update,
+                alert_url: alert_url.map(|u| (u != "off").then_some(u)),
+                quota_bytes: quota_gb.map(|g| (g * 1e9) as u64),
+                copies,
+            };
+            if p.auto_update.is_some()
+                || p.alert_url.is_some()
+                || p.quota_bytes.is_some()
+                || p.copies.is_some()
+            {
+                println!("{}", update::apply_settings(&home, &p)?);
+            }
+            let s = update::settings(&home);
+            println!(
+                "automatic updates: {}",
+                if s.auto_update { "on" } else { "paused" }
+            );
+            println!(
+                "alerts go to: {}",
+                s.alert_url.as_deref().unwrap_or("nowhere (not set)")
+            );
+            if let (Some(q), Some(c)) = (s.quota_bytes, s.copies) {
+                println!("each friend may store: {:.1} GB", q as f64 / 1e9);
+                println!("friend copies of each item: {c}");
+            }
+            if let Some(a) = update::read_auto(&home).and_then(|a| a.note) {
+                println!("last automatic update check: {a}");
+            }
+            Ok(())
+        }
+        Cmd::Release(c) => match c {
+            ReleaseCmd::Keygen { out } => {
+                let public = release::keygen(&out)?;
+                println!("Secret signing key written to {} (back it up somewhere safe and offline; never commit it).", out.display());
+                println!(
+                    "Public key (goes in RELEASE_KEYS in crates/bb/src/release.rs):\n{public}"
+                );
+                Ok(())
+            }
+            ReleaseCmd::Sign { key, tag, files } => {
+                anyhow::ensure!(!files.is_empty(), "name the release binaries to sign");
+                for p in release::sign(&key, &tag, &files)? {
+                    println!("signed: {}", p.display());
+                }
+                Ok(())
+            }
+            ReleaseCmd::Verify { tag, files } => {
+                for f in &files {
+                    release::verify_file(&tag, f)?;
+                    println!("good signature: {}", f.display());
+                }
+                Ok(())
+            }
+        },
         other => local(other),
     }
 }
@@ -994,11 +1105,14 @@ fn node_resp(r: node::OwnerResp) -> Result<()> {
             for p in &s.peers {
                 if p.reachable {
                     println!(
-                        "  friend {:<12} holds {} of your items, {} of {} MB used",
+                        "  friend {:<12} holds {} of your items, {} of {} MB used, {}",
                         p.name,
                         p.holding,
                         p.used / 1_000_000,
-                        p.quota / 1_000_000
+                        p.quota / 1_000_000,
+                        p.version
+                            .as_deref()
+                            .map_or("an old bb (before 0.3)".to_string(), |v| format!("bb {v}"))
                     );
                 } else {
                     println!("  friend {:<12} UNREACHABLE", p.name);
