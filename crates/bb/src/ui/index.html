@@ -101,7 +101,7 @@ textarea { min-height:70px; resize:vertical; }
 .facts span:first-child { color:var(--muted); }
 .group { margin-top:22px; } .group p { color:var(--muted); font-size:13px; margin:4px 0 8px; }
 details { margin-top:18px; } summary { cursor:pointer; color:var(--muted); font-size:13px; } summary:hover { color:var(--ink); }
-pre.code { background:var(--panel); padding:12px 14px; font-family:var(--mono); font-size:12.5px; white-space:pre-wrap; word-break:break-all; margin-top:14px; user-select:all; }
+pre.code { background:var(--panel); padding:12px 14px; font-family:var(--mono); font-size:12.5px; white-space:pre-wrap; word-break:break-all; margin-top:14px; user-select:all; max-height:7.5em; overflow:auto; }
 
 #toast { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:var(--ink); color:var(--paper); padding:12px 18px; border-radius:3px; max-width:min(620px,92vw); display:none; white-space:pre-wrap; z-index:50; box-shadow:0 6px 24px #0006; }
 #toast.err { background:var(--red); color:#fff; } #toast button { margin-left:14px; background:none; border:0; color:inherit; text-decoration:underline; cursor:pointer; }
@@ -116,6 +116,8 @@ dialog.busy .btn { background:var(--rule) !important; }
 .working { position:relative; opacity:1 !important; }
 .working::before { content:""; display:inline-block; width:11px; height:11px; margin-right:8px; vertical-align:-1px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
 @keyframes spin { to { transform:rotate(360deg); } }
+.wait { margin:14px 0 4px; color:var(--muted); }
+.spin { display:inline-block; width:11px; height:11px; margin-right:8px; vertical-align:-1px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .8s linear infinite; }
 .btn.armed { background:var(--red); border-color:var(--red); color:#fff; }
 </style>
 </head>
@@ -393,8 +395,11 @@ async function addFind(id) {
   const down = res.filter(m => m.error).map(m => m.machine);
   if (wizCands.length === 1) return addPanel(k, wizCands[0]);
   if (wizCands.length > 1) return open(`${closeBtn}<h3>${esc(k.title)} is in a few places</h3><p class="muted">Which one do you want to protect?</p><div class="choices">${wizCands.map((c, n) => `<button class="choice" type="button" data-act="found" data-n="${n}"><b>${esc(c.machine)}</b><span>${esc(c.what)}${c.dir ? " · " + esc(c.dir) : ""}</span></button>`).join("")}</div>`);
-  open(`${closeBtn}<h3>Couldn't find ${esc(k.title)}</h3><p class="muted">I looked on ${wizMachine ? esc(wizMachine) : multi() ? "your computers" : "this computer"}${down.length ? ` (couldn't reach ${esc(down.join(", "))})` : ""}. If it runs on a server or in a container that isn't added yet, add that computer first and I'll look there.</p>
-    <div class="choices"><button class="choice" type="button" data-act="enroll"><b>Add the computer it runs on</b><span>One command to paste there</span></button>
+  const where = wizMachine ? esc(wizMachine) : multi() ? "your computers" : "this computer", miss = down.length ? ` (couldn't reach ${esc(down.join(", "))})` : "";
+  open(`${closeBtn}<h3>Couldn't find ${esc(k.title)}</h3><p class="muted">${wizMachine && !down.length
+    ? `${where} is connected, but ${esc(k.title)} isn't there. If it runs in its own container, add that container too (run the command inside it), or tell me the folder.`
+    : `I looked on ${where}${miss}. If it runs on a server or in a container that isn't added yet, add that computer first and I'll look there.`}</p>
+    <div class="choices"><button class="choice" type="button" data-act="enroll-for"><b>Add the computer it runs on</b><span>One command to paste there</span></button>
     <button class="choice" type="button" data-act="manual"><b>I know where it is</b><span>Type the folder</span></button></div>`);
 }
 // A name no computer here already uses for something (the server tells them apart by name).
@@ -545,19 +550,62 @@ function pairDlg() {
 function codeDlg(title, text, note) {
   open(`${closeBtn}<h3>${esc(title)}</h3><p class="muted">${esc(note)}</p><pre class="code" id="codebox">${esc(text)}</pre><div class="actions"><button class="btn" type="button" data-act="copy">Copy</button></div>`);
 }
-function enrollDlg() {
-  const nodes = data.machines.filter(m => m.node);
-  const cmd = nodes.length ? `<div class="group"><b>A server or container that runs an app</b>
-    <p class="muted">Vaultwarden, Forgejo, Gitea in their own container? We'll make one command. Paste it into that container's shell and it installs everything.</p>
+// Adding a computer: make its command, wait for it to connect, add it, then carry on with
+// whatever the person was protecting (or offer to protect something on it).
+let joinWait = 0;
+function enrollDlg(forApp) {
+  if (!forApp) wiz = null;
+  const nodes = data.machines.filter(m => m.node), app = wiz ? wiz.title : "";
+  const head = `${closeBtn}<h3>${app ? "Add the computer " + esc(app) + " runs on" : "Add a computer"}</h3>`;
+  const paste = `<details id="e-paste"><summary>Already have a code starting with bbenr1-?</summary>
+    <label for="e-t">Code</label><input type="text" id="e-t" placeholder="bbenr1-…">
+    <label for="e-n">What do you call it?</label><input type="text" id="e-n" placeholder="${esc(wiz ? wiz.id : "server")}">
+    <label for="e-a">Address on your home network (only if it can't be found by itself)</label><input type="text" id="e-a" placeholder="192.168.1.20:4000">
+    <div class="actions"><button class="btn" type="button" data-act="enroll-go">Add computer</button></div></details>`;
+  if (!nodes.length) return open(`${head}<p class="muted">Connect your server first (on Home). Computers you add send their encrypted copies to it.</p>${paste}`);
+  // Nothing to choose: make the command straight away.
+  if (nodes.length === 1 && data.has_agent) return makeCommand(nodes[0].name);
+  open(`${head}<p class="muted">We'll make one command. Paste it into that computer's or container's shell and it installs everything.</p>
     ${nodes.length > 1 ? `<label for="e-nd">Send its copies to</label><select id="e-nd">${nodes.map(n => `<option>${esc(n.name)}</option>`).join("")}</select>` : ""}
     ${data.has_agent ? "" : `<label for="e-k">Your public key (the age1pq1… line shown when you made your keys)</label><input type="text" id="e-k" placeholder="age1pq1…">`}
-    <div class="actions"><button class="btn" type="button" data-act="machine-command">Make the command</button></div></div>` : `<p class="muted">To add a server or container that runs an app, connect your server first (on Home).</p>`;
-  open(`${closeBtn}<h3>Add a computer</h3>${cmd}
-    <div class="group"><b>Already ran the command there?</b><p class="muted">It printed a code starting with <span class="mono">bbenr1-</span>. Paste it here.</p>
+    <div class="actions"><button class="btn" type="button" data-act="machine-command">Make the command</button></div>${paste}`);
+}
+async function makeCommand(node, key) {
+  open(`<h3>Making the command…</h3>`); setBusy(true);
+  let cmd = null;
+  try { cmd = (await api("/api/do", { op: "machine-command", machine: node, arg: key || "" })).text; } catch (e) { setBusy(false); toast(e.message, true); return enrollDlg(!!wiz); }
+  setBusy(false);
+  const code = (cmd.match(/--node (\S+)/) || [])[1], app = wiz ? wiz.title : "";
+  open(`${closeBtn}<h3>${app ? "Add the computer " + esc(app) + " runs on" : "Add a computer"}</h3>
+    <p class="muted">Run this as root on that computer${app ? " (or inside the container " + esc(app) + " runs in; for LXC: <span class=\"mono\">lxc exec &lt;container&gt; -- sh</span>, then paste)" : " or inside the container"}. It installs bb and starts it at boot.</p>
+    <pre class="code" id="codebox">${esc(cmd)}</pre><button class="btn sm" type="button" data-act="copy">Copy command</button>
+    <p class="wait" id="e-wait"><span class="spin"></span> Waiting for it to connect… this page carries on by itself.</p>
+    <details id="e-paste"><summary>It printed a code instead?</summary>
     <label for="e-t">Code</label><input type="text" id="e-t" placeholder="bbenr1-…">
-    <label for="e-n">What do you call it?</label><input type="text" id="e-n" placeholder="forgejo">
-    <details><summary>More</summary><label for="e-a">Address on your home network (only if it can't be found by itself)</label><input type="text" id="e-a" placeholder="192.168.1.20:4000"></details>
-    <div class="actions"><button class="btn" type="button" data-act="enroll-go">Add computer</button></div></div>`);
+    <label for="e-n">What do you call it?</label><input type="text" id="e-n" placeholder="${esc(wiz ? wiz.id : "server")}">
+    <div class="actions"><button class="btn" type="button" data-act="enroll-go">Add computer</button></div></details>
+    <p class="muted" style="font-size:13px">The command works once and expires in 24 hours.</p>`);
+  if (code) waitJoin(node, code);
+}
+async function waitJoin(node, code) {
+  const me = ++joinWait;
+  while (me === joinWait && dlg().open && $("#e-wait")) {
+    await new Promise(r => setTimeout(r, 3000));
+    if (me !== joinWait || !dlg().open || !$("#e-wait") || busy) continue;
+    let r;
+    // It may connect to the server a moment before it can be reached itself: keep trying.
+    try { r = JSON.parse((await api("/api/do", { op: "machine-joined", machine: node, arg: code })).text); } catch (e) { if ($("#e-wait")) $("#e-wait").innerHTML = `<span class="spin"></span> It's connecting… (${esc(e.message)})`; continue; }
+    if (r.old) { $("#e-wait").textContent = "When it's done, it prints a code: paste it below."; $("#e-paste").open = true; return; }
+    if (r.name) return joined(r.name);
+  }
+}
+// A computer was just added: go on with what the person was doing.
+async function joined(name) {
+  joinWait++; await load();
+  if (wiz && wiz.detect) { toast(name + " is added. Looking for " + wiz.title + " there…"); wizMachine = name; return addFind(wiz.id); }
+  if (wiz) { toast(name + " is added."); wizMachine = name; return addPanel(wiz, null); }
+  open(`${closeBtn}<h3>${esc(name)} is added</h3><p class="muted">It backs up to your server once you choose what to protect on it.</p>
+    <div class="actions"><button class="btn" type="button" data-act="add-on" data-m="${esc(name)}">Protect something on it</button></div>`);
 }
 
 // ---- actions --------------------------------------------------------------------------
@@ -672,11 +720,17 @@ document.addEventListener("click", async (e) => {
     case "invite": { const r = await run({ op: "invite", machine: m }, "Making an invite…", () => "", true); return invited(r, "Invite a friend", "Send this to your friend. It works once and expires in 24 hours."); }
     case "recovery-ticket": { const r = await run({ op: "recovery-ticket", machine: m }, "Making a ticket…", () => "", true); return invited(r, "Recovery ticket", "Keep this somewhere safe. It holds no secrets, but together with your 24 words it gets you back in."); }
     case "enroll": enrollDlg(); return;
+    case "enroll-for": enrollDlg(true); return;
     case "repair": pairDlg(); return;
     case "pair": { const c = ($("#p-c") || {}).value || ""; if (!c.trim()) { toast("Paste the code your server printed.", true); return; } await run({ op: "pair", ticket: c.trim() }, "Connecting to your server…", () => "Connected."); return; }
     case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved", machine: ob().server }, "…", () => ""); return;
-    case "machine-command": { const nd = ($("#e-nd") || {}).value || nodeName(); const r = await run({ op: "machine-command", machine: nd, arg: ($("#e-k") || {}).value || "" }, "Making the command…", () => "", true); if (r) { untoast(); codeDlg("Run this in the container", r, "Run this as root inside the container (for LXC: lxc exec <container> -- sh, then paste). It downloads bb, sets everything up, starts at boot, and prints a short code to paste back into Add a computer. It works once and expires in 24 hours."); } return; }
-    case "enroll-go": await run({ op: "enroll", ticket: $("#e-t").value.trim(), name: $("#e-n").value.trim(), addr: ($("#e-a") || {}).value || "" }, "Adding…", (x) => x); return;
+    case "machine-command": return makeCommand(($("#e-nd") || {}).value || nodeName(), ($("#e-k") || {}).value || "");
+    case "enroll-go": {
+      const name = $("#e-n").value.trim() || $("#e-n").placeholder;
+      if (!$("#e-t").value.trim()) { toast("Paste the code it printed.", true); return; }
+      const r = await run({ op: "enroll", ticket: $("#e-t").value.trim(), name, addr: ($("#e-a") || {}).value || "" }, "Adding…", () => "", true);
+      if (r !== null) joined(name); return;
+    }
     case "copy": try { await navigator.clipboard.writeText($("#codebox").textContent); toast("Copied."); } catch (e) { const r = document.createRange(); r.selectNodeContents($("#codebox")); getSelection().removeAllRanges(); getSelection().addRange(r); toast("Press Ctrl+C to copy."); } return;
   }
 });

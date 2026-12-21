@@ -50,7 +50,8 @@ HOME="$T/h2" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" -
 echo "garbage" > "$REL/bb-$A-linux"; HOME="$T/h3" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" > "$T/bad.out" 2>&1 && fail "installer accepted a bad download" || grep -q "checksum mismatch" "$T/bad.out" && pass "a corrupted download is refused"
 TICKET="$(grep -o 'bbenr1-[A-Za-z0-9_-]*' "$T/conn.out" | tail -1)"
 [ -n "$TICKET" ] && pass "it printed a code to paste back" || fail "no ticket printed"
-[ "$(grep -c . "$T/conn.out")" -le 3 ] && pass "the installer output is just the code to paste" || { cat "$T/conn.out"; fail "noisy installer"; }
+[ "$(grep -c . "$T/conn.out")" -le 4 ] && pass "the installer output is short" || { cat "$T/conn.out"; fail "noisy installer"; }
+grep -q "adds this computer by itself" "$T/conn.out" && pass "it says the page picks it up by itself" || { cat "$T/conn.out"; fail "no hand-back note"; }
 HOME="$T/h2" "$T/h2/.local/bin/bb" --home "$C" connect --key "$KEY" > "$T/conn2.out" 2>&1 && pass "running it again is harmless" || { cat "$T/conn2.out"; fail "second connect"; }
 mkdir -p "$T/vw"; sqlite3 "$T/vw/db.sqlite3" "CREATE TABLE c(n); INSERT INTO c VALUES (1);"; echo k > "$T/vw/rsa_key.pem"
 (HOME="$T/h2" BB_DETECT_DIRS="$T/vw" "$BB" --home "$C" run > "$T/c.log" 2>&1 & echo $! > "$T/c.pid"); PIDS="$PIDS $(cat "$T/c.pid")"
@@ -58,13 +59,20 @@ wait_for "$T/c.log" "listening on" || fail "container agent did not start"
 CADDR="$(cat "$C/local-addr")"
 
 echo "== back on the page"
-post "{\"op\":\"enroll\",\"ticket\":\"$TICKET\",\"name\":\"vault\",\"addr\":\"$CADDR\"}" | grep -q Enrolled && pass "container added" || fail "enroll"
+# The page polls the server with the command's code: the container left its own ticket there.
+post '{"op":"machine-joined","machine":"srv","arg":"bbenr1-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}' | grep -q '"text":"{}"' && pass "an unknown code is just 'not yet'" || fail "unknown code"
+J="$(post "{\"op\":\"machine-joined\",\"machine\":\"srv\",\"arg\":\"$CODE\",\"addr\":\"$CADDR\"}")"
+NAME="$(printf '%s' "$J" | python3 -c 'import json,sys; print(json.loads(json.load(sys.stdin)["text"]).get("name",""))')"
+[ -n "$NAME" ] && pass "the page added the container by itself, as '$NAME'" || { echo "$J"; fail "machine-joined"; }
+post "{\"op\":\"machine-joined\",\"machine\":\"srv\",\"arg\":\"$CODE\",\"addr\":\"$CADDR\"}" | grep -qi "already used" && pass "the handed-back ticket works once" || fail "hand-back reused"
+post "{\"op\":\"enroll\",\"ticket\":\"$TICKET\",\"name\":\"vault2\",\"addr\":\"$CADDR\"}" | grep -qi "already used" && pass "the printed code was the same one-time ticket" || fail "printed ticket still works"
+post "{\"op\":\"rename-machine\",\"machine\":\"$NAME\",\"name\":\"vault\"}" >/dev/null
 D1="$(post '{"op":"detect","plugin":"vaultwarden"}')"
 echo "$D1" | python3 -c '
 import json,sys
 r={m["machine"]:m for m in json.loads(json.load(sys.stdin)["text"])}
-assert not r["this computer"].get("found") and not r["srv"].get("found"), r
-f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop" || fail "detect: $D1"
+assert not r["this computer"].get("found") and "srv" not in r, r
+f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop, and skips the storage-only server" || fail "detect: $D1"
 post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "app protected from the page" || fail "add item"
 R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
 rm -rf "$T/vw"

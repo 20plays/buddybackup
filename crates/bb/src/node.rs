@@ -164,6 +164,10 @@ pub enum OwnerReq {
     },
     /// A one-time ticket so one of the owner's own machines (an agent in a container) can use this node.
     MachineTicket,
+    /// Has the machine given this machine ticket connected? (Its host name and a ticket for us.)
+    Joined {
+        code: String,
+    },
     /// Remove a friend from the group (creator only).
     Remove {
         name: String,
@@ -1193,6 +1197,7 @@ pub async fn owner_local(
             OwnerReq::Invite
             | OwnerReq::RecoveryTicket
             | OwnerReq::MachineTicket
+            | OwnerReq::Joined { .. }
             | OwnerReq::Phrase
             | OwnerReq::PhraseDone
             | OwnerReq::Join { .. }
@@ -1284,6 +1289,12 @@ async fn owner_local_inner(
         OwnerReq::Join { invite, name, addr } => OwnerResp::Ok { note: join(&node.home, &invite, &name, addr.filter(|a| !a.is_empty())).await? },
         OwnerReq::RecoveryTicket => OwnerResp::Ok { note: make_recovery_ticket(&node.home)? },
         OwnerReq::MachineTicket => OwnerResp::Ok { note: crate::net::make_ticket(&node.home, crate::net::TicketFor::Agent)? },
+        OwnerReq::Joined { code } => OwnerResp::Ok {
+            note: match crate::net::find_join(&node.home, &code)? {
+                Some((name, ticket)) => serde_json::json!({ "name": name, "ticket": ticket }).to_string(),
+                None => String::new(),
+            },
+        },
         OwnerReq::Remove { name } => OwnerResp::Ok { note: remove_member(node, &name).await? },
         OwnerReq::Sync => {
             let s = node.sync().await?;

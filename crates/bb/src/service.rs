@@ -294,19 +294,27 @@ pub fn connect(
             &key,
         ])?;
     }
+    // Made first so linking can leave it on the node: the page that made this command picks it
+    // up from there and finishes by itself. The printed copy is for when it can't.
+    let ticket = crate::net::make_ticket(home, crate::net::TicketFor::Controller)?;
+    let mut handed = false;
     if home.config()?.agent.and_then(|a| a.node).is_none() {
         let t = node_ticket.context(
             "this machine isn't linked to your storage yet: add --node <code> from the page",
         )?;
-        let mut a = vec!["agent", "link-node", t.as_str()];
+        let mut a = vec!["agent", "link-node", t.as_str(), "--back", ticket.as_str()];
         if let Some(x) = addr.as_deref() {
             a.extend(["--addr", x]);
         }
         run(&a)?;
+        handed = true;
     }
     install_and_tell(home, Kind::Server);
-    let ticket = crate::net::make_ticket(home, crate::net::TicketFor::Controller)?;
-    println!("Paste this on the Buddybackup page:\n\n{ticket}\n");
+    if handed {
+        println!("Done. The Buddybackup page adds this computer by itself within a few seconds.\nIf it doesn't, paste this code there:\n\n{ticket}\n");
+    } else {
+        println!("Paste this on the Buddybackup page:\n\n{ticket}\n");
+    }
     Ok(())
 }
 

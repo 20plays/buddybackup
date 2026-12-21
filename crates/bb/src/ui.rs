@@ -858,7 +858,14 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                     Ok(Resp::Err(e)) => json!({"machine": m.name, "error": e}),
                     Ok(_) => json!({"machine": m.name, "found": []}),
                     // Computers that only store backups for friends have no agent: nothing to look at.
-                    Err(e) if format!("{e:#}").contains("runs no agent") => continue,
+                    // (A storage-only server doesn't even speak the agent protocol.)
+                    Err(e)
+                        if ["runs no agent", "support any known protocol"]
+                            .iter()
+                            .any(|x| format!("{e:#}").contains(x)) =>
+                    {
+                        continue
+                    }
                     Err(e) => json!({"machine": m.name, "error": format!("{e:#}")}),
                 });
             }
@@ -1016,6 +1023,42 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 install_url()
             )
         }
+        "machine-joined" => {
+            // The page waits on this after showing a container's command: once that machine has
+            // connected to the server, add it here under its own host name.
+            let code = a.arg.clone().context("which command?")?;
+            let note = match net::ask_node(
+                home,
+                &need_m()?,
+                OwnerReq::Joined {
+                    code: code.trim().to_string(),
+                },
+                None,
+            )
+            .await
+            {
+                Ok(OwnerResp::Ok { note }) => note,
+                // A server from before this existed: the person pastes the printed code instead.
+                Ok(_) | Err(_) => "old".to_string(),
+            };
+            if note == "old" {
+                json!({ "old": true }).to_string()
+            } else if note.is_empty() {
+                json!({}).to_string()
+            } else {
+                let j: Value = serde_json::from_str(&note)?;
+                let ticket = j["ticket"].as_str().context("unexpected answer")?;
+                let name = free_agent_name(home, j["name"].as_str().unwrap_or(""));
+                net::enroll(
+                    home,
+                    ticket,
+                    &name,
+                    a.addr.clone().filter(|x| !x.is_empty()),
+                )
+                .await?;
+                json!({ "name": name }).to_string()
+            }
+        }
         "invite" | "recovery-ticket" => {
             let req = if a.op == "invite" {
                 OwnerReq::Invite
@@ -1108,4 +1151,32 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
         other => anyhow::bail!("unknown action `{other}`"),
     };
     Ok(json!({"ok": true, "text": text}))
+}
+
+/// A name for a newly added computer from its host name, not used by any computer here yet.
+fn free_agent_name(home: &Home, host: &str) -> String {
+    let mut base: String = host
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    base = base.trim_matches('-').chars().take(32).collect();
+    if base.is_empty() || base == "localhost" {
+        base = "server".into();
+    }
+    let taken: std::collections::HashSet<String> =
+        home.agents().into_iter().map(|a| a.name).collect();
+    if !taken.contains(&base) {
+        return base;
+    }
+    (2..)
+        .map(|i| format!("{base}-{i}"))
+        .find(|n| !taken.contains(n))
+        .unwrap()
 }

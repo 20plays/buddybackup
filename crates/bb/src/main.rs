@@ -273,6 +273,9 @@ enum AgentCmd {
         local: bool,
         #[arg(long)]
         addr: Option<String>,
+        /// A controller ticket of this machine's, left on the node for the page to pick up.
+        #[arg(long, hide = true)]
+        back: Option<String>,
     },
     /// Make a one-time ticket (valid 24 hours) that lets one controller enroll.
     Ticket,
@@ -912,6 +915,7 @@ fn agent_cmd(home: Home, c: AgentCmd) -> Result<()> {
             ticket,
             local,
             addr,
+            back,
         } => {
             let cfg = home.config()?;
             anyhow::ensure!(cfg.agent.is_some(), "run `bb agent init` first");
@@ -926,7 +930,7 @@ fn agent_cmd(home: Home, c: AgentCmd) -> Result<()> {
                 }
             } else {
                 let t = ticket.context("give a ticket from `bb node ticket`, or --local")?;
-                let id = rt()?.block_on(net::enroll_raw(&home, &t, addr.clone()))?;
+                let id = rt()?.block_on(net::enroll_raw(&home, &t, addr.clone(), back))?;
                 home::NodeRef { id, addr }
             };
             home.edit_config(|cfg| {

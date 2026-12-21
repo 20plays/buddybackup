@@ -207,6 +207,41 @@ struct EnrollReq {
     /// "controller" (default) or "agent" (an agent linking itself to a node).
     #[serde(default = "default_kind")]
     kind: String,
+    /// An agent linking itself can hand over a controller ticket of its own, so the page that
+    /// made the command can finish adding it without the person pasting a code back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    back: Option<String>,
+}
+
+/// An agent that redeemed one of this node's machine codes and left a ticket for the owner.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Join {
+    token: String,
+    name: String,
+    back: String,
+    at: u64,
+}
+
+fn joins(home: &Home) -> Vec<Join> {
+    let now = home::now();
+    let v: Vec<Join> = std::fs::read(home.0.join("joins.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    v.into_iter()
+        .filter(|j| j.at + TICKET_TTL_SECS > now)
+        .collect()
+}
+
+/// Has the machine given `code` (a machine ticket made here) connected yet? Returns its host
+/// name and the ticket it left for the owner. Kept until it expires: the machine may still be
+/// starting when the owner first asks, and the ticket itself only works once anyway.
+pub fn find_join(home: &Home, code: &str) -> Result<Option<(String, String)>> {
+    let (_, token) = parse_ticket(code)?;
+    Ok(joins(home)
+        .into_iter()
+        .find(|j| j.token == token)
+        .map(|j| (j.name, j.back)))
 }
 
 fn default_kind() -> String {
@@ -1236,6 +1271,15 @@ impl Enroll {
             cs.retain(|c| c.id != peer);
             cs.push(Controller { id: peer.clone(), name: req.name.clone(), kind: kind.into() });
             home.save_controllers(&cs)?;
+            // Only a ticket made by the very machine that is linking is kept for the owner.
+            if let Some(back) = req.back.as_deref().filter(|_| kind == "agent") {
+                if ticket_issuer(back).is_ok_and(|id| id == peer) {
+                    let mut v = joins(&home);
+                    v.retain(|j| j.token != t.token);
+                    v.push(Join { token: t.token.clone(), name: req.name.clone(), back: back.to_string(), at: home::now() });
+                    home::write_private(&home.0.join("joins.json"), &serde_json::to_string(&v)?)?;
+                }
+            }
             eprintln!("enrolled {kind} `{}` ({})", req.name, &peer[..8]);
             Ok(())
         })
@@ -1320,9 +1364,14 @@ pub(crate) async fn dial(ep: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> Resu
 }
 
 /// Redeem a ticket on its issuer and return the issuer's node id (used by `link-node`).
-pub async fn enroll_raw(home: &Home, ticket: &str, addr: Option<String>) -> Result<String> {
+pub async fn enroll_raw(
+    home: &Home,
+    ticket: &str,
+    addr: Option<String>,
+    back: Option<String>,
+) -> Result<String> {
     let (id, token) = parse_ticket(ticket)?;
-    redeem(home, id, token, addr, "agent").await?;
+    redeem(home, id, token, addr, "agent", back).await?;
     Ok(id.to_string())
 }
 
@@ -1332,6 +1381,7 @@ async fn redeem(
     token: String,
     addr: Option<String>,
     kind: &str,
+    back: Option<String>,
 ) -> Result<()> {
     let ep = if kind == "agent" {
         endpoint(home, vec![]).await?
@@ -1348,6 +1398,7 @@ async fn redeem(
         token,
         name: hostname_hint(),
         kind: kind.to_string(),
+        back,
     })?)
     .await?;
     send.finish()?;
@@ -1367,7 +1418,7 @@ pub async fn enroll(home: &Home, ticket: &str, name: &str, addr: Option<String>)
         !home.agents().iter().any(|a| a.name == name),
         "you already have an agent called `{name}`"
     );
-    redeem(home, id, token, addr.clone(), "controller").await?;
+    redeem(home, id, token, addr.clone(), "controller", None).await?;
     let mut agents = home.agents();
     agents.push(AgentRef {
         name: name.to_string(),
