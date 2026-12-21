@@ -362,8 +362,9 @@ impl State {
             }
         }
         for r in other.records {
-            if self.extra.records.len() >= MAX_RECORDS {
-                break;
+            // Invites are capped against a flood; removals and leaves always get through.
+            if r.kind == Kind::Add && self.extra.records.len() >= MAX_RECORDS {
+                continue;
             }
             if !self.extra.records.iter().any(|x| x.sig == r.sig)
                 && verify_record(&group, &r).is_ok()

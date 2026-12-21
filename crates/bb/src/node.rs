@@ -1612,7 +1612,13 @@ async fn handle_peer(
                             });
                         }
                     }
-                    PeerResp::Ok
+                    // Answer with what we now hold, so a sender can see we kept it (versions
+                    // before 0.4 answer a bare Ok and drop what they don't understand).
+                    PeerResp::Group {
+                        members: node.home.group_base(),
+                        meta: node.home.group_meta(),
+                        extra: node.home.group_extra(),
+                    }
                 }
                 Err(e) => PeerResp::Err(format!("{e:#}")),
             }
@@ -1774,7 +1780,7 @@ async fn push_members(node: &Node, st: &crate::group::State, skip: Option<&str>)
         .iter()
         .filter(|m| m.id != me && Some(m.id.as_str()) != skip)
     {
-        if let Ok(PeerResp::Ok) = node
+        if let Ok(PeerResp::Ok | PeerResp::Group { .. }) = node
             .call(
                 m,
                 &PeerReq::SetMembers {
@@ -1841,12 +1847,25 @@ pub async fn leave_group(node: &Node) -> Result<String> {
         return Ok("You're the only one in your group; there's nothing to leave.".into());
     }
     let _g = node.lock.lock().await;
-    let (st, _) = crate::group::leave_record(&node.home)?;
-    let told = push_members(node, &st, None).await;
-    // At least one must hear it; they pass it on to the rest.
+    let (st, rec) = crate::group::leave_record(&node.home)?;
+    // Count only friends who kept the record: versions before 0.4 answer "ok" but drop it.
+    let mut kept = 0;
+    for m in node.home.members().iter().filter(|m| m.id != me) {
+        let req = PeerReq::SetMembers {
+            members: st.base.clone(),
+            meta: st.meta.clone(),
+            extra: st.extra.clone(),
+        };
+        if let Ok(PeerResp::Group { extra, .. }) = node.call(m, &req, None, None).await {
+            if extra.records.iter().any(|r| r.sig == rec.sig) {
+                kept += 1;
+            }
+        }
+    }
+    // At least one must have it; they pass it on to the rest.
     ensure!(
-        told > 0,
-        "couldn't reach anyone in the group to tell them; try again when a friend's server is online"
+        kept > 0,
+        "couldn't reach anyone in the group who can take this (friends on a version before 0.4 can't); try again when a friend's server is online and updated"
     );
     crate::group::first_list(&node.home, &mine)?;
     Ok("You left the group. Your friends delete their copies of your backups after 6 hours, and you delete theirs. Invite friends or join another group to have copies kept again.".into())
