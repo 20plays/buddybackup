@@ -41,7 +41,8 @@ mk() { sed -e "s|^data_dir = .*|data_dir = \"$T/fg-data\"|" \
     -e "s|^dump = .*|dump = \"printf 'PKFULL-with-repos' > \\\\\"\$BB_STAGE/forgejo-dump.zip\\\\\"\"|" \
     -e "s|^dump_no_repos = .*|dump_no_repos = \"printf 'PKNOREPOS' > \\\\\"\$BB_STAGE/forgejo-dump.zip\\\\\"\"|" \
     -e "s|^repos_dir = .*|repos_dir = \"$T/repos\"|" -e "s|^repos_cap_mb = .*|repos_cap_mb = $2|" -e "s|^repos_mode = .*|repos_mode = \"$1\"|" \
-    "$ROOT/plugins/forgejo.toml" | sed 's|hex = "504b0304"|hex = "504b"|' > "$T/forgejo.toml"; }
+    "$ROOT/plugins/forgejo.toml" | sed 's|hex = "504b0304"|hex = "504b"|' > "$T/forgejo.toml"
+  [ "${3:-}" = keep ] || sed -i "/^repos_dir_cmd = '''/,/^'''\$/d" "$T/forgejo.toml"; }
 mk tips 1024
 "$BB" backup "$T/forgejo.toml" --store "$T/s2" --recipient "$PUB" > "$T/o"
 "$BB" restore "$T/forgejo.toml" --store "$T/s2" --identity "$ID" --to "$T/fg-out" >/dev/null
@@ -69,6 +70,22 @@ printf '#!/bin/sh\n[ -f "$FAKE_FAIL" ] && { echo "Failed to load config: permiss
 DUMP="$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['source']['dump'])" "$ROOT/plugins/forgejo.toml")"
 BB_APP_INI="$T/fapp.ini" PATH="$FB:$PATH" BB_STAGE="$T/fstage" sh -c "$DUMP" && [ "$(cat "$T/fstage/forgejo-dump.zip")" = PKdump ] && pass "forgejo dump finds its settings file and program" || fail "forgejo dump discovery"
 touch "$T/ffail"; E="$(FAKE_FAIL="$T/ffail" BB_APP_INI="$T/fapp.ini" PATH="$FB:$PATH" BB_STAGE="$T/fstage" sh -c "$DUMP" 2>&1)" && fail "failed dump reported success" || { echo "$E" | grep -q "permission denied" && pass "a failing dump shows the program's own error" || fail "no stderr: $E"; }
+# The repositories folder comes from app.ini, not the plugin's guess (Docker keeps them in /data/git/repositories).
+RCMD="$(python3 -c "import tomllib,sys;print(tomllib.load(open(sys.argv[1],'rb'))['source']['repos_dir_cmd'])" "$ROOT/plugins/forgejo.toml")"
+printf 'RUN_USER = git\n[repository]\nROOT = %s\n[repository.local]\nLOCAL_COPY_PATH = /nope\n' "$T/repos" > "$T/rapp.ini"
+[ "$(BB_APP_INI="$T/rapp.ini" sh -c "$RCMD")" = "$T/repos" ] && pass "repositories folder read from [repository] ROOT in app.ini" || fail "ROOT not read"
+mkdir -p "$T/wp/rel-repos"; printf 'WORK_PATH = %s\n[repository]\nROOT = "rel-repos"\r\n' "$T/wp" > "$T/rapp2.ini"
+[ "$(BB_APP_INI="$T/rapp2.ini" sh -c "$RCMD")" = "$T/wp/rel-repos" ] && pass "a relative ROOT is under WORK_PATH (quotes and CRLF ignored)" || fail "relative ROOT: $(BB_APP_INI="$T/rapp2.ini" sh -c "$RCMD" 2>&1)"
+mkdir -p "$T/wp/data/gitea-repositories"; printf 'WORK_PATH = %s\n[server]\nDOMAIN = x\n' "$T/wp" > "$T/rapp3.ini"
+[ "$(BB_APP_INI="$T/rapp3.ini" sh -c "$RCMD")" = "$T/wp/data/gitea-repositories" ] && pass "without ROOT, the app's default folder under its data path is found" || fail "default ROOT"
+printf '[repository]\nROOT = %s/missing\n' "$T" > "$T/rapp4.ini"
+E="$(BB_APP_INI="$T/rapp4.ini" sh -c "$RCMD" 2>&1)" && fail "missing ROOT accepted" || { echo "$E" | grep -q "$T/missing" && pass "a ROOT that isn't there is named in the error" || fail "bad error: $E"; }
+# ...and a whole backup with the shipped discovery and a wrong repos_dir still gets every repository.
+mk tips 1024 keep; sed -i "s|^repos_dir = .*|repos_dir = \"$T/not-here\"|" "$T/forgejo.toml"
+BB_APP_INI="$T/rapp.ini" "$BB" backup "$T/forgejo.toml" --store "$T/s-ini" --recipient "$PUB" > "$T/o" 2>&1 || fail "backup with app.ini ROOT: $(cat "$T/o")"
+"$BB" restore "$T/forgejo.toml" --store "$T/s-ini" --identity "$ID" --to "$T/fg-ini" >/dev/null && [ -f "$T/fg-ini/repos-tips/owner/proj.git.tar" ] && pass "a backup finds the repositories through app.ini when repos_dir is wrong" || fail "no tips via app.ini"
+BB_APP_INI="$T/rapp4.ini" "$BB" backup "$T/forgejo.toml" --store "$T/s-ini" --recipient "$PUB" > "$T/o" 2>&1 && fail "backup with missing repos succeeded" || { grep -q "couldn't find the git repositories" "$T/o" && grep -q "$T/missing" "$T/o" && pass "a backup that can't find the repositories says where it looked" || fail "bad error: $(cat "$T/o")"; }
+mk full 1024 keep; BB_APP_INI="$T/rapp4.ini" "$BB" backup "$T/forgejo.toml" --store "$T/s-ini-full" --recipient "$PUB" > "$T/o" 2>&1 && grep -q "without the size cap" "$T/o" && pass "full mode still backs up when the repositories can't be found (warning, no size cap)" || fail "full mode blocked by discovery: $(cat "$T/o")"
 for n in forgejo gitea 1password; do :; done
 "$BB" plugins > "$T/o"; grep -q gitea "$T/o" && grep -q onepassword "$T/o" && pass "gitea and onepassword are built in"
 
@@ -97,6 +114,7 @@ s = re.sub(r'^data_dir = .*$', f'data_dir = "{t}/fg3-data"', s, flags=re.M)
 s = re.sub(r'^dump = .*$', f'dump = "cp {t}/{zp} \\"$BB_STAGE/forgejo-dump.zip\\""', s, flags=re.M)
 s = re.sub(r'^dump_no_repos = .*$', f'dump_no_repos = "cp {t}/norepos.zip \\"$BB_STAGE/forgejo-dump.zip\\""', s, flags=re.M)
 s = re.sub(r'^repos_dir = .*$', f'repos_dir = "{t}/repos"', s, flags=re.M)
+s = re.sub(r"(?ms)^repos_dir_cmd = '''.*?^'''\n", "", s)
 s = re.sub(r'^repos_mode = .*$', f'repos_mode = "{mode}"', s, flags=re.M)
 s = s.replace('hex = "504b0304"', 'hex = "504b"')
 s = re.sub(r'^(stop|start|health) = .*$', r'\1 = "true"', s, flags=re.M)

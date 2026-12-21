@@ -13,13 +13,39 @@ description = "Forgejo via `forgejo dump` (database, settings, issues and PRs; g
 data_dir = "/var/lib/forgejo/restore"
 # $BB_STAGE is a private scratch folder bb makes for the dump. The dump runs as the user
 # Forgejo runs as and streams to stdout (`--file -`), so that user never needs access to it.
-dump = 'cd /; for f in "$BB_APP_INI" /etc/forgejo/app.ini /data/gitea/conf/app.ini /var/lib/forgejo/custom/conf/app.ini /etc/gitea/app.ini /var/lib/gitea/custom/conf/app.ini /home/git/forgejo/custom/conf/app.ini; do [ -f "$f" ] && C=$f && break; done; [ -n "$C" ] || { echo "bb: cannot find the Forgejo settings file (app.ini) in the usual places" >&2; exit 1; }; B=$(command -v forgejo || command -v gitea) || { echo "bb: cannot find the forgejo program on this computer" >&2; exit 1; }; U=$(sed -n "s/^RUN_USER *= *//p" "$C" | head -1 | tr -d "\r"); U=${U:-git}; if [ "$(id -u)" = 0 ] && id "$U" >/dev/null 2>&1; then su -s /bin/sh "$U" -c "$B dump --config $C --type zip --skip-log --file -"; else "$B" dump --config "$C" --type zip --skip-log --file -; fi > "$BB_STAGE/forgejo-dump.zip"'
+dump = 'cd /; for f in "$BB_APP_INI" /etc/forgejo/app.ini /data/gitea/conf/app.ini /var/lib/forgejo/custom/conf/app.ini /etc/gitea/app.ini /var/lib/gitea/custom/conf/app.ini /home/git/forgejo/custom/conf/app.ini; do [ -f "$f" ] && C=$f && break; done; [ -n "$C" ] || { echo "bb: cannot find the Forgejo settings file (app.ini) in the usual places (if it is in a folder only root or the Forgejo user can open, run bb as root)" >&2; exit 1; }; [ -r "$C" ] || { echo "bb: $C is there but this account ($(id -un)) cannot read it; run bb as root or as the user Forgejo runs as" >&2; exit 1; }; B=$(command -v forgejo || command -v gitea) || { echo "bb: cannot find the forgejo program on this computer" >&2; exit 1; }; U=$(sed -n "s/^RUN_USER *= *//p" "$C" | head -1 | tr -d "\r"); U=${U:-git}; if [ "$(id -u)" = 0 ] && id "$U" >/dev/null 2>&1; then su -s /bin/sh "$U" -c "$B dump --config $C --type zip --skip-log --file -"; else "$B" dump --config "$C" --type zip --skip-log --file -; fi > "$BB_STAGE/forgejo-dump.zip"'
 # The same without the repositories (they are handled by repos_mode below).
-dump_no_repos = 'cd /; for f in "$BB_APP_INI" /etc/forgejo/app.ini /data/gitea/conf/app.ini /var/lib/forgejo/custom/conf/app.ini /etc/gitea/app.ini /var/lib/gitea/custom/conf/app.ini /home/git/forgejo/custom/conf/app.ini; do [ -f "$f" ] && C=$f && break; done; [ -n "$C" ] || { echo "bb: cannot find the Forgejo settings file (app.ini) in the usual places" >&2; exit 1; }; B=$(command -v forgejo || command -v gitea) || { echo "bb: cannot find the forgejo program on this computer" >&2; exit 1; }; U=$(sed -n "s/^RUN_USER *= *//p" "$C" | head -1 | tr -d "\r"); U=${U:-git}; if [ "$(id -u)" = 0 ] && id "$U" >/dev/null 2>&1; then su -s /bin/sh "$U" -c "$B dump --config $C --type zip --skip-log --skip-repository --file -"; else "$B" dump --config "$C" --type zip --skip-log --skip-repository --file -; fi > "$BB_STAGE/forgejo-dump.zip"'
+dump_no_repos = 'cd /; for f in "$BB_APP_INI" /etc/forgejo/app.ini /data/gitea/conf/app.ini /var/lib/forgejo/custom/conf/app.ini /etc/gitea/app.ini /var/lib/gitea/custom/conf/app.ini /home/git/forgejo/custom/conf/app.ini; do [ -f "$f" ] && C=$f && break; done; [ -n "$C" ] || { echo "bb: cannot find the Forgejo settings file (app.ini) in the usual places (if it is in a folder only root or the Forgejo user can open, run bb as root)" >&2; exit 1; }; [ -r "$C" ] || { echo "bb: $C is there but this account ($(id -un)) cannot read it; run bb as root or as the user Forgejo runs as" >&2; exit 1; }; B=$(command -v forgejo || command -v gitea) || { echo "bb: cannot find the forgejo program on this computer" >&2; exit 1; }; U=$(sed -n "s/^RUN_USER *= *//p" "$C" | head -1 | tr -d "\r"); U=${U:-git}; if [ "$(id -u)" = 0 ] && id "$U" >/dev/null 2>&1; then su -s /bin/sh "$U" -c "$B dump --config $C --type zip --skip-log --skip-repository --file -"; else "$B" dump --config "$C" --type zip --skip-log --skip-repository --file -; fi > "$BB_STAGE/forgejo-dump.zip"'
 # Git repositories: "tips" (default) backs up the latest commit of every branch and tag, no history;
 # "full" backs up everything. Override per item: --repos tips|full. Needs `git` where the app lives.
 repos_mode = "tips"
 repos_dir = "/var/lib/forgejo/data/forgejo-repositories"
+# Prints the folder the git repositories are in, read from [repository] ROOT in app.ini
+# (relative paths are under WORK_PATH); repos_dir above is only the last resort.
+repos_dir_cmd = '''
+cd /
+for f in "$BB_APP_INI" /etc/forgejo/app.ini /data/gitea/conf/app.ini /var/lib/forgejo/custom/conf/app.ini /etc/gitea/app.ini /var/lib/gitea/custom/conf/app.ini /home/git/forgejo/custom/conf/app.ini; do [ -n "$f" ] && [ -e "$f" ] && C=$f && break; done
+if [ -z "$C" ]; then
+  for d in /etc/forgejo /var/lib/forgejo /etc/gitea /var/lib/gitea; do
+    if [ -d "$d" ] && { [ ! -r "$d" ] || [ ! -x "$d" ]; }; then echo "bb: $d is there but this account ($(id -un)) can't look inside it; run bb as root or as the user Forgejo runs as" >&2; exit 1; fi
+  done
+  echo "bb: cannot find the Forgejo settings file (app.ini) in the usual places" >&2; exit 1
+fi
+[ -r "$C" ] || { echo "bb: $C is there but this account ($(id -un)) can't read it; run bb as root or as the user Forgejo runs as" >&2; exit 1; }
+ini() { awk -v s="$1" -v k="$2" '{ sub(/\r$/, "") } /^[ \t]*\[/ { c = $0; gsub(/[][ \t]/, "", c); next } c == s { i = index($0, "="); if (i) { kk = substr($0, 1, i - 1); gsub(/[ \t]/, "", kk); if (kk == k) { v = substr($0, i + 1); gsub(/^[ \t"]+|[ \t"]+$/, "", v) } } } END { print v }' "$C"; }
+W=$(ini "" WORK_PATH); W=${W:-$FORGEJO_WORK_DIR}; W=${W:-$GITEA_WORK_DIR}; W=${W:-$(dirname "$(dirname "$(dirname "$C")")")}
+R=$(ini repository ROOT)
+if [ -n "$R" ]; then
+  case "$R" in /*) ;; *) R="$W/$R" ;; esac
+  [ -d "$R" ] && { echo "$R"; exit 0; }
+  echo "bb: $C says the repositories are in $R, but this account ($(id -un)) can't see that folder" >&2; exit 1
+fi
+D=$(ini server APP_DATA_PATH); D=${D:-$W/data}; case "$D" in /*) ;; *) D="$W/$D" ;; esac
+for r in "$D/forgejo-repositories" "$D/gitea-repositories" "$BB_REPOS_DIR" /var/lib/forgejo/data/forgejo-repositories /var/lib/forgejo/data/gitea-repositories /data/git/repositories /var/lib/gitea/git/repos /home/git/gitea-repositories; do
+  [ -n "$r" ] && [ -d "$r" ] && { echo "$r"; exit 0; }
+done
+echo "bb: cannot find the git repositories folder (no [repository] ROOT in $C, and none of the usual places exist)" >&2; exit 1
+'''
 # In full mode, repositories over this size fall back to tips (with a warning).
 repos_cap_mb = 1024
 

@@ -401,12 +401,18 @@ pub fn parse_version(s: &str) -> Option<Vec<u64>> {
 
 /// Shell that makes a one-commit-deep copy of every branch and tag of every bare repository
 /// under `$BB_REPOS` into `$BB_STAGE/repos-tips/<path>.git.tar`. Needs `git` where the app lives.
+/// The repositories belong to the app's user and the copy usually runs as root, which git refuses
+/// ("dubious ownership"). `-c safe.directory` does not reach the `upload-pack` that a `file://` clone
+/// starts on older git (Debian 12's 2.39, for one), so the exception goes in a throwaway global
+/// config, which every git reads; the person's own ~/.gitconfig is not touched.
 const TIPS_SH: &str = r#"command -v git >/dev/null || { echo "git is needed to back up branch tips" >&2; exit 1; }
-cd "$BB_REPOS" || exit 1
+G=$(mktemp -d) || exit 1; trap 'rm -rf "$G"' EXIT
+printf '[safe]\n\tdirectory = *\n' > "$G/.gitconfig"; export HOME="$G" GIT_CONFIG_GLOBAL="$G/.gitconfig"
+cd "$BB_REPOS" || { echo "bb: cannot open the repositories folder $BB_REPOS as $(id -un)" >&2; exit 1; }
 find . -type d -name '*.git' -prune | while read -r r; do
   d="$BB_STAGE/repos-tips/$r"; mkdir -p "$(dirname "$d")"
   src="file://$(pwd)/${r#./}"
-  git -c safe.directory='*' clone -q --bare --no-local --depth 1 --no-single-branch "$src" "$d" || exit 1
+  git -c safe.directory='*' clone -q --bare --no-local --depth 1 --no-single-branch "$src" "$d" || { echo "bb: could not copy the repository ${r#./}" >&2; exit 1; }
   git -C "$d" -c safe.directory='*' fetch -q --depth 1 "$src" 'refs/tags/*:refs/tags/*' 2>/dev/null || true
   git -C "$d" remote remove origin 2>/dev/null || true
   # One tar per repository keeps its (empty) folders and file modes; snapshots hold only files.
@@ -420,17 +426,30 @@ fn pick_dump(m: &Manifest, target: &Target, warnings: &mut Vec<String>) -> Resul
     let Some(full) = &m.source.dump else {
         return Ok(None);
     };
-    let (Some(base), Some(dir)) = (&m.source.dump_no_repos, &m.source.repos_dir) else {
+    let Some(base) = &m.source.dump_no_repos else {
         return Ok(Some(full.clone()));
     };
+    if m.source.repos_dir.is_none() && m.source.repos_dir_cmd.is_none() {
+        return Ok(Some(full.clone()));
+    }
     let mut tips = match m.source.repos_mode.as_deref().unwrap_or("tips") {
         "tips" => true,
         "full" => false,
         other => bail!("repos_mode must be `tips` or `full`, not `{other}`"),
     };
+    // Where the repositories really are (the app's settings say; the plugin's default is a guess).
+    // A full dump carries the repositories itself, so there the folder is only for the size cap.
+    let dir = match find_repos_dir(m, target) {
+        Ok(d) => d,
+        Err(e) if !tips => {
+            warnings.push(format!("couldn't find the repositories to check their size, so they were backed up in full without the size cap ({e:#})"));
+            return Ok(Some(full.clone()));
+        }
+        Err(e) => return Err(e),
+    };
     if !tips {
         if let Some(cap) = m.source.repos_cap_mb {
-            let mb = repos_size_mb(target, dir)?;
+            let mb = repos_size_mb(target, &dir)?;
             if mb > cap {
                 warnings.push(format!("repositories are {mb} MB, over the {cap} MB limit for full backups; backed up the latest commit of every branch instead (set a higher repos_cap_mb to keep full history)"));
                 tips = true;
@@ -445,6 +464,47 @@ fn pick_dump(m: &Manifest, target: &Target, warnings: &mut Vec<String>) -> Resul
         shq(&dir.to_string_lossy()),
         shq(TIPS_SH)
     )))
+}
+
+/// The repositories folder: what `repos_dir_cmd` prints where the app lives, else `repos_dir`.
+fn find_repos_dir(m: &Manifest, target: &Target) -> Result<PathBuf> {
+    let Some(cmd) = &m.source.repos_dir_cmd else {
+        return m
+            .source
+            .repos_dir
+            .clone()
+            .context("the plugin names no repositories folder");
+    };
+    let fallback = m
+        .source
+        .repos_dir
+        .as_ref()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let full = format!("BB_REPOS_DIR={} sh -c {}", shq(&fallback), shq(cmd));
+    let out = target
+        .shell(&full)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .context("looking for the git repositories")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "couldn't find the git repositories ({}){}; refusing to replace the last good backup",
+        out.status,
+        crate::exec::tail_of(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let dir = text
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .unwrap_or("");
+    anyhow::ensure!(
+        dir.starts_with('/'),
+        "looking for the git repositories gave `{dir}`, not a folder; refusing to replace the last good backup"
+    );
+    Ok(PathBuf::from(dir))
 }
 
 fn repos_size_mb(target: &Target, dir: &Path) -> Result<u64> {

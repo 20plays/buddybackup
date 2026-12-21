@@ -53,6 +53,10 @@ pub struct Source {
     pub repos_mode: Option<String>,
     #[serde(default)]
     pub repos_dir: Option<PathBuf>,
+    /// Command (run where the app lives) that prints the repositories folder, e.g. read from
+    /// the app's own settings. Wins over `repos_dir`, which it gets as `$BB_REPOS_DIR`.
+    #[serde(default)]
+    pub repos_dir_cmd: Option<String>,
     #[serde(default)]
     pub repos_cap_mb: Option<u64>,
     /// Command that prints the app's version (run where the app lives). Recorded in each
