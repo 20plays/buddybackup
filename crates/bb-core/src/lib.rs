@@ -22,6 +22,7 @@ pub fn builtin_plugin(name: &str) -> Option<&'static str> {
         "forgejo" => Some(include_str!("../../../plugins/forgejo.toml")),
         "gitea" => Some(include_str!("../../../plugins/gitea.toml")),
         "onepassword" => Some(include_str!("../../../plugins/onepassword.toml")),
+        "github" => Some(include_str!("../../../plugins/github.toml")),
         _ => None,
     }
 }
@@ -35,6 +36,7 @@ pub fn builtin_plugin_names() -> &'static [&'static str] {
         "forgejo",
         "gitea",
         "onepassword",
+        "github",
         "files",
     ]
 }

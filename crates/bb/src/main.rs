@@ -1,5 +1,6 @@
 mod alerts;
 mod detect;
+mod github;
 mod group;
 mod home;
 mod net;

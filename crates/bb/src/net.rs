@@ -89,6 +89,12 @@ pub struct NewItem {
     /// stop and start the container instead of a systemd service.
     #[serde(default)]
     pub docker: Option<String>,
+    /// GitHub: the account (or organisation) whose repositories to keep, and an optional token
+    /// (stored only on this machine, never in the backup).
+    #[serde(default)]
+    pub github_account: Option<String>,
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 /// The rest of what can be changed about an item after it was added.
@@ -112,11 +118,18 @@ pub struct ItemChange {
     pub max_file_mb: Option<Option<u64>>,
     #[serde(default)]
     pub priority: Option<u8>,
+    /// GitHub: a new account, or token (empty: forget the token).
+    #[serde(default)]
+    pub github_account: Option<String>,
+    #[serde(default)]
+    pub github_token: Option<String>,
 }
 
 impl ItemChange {
     pub fn is_empty(&self) -> bool {
-        self.data_dir.is_none()
+        self.github_account.is_none()
+            && self.github_token.is_none()
+            && self.data_dir.is_none()
             && self.target.is_none()
             && self.repos.is_none()
             && self.paths.is_none()
@@ -168,6 +181,9 @@ pub struct ItemStatus {
     /// How it is set up (folder, container, file-set paths ...), so the page can show and edit it.
     #[serde(default)]
     pub cfg: Option<home::ItemCfg>,
+    /// GitHub: the account, and whether a token is stored (the token itself never leaves).
+    #[serde(default)]
+    pub github: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -623,10 +639,11 @@ impl Ctl {
                         copy: ops::copy_status(&i.name, &home),
                         node: None,
                         stopped: i.is_stopped(),
-                        watchable: w,
+                        watchable: w && i.plugin != crate::github::PLUGIN,
                         every_secs: i.every_secs,
                         watch: i.watch,
                         cfg: Some(i.clone()),
+                        github: crate::github::info(&Home(home.clone()), i),
                     })
                     .collect::<Vec<_>>()
             })
@@ -691,6 +708,11 @@ impl Ctl {
             .with_context(|| format!("this agent has no item `{item}`"))?;
         ensure!(!it.is_stopped(), "`{item}` is no longer protected (it is being removed from friends). Undo that first to back it up again");
         let rec = bb_core::crypto::parse_recipient(&cfg.recipient)?;
+        if it.plugin == crate::github::PLUGIN {
+            // Bring the mirrors up to date first; if that fails, the last good backup stays.
+            let d = crate::github::dir(&self.home, &it.name);
+            tokio::task::spawn_blocking(move || crate::github::sync(&d)).await??;
+        }
         let spec = it.spec(&self.home);
         let Some(link) = cfg.node.clone() else {
             let store = cfg.store.clone();
@@ -877,6 +899,28 @@ fn add_item(home: &Home, n: NewItem) -> Result<String> {
     } else {
         bb_core::Manifest::load(&n.plugin)?; // reject typos now, not at 3am
     }
+    let mut data_dir = n.data_dir.clone();
+    if n.plugin == crate::github::PLUGIN {
+        ensure!(
+            n.target
+                .as_deref()
+                .is_none_or(|t| t.is_empty() || t == "host"),
+            "GitHub is backed up from this computer itself, not from a container"
+        );
+        let acct = n
+            .github_account
+            .as_deref()
+            .context("which GitHub account?")?;
+        crate::github::check_account(acct.trim().trim_start_matches('@'))?;
+        ensure!(
+            !home.agent_cfg()?.items.iter().any(|i| i.name == n.name),
+            "there is already an item called `{}` on this computer",
+            n.name
+        );
+        let d = crate::github::dir(home, &n.name);
+        crate::github::configure(&d, Some(acct), n.github_token.as_deref())?;
+        data_dir = Some(d);
+    }
     bb_core::exec::Target::from_opt(n.target.as_deref())?;
     crate::check_repos_mode(n.repos.as_deref())?;
     if let Some(d) = &n.docker {
@@ -896,7 +940,7 @@ fn add_item(home: &Home, n: NewItem) -> Result<String> {
             n.name
         );
         let mut it = home::ItemCfg::new(&n.name, &n.plugin);
-        it.data_dir = n.data_dir;
+        it.data_dir = data_dir;
         it.target = n.target;
         it.files = files;
         it.every_secs = n.every_secs;
@@ -939,6 +983,23 @@ fn edit_item(
         ensure!(m >= 1, "the per-file limit must be at least 1 MB");
     }
     let schedule_only = ch.is_empty();
+    if ch.github_account.is_some() || ch.github_token.is_some() {
+        let it = home
+            .agent_cfg()?
+            .items
+            .into_iter()
+            .find(|i| i.name == item)
+            .with_context(|| format!("no item `{item}`"))?;
+        ensure!(
+            it.plugin == crate::github::PLUGIN,
+            "`{item}` isn't a GitHub item"
+        );
+        crate::github::configure(
+            &crate::github::dir(home, item),
+            ch.github_account.as_deref(),
+            ch.github_token.as_deref(),
+        )?;
+    }
     home.edit_config(|cfg| {
         let a = cfg.agent.as_mut().context("this machine runs no agent")?;
         let it = a
@@ -1040,8 +1101,14 @@ fn expire_stopped(home: &Home) {
         let _ = home.edit_config(|cfg| {
             if let Some(a) = cfg.agent.as_mut() {
                 a.items.retain(|i| {
-                    !i.stopped_at
-                        .is_some_and(|t| home::now().saturating_sub(t) > limit)
+                    let gone = i
+                        .stopped_at
+                        .is_some_and(|t| home::now().saturating_sub(t) > limit);
+                    if gone && i.plugin == crate::github::PLUGIN {
+                        // Its token and mirrors go with it.
+                        let _ = std::fs::remove_dir_all(crate::github::dir(home, &i.name));
+                    }
+                    !gone
                 });
             }
             Ok(())
@@ -1216,10 +1283,11 @@ fn node_item_status(i: &home::ItemCfg, st: &NodeStatus, home: &Home) -> ItemStat
             pending_delete_secs: c.state.pending_delete.map(|d| d.saturating_sub(now)),
         }),
         stopped: i.is_stopped(),
-        watchable: i.spec(home).watchable(),
+        watchable: i.plugin != crate::github::PLUGIN && i.spec(home).watchable(),
         every_secs: i.every_secs,
         watch: i.watch,
         cfg: Some(i.clone()),
+        github: crate::github::info(home, i),
     }
 }
 

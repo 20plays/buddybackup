@@ -57,6 +57,7 @@ Everyone should be on 0.4 or later. A friend on an older version still takes par
 - Each backup is encrypted to your key before it leaves the machine, kept on your server, and copied to 2 friends once you've invited them.
 - Keep a pinned safety copy before risky changes. Stopping protection of an item has a 6-hour undo. (Inside a file set, a deleted file is gone from the backup after the next run; freeze a safety copy first if you might want it back.)
 - Git servers back up the latest commit of every branch by default (or the whole thing if you choose).
+- GitHub: every repository of your account or organisation, with every branch, tag and its full history (Protect something, then GitHub). Give it a read-only token for private repositories; the token stays on that computer and is never part of the backup. Issues, pull requests and wikis aren't included.
 - Lose everything? Your 24 words plus a friend's recovery ticket bring it all back (see "Lost your server?").
 
 See [PLAN.md](PLAN.md) for the full design and status, and [docs/TESTING-M4.md](docs/TESTING-M4.md) for the real-machine test steps.

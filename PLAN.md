@@ -113,6 +113,7 @@ Per app (each is built in and tested with stand-ins; the real-app runs are under
 - [x] ~~**Vaultwarden:** SQLite `.backup` (or Postgres/MySQL dump: `vaultwarden-postgres`, `vaultwarden-mysql`) plus `rsa_key*`, `attachments/`, `sends/`, `config.json`.~~
 - [x] ~~**Forgejo:** `forgejo dump` (DB, `app.ini`, issues, PRs, LFS). Git repositories: `tips` (default, the latest commit of every branch and tag, no history) or `full` (everything); `full` over the size cap falls back to tips with a warning, never to database-only.~~
 - [x] ~~**Gitea:** same approach as Forgejo.~~
+- [x] ~~**GitHub (0.4):** every repository of one account or organisation. Before each backup the agent mirrors them (branches and tags, full history; not GitHub's pull-request refs) into its own folder, then backs the mirrors up. Private repositories need a token (or the GitHub CLI's login on that machine); the token is stored 0600 on that machine, sent to curl on stdin and to git through its environment (never on a command line), and excluded from the backup and from the page. A failed listing or fetch fails the backup, so the last good one stays. Repositories deleted on GitHub stay in the mirror. Tested in `tests/e2e-github.sh` against a stand-in API.~~
 - [x] ~~**KeePassXC:** copy the `.kdbx` once fully written and check its header (no password needed). Triggered by a debounced file watch.~~
 - [x] ~~**1Password:** decided: a watched export folder (`.1pux` exports). There is no supported unattended dump.~~
 - [x] ~~**Loose files:** the built-in `files` plugin (below).~~

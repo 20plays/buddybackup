@@ -86,8 +86,8 @@ dialog::backdrop { background:#000b; }
 dialog h3 { font-size:22px; letter-spacing:-.2px; margin-bottom:4px; }
 dialog .x { float:right; }
 label { display:block; font-size:13px; color:var(--muted); margin:16px 0 5px; }
-input[type=text], select, textarea { width:100%; background:var(--paper); color:var(--ink); border:1.5px solid var(--rule); border-radius:3px; padding:9px 11px; caret-color:var(--red); }
-input[type=text]:focus, select:focus, textarea:focus { border-color:var(--ink); outline:none; }
+input[type=text], input[type=password], select, textarea { width:100%; background:var(--paper); color:var(--ink); border:1.5px solid var(--rule); border-radius:3px; padding:9px 11px; caret-color:var(--red); }
+input[type=text]:focus, input[type=password]:focus, select:focus, textarea:focus { border-color:var(--ink); outline:none; }
 textarea { min-height:70px; resize:vertical; }
 .check { display:flex; gap:9px; align-items:center; color:var(--ink); font-size:14px; margin-top:16px; }
 .check input { width:auto; }
@@ -413,6 +413,7 @@ const KINDS = [
   { id: "gitea", title: "Gitea", sub: "Your git server", plugin: "gitea", git: true, detect: true },
   { id: "keepassxc", title: "KeePassXC", sub: "Your password database file", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", folder: true, detect: true },
   { id: "onepassword", title: "1Password", sub: "Exports you save to a folder", plugin: "onepassword", label: "Which folder do you save exports to?", folder: true },
+  { id: "github", title: "GitHub", sub: "Every repository on your GitHub account", plugin: "github", gh: true },
   { id: "files", title: "Files and folders", sub: "Game saves, notes, anything else", plugin: "files", label: "Which files or folders? (one per line)", paths: true },
 ];
 let wiz = null, wizMachine = null, wizCands = [], wizPick = null;
@@ -448,18 +449,21 @@ function freeName(base, machine) {
   for (let i = 0; ; i++) { const n = i ? alt + "-" + (i + 1) : alt; if (!taken.has(n)) return n; }
 }
 // Apps backed up through a dump (git servers) can't be watched for changes: they go hourly.
-const watchableKind = (k) => !k.git;
+const watchableKind = (k) => !k.git && !k.gh;
+// The token box: what it's for, and how to make one that can only read.
+const ghToken = (label) => `<label for="a-gt">${label}</label><input type="password" id="a-gt" autocomplete="off" spellcheck="false" placeholder="github_pat_…">
+  <p class="muted" style="font-size:13px;margin-top:6px">Needed for private repositories. Make a fine-grained token at github.com → Settings → Developer settings, with read-only access to Contents on all repositories. Leave it empty to use the GitHub CLI's login on that computer, or to keep public repositories only. It's kept only on that computer, never in the backup.</p>`;
 // One screen: what was found and one button. Everything else is tucked under "More".
 function addPanel(k, c) {
   const ag = agentMachines(), known = new Set(data.plugins), manual = !c;
   const pick = manual && ag.length > 1 && !wizMachine ? `<label for="a-m">Which computer runs it?</label><select id="a-m"><option value="">Choose…</option>${ag.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>` : "";
-  const folder = k.git ? "" : k.paths ? `<label for="a-d">${esc(k.label)}</label><textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>`
+  const folder = k.git ? "" : k.gh ? `<label for="a-ga">GitHub account or organisation</label><input type="text" id="a-ga" placeholder="octocat" autocomplete="off" spellcheck="false">${ghToken("Token (optional)")}` : k.paths ? `<label for="a-d">${esc(k.label)}</label><textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>`
     : `<label for="a-d">${manual ? esc(k.label) : "Folder"}</label><input type="text" id="a-d" value="${esc(c && c.dir || "")}" placeholder="${esc(k.dir || "/path/to/folder")}">`;
   const opts = `${k.git ? `<label for="a-r">How much of your git server?</label><select id="a-r"><option value="">The latest version of every branch (small, recommended)</option><option value="full">Everything, including all history</option></select>` : ""}
-    <label for="a-e">Back up</label><select id="a-e">${watchableKind(k) ? `<option value="change">Shortly after something changes (recommended)</option>` : ""}<option value="1h">Every hour${watchableKind(k) ? "" : " (recommended)"}</option><option value="6h">Every 6 hours</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
+    <label for="a-e">Back up</label><select id="a-e">${watchableKind(k) ? `<option value="change">Shortly after something changes (recommended)</option>` : ""}<option value="1h">Every hour${watchableKind(k) || k.gh ? "" : " (recommended)"}</option><option value="6h" ${k.gh ? "selected" : ""}>Every 6 hours${k.gh ? " (recommended)" : ""}</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
     ${watchableKind(k) ? `<p class="muted" style="font-size:13px;margin-top:6px">An app inside a container on that computer is backed up every hour instead: its changes can't be seen from outside.</p>` : ""}
     <label for="a-n">Name</label><input type="text" id="a-n" value="${esc(freeName(k.id, c ? c.machine : wizMachine))}">
-    <label for="a-t">It runs inside a container on that computer (leave empty if not)</label><input type="text" id="a-t" placeholder="lxc:name  or  docker:name">
+    ${k.gh ? "" : `<label for="a-t">It runs inside a container on that computer (leave empty if not)</label><input type="text" id="a-t" placeholder="lxc:name  or  docker:name">`}
     ${k.db ? `<label for="a-p">Database</label><select id="a-p"><option value="vaultwarden">SQLite (the default)</option>${known.has("vaultwarden-postgres") ? `<option value="vaultwarden-postgres">PostgreSQL</option><option value="vaultwarden-mysql">MySQL / MariaDB</option>` : ""}</select>` : ""}`;
   wizPick = c;
   if (manual) {
@@ -553,6 +557,14 @@ function setupGroup(x, dataAttrs) {
       <label for="ed-m">Skip single files bigger than (MB)</label><input type="text" id="ed-m" value="${f.max_file_mb || ""}" placeholder="100" inputmode="numeric">
       <label for="ed-r">When a friend is running out of space</label><select id="ed-r"><option value="0" ${!f.priority ? "selected" : ""}>This can wait</option><option value="5" ${f.priority ? "selected" : ""}>Send this before other file sets</option></select>
       <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="edit-item" data-k="files" ${dataAttrs}>Save</button></div></div>`;
+  }
+  if (x.it.plugin === "github") {
+    const g = x.it.github || {};
+    return `<div class="group"><b>GitHub</b>
+      <label for="ed-ga">Account or organisation</label><input type="text" id="ed-ga" value="${esc(g.account || "")}" spellcheck="false">
+      ${ghToken(g.token ? "New token (a token is saved; leave empty to keep it)" : "Token (none saved)")}
+      ${g.token ? `<label class="check"><input type="checkbox" id="ed-gx"> Forget the saved token</label>` : ""}
+      <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="edit-item" data-k="github" ${dataAttrs}>Save</button></div></div>`;
   }
   const git = ["forgejo", "gitea"].includes(x.it.plugin);
   return `<div class="group"><b>Where it is</b>
@@ -695,13 +707,16 @@ document.addEventListener("click", async (e) => {
       const machine = wizPick ? wizPick.machine : (($("#a-m") || {}).value || wizMachine || (agentMachines().length === 1 ? agentMachines()[0].name : ""));
       if (!machine) { toast("Choose which computer runs it.", true); return; }
       if ((k.folder || k.paths || k.dir) && !wizPick && !d.trim()) { toast("Tell me where it keeps its files.", true); return; }
+      const gha = k.gh ? $("#a-ga").value.trim().replace(/^@/, "") : "";
+      if (k.gh && !gha) { toast("Type the GitHub account (or organisation) to keep.", true); return; }
       const e = $("#a-e") ? $("#a-e").value : "change";
       // An app found in Docker: a git server is reached inside its container; Vaultwarden's
       // data is a folder here, and restores stop and start the container.
       const dk = wizPick && wizPick.docker, typed = (($("#a-t") || {}).value || "").trim();
       const b = { op: "add-item", machine, name: (($("#a-n") || {}).value || "").trim() || freeName(k.id, machine), plugin: ($("#a-p") || {}).value || k.plugin,
         target: typed || (dk && k.git ? "docker:" + dk : ""), docker: dk && !k.git && !typed ? dk : "", every: e === "change" ? "1d" : e, watch: e === "change", repos: ($("#a-r") || {}).value || "" };
-      if (k.paths) b.paths = d.split("\n").map(x => x.trim()).filter(Boolean); else if (d.trim()) b.path = d.trim();
+      if (k.paths) b.paths = d.split("\n").map(x => x.trim()).filter(Boolean); else if (d.trim() && !k.gh) b.path = d.trim();
+      if (k.gh) { b.github_account = gha; b.github_token = $("#a-gt").value.trim(); }
       const ok = await run(b, "Adding…", () => k.title + " is now protected. Starting its first backup…");
       if (ok !== null) run({ op: "backup", machine: b.machine, item: b.name }, "Making the first backup…", () => k.title + " is backed up.");
       return;
@@ -729,6 +744,12 @@ document.addEventListener("click", async (e) => {
     case "schedule": await run(scheduleBody(m, i), "Saving…"); return;
     case "edit-item": {
       const lines = (id) => $(id).value.split("\n").map(l => l.trim()).filter(Boolean);
+      if (t.dataset.k === "github") {
+        const tok = $("#a-gt").value.trim(), forget = $("#ed-gx") && $("#ed-gx").checked;
+        const gb = { op: "edit-item", machine: m, item: i, github_account: $("#ed-ga").value.trim().replace(/^@/, "") };
+        if (tok) gb.github_token = tok; else if (forget) gb.github_token = "";
+        await run(gb, "Saving…"); return;
+      }
       const b = t.dataset.k === "files"
         ? { op: "edit-item", machine: m, item: i, paths: lines("#ed-p"), exclude: lines("#ed-x"), max_mb: $("#ed-m").value.trim(), priority: +$("#ed-r").value }
         : { op: "edit-item", machine: m, item: i, path: $("#ed-d").value.trim(), target: $("#ed-t").value.trim(), ...($("#ed-g") ? { repos: $("#ed-g").value } : {}) };

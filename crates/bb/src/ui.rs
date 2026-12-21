@@ -375,6 +375,11 @@ struct Action {
     copies: Option<usize>,
     #[serde(default)]
     admins: Option<Vec<String>>,
+    #[serde(default)]
+    github_account: Option<String>,
+    /// Only sent when typed; never sent back to the page.
+    #[serde(default)]
+    github_token: Option<String>,
 }
 
 async fn act(home: &Home, a: Action) -> Result<Value> {
@@ -548,6 +553,8 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                     )),
                 },
                 priority: a.priority,
+                github_account: a.github_account.clone().filter(|x| !x.trim().is_empty()),
+                github_token: a.github_token.clone(),
             };
             match net::ask(
                 home,
@@ -1107,6 +1114,8 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 paths: a.paths.clone(),
                 repos: a.repos.clone().filter(|r| !r.is_empty()),
                 docker: a.docker.clone().filter(|d| !d.is_empty()),
+                github_account: a.github_account.clone(),
+                github_token: a.github_token.clone().filter(|t| !t.trim().is_empty()),
             };
             match net::ask(
                 home,

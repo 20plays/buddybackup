@@ -1,0 +1,20 @@
+# Built-in plugin: every repository of one GitHub account or organisation.
+#
+# Before each backup, bb brings a mirror of each repository up to date on this machine
+# (every branch and tag, full history), then backs the mirrors up. The account and token are
+# set from the app; the token is never part of the backup. Issues, pull requests and wikis
+# are not included, only the git repositories.
+
+[plugin]
+name = "github"
+version = 1
+description = "Every repository of a GitHub account (all branches and tags, full history)"
+
+[source]
+# Set per item by bb (its own folder for this account's mirrors).
+data_dir = "/var/lib/buddybackup-github"
+include = ["mirrors/**", "repos.json"]
+
+[restore]
+extract_only = true
+note = "Restored into the folder you chose. Each repository is under mirrors/<owner>/<name>.git: `git clone` that folder to get a working copy, or `git push --mirror` it to put it back on GitHub."
