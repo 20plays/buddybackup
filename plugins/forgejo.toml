@@ -19,6 +19,8 @@ dump_no_repos = 'cd /; for f in "$BB_APP_INI" /etc/forgejo/app.ini /data/gitea/c
 # Git repositories: "tips" (default) backs up the latest commit of every branch and tag, no history;
 # "full" backs up everything. Override per item: --repos tips|full. Needs `git` where the app lives.
 repos_mode = "tips"
+# Signing in or a runner checking in changes these. That alone isn't worth an upload.
+ignore_changes = ["user.last_login_unix", "action_runner.last_online", "action_runner.last_active", "access_token.updated_unix", "public_key.updated_unix"]
 repos_dir = "/var/lib/forgejo/data/forgejo-repositories"
 # Prints the folder the git repositories are in, read from [repository] ROOT in app.ini
 # (relative paths are under WORK_PATH); repos_dir above is only the last resort.

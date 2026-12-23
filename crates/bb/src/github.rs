@@ -1,8 +1,13 @@
 //! GitHub: keep a mirror of every repository of one account (or organisation) on this
 //! machine, then back the mirrors up like any other item.
 //!
-//! The item's folder holds `account`, an optional `token` (readable only by bb's user), and
+//! The item's folder holds `account`, an optional `token` (readable only by bb's user), an
+//! optional `pick` (the repositories the owner chose; without it, all of them), and
 //! `mirrors/<owner>/<repo>.git` (bare repositories with every branch and tag, full history).
+//! The mirror of a repository the owner un-picks is deleted, unless GitHub won't hand it over
+//! again: that one moves to `unpicked/`, which isn't backed up.
+//! A repository GitHub has blocked (a DMCA takedown, say) or removed is left out of that run;
+//! the rest are backed up, and an earlier mirror of it stays.
 //! Without a token, the GitHub CLI's login on this machine is used if there is one; otherwise
 //! only public repositories are seen. Repositories deleted on GitHub stay in the mirror (and
 //! so in the backup) until you remove them by hand: a backup shouldn't lose them for you.
@@ -29,7 +34,43 @@ pub fn info(home: &crate::home::Home, it: &crate::home::ItemCfg) -> Option<serde
     }
     let d = dir(home, &it.name);
     let account = std::fs::read_to_string(d.join("account")).unwrap_or_default();
-    Some(serde_json::json!({ "account": account.trim(), "token": d.join("token").exists() }))
+    Some(serde_json::json!({
+        "account": account.trim(),
+        "token": d.join("token").exists(),
+        "repos": picked(&d).ok().flatten(),
+        "blocked": blocked(&d),
+    }))
+}
+
+/// The repositories the owner chose (`None`: every one, new ones included).
+pub fn picked(dir: &Path) -> Result<Option<Vec<String>>> {
+    match std::fs::read(dir.join("pick")) {
+        Ok(b) => Ok(Some(serde_json::from_slice(&b).context(
+            "the list of chosen repositories is damaged; choose them again in the item's details",
+        )?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("reading the list of chosen repositories"),
+    }
+}
+
+/// Repositories left out of the last run because GitHub wouldn't hand them over.
+fn blocked(dir: &Path) -> Vec<String> {
+    std::fs::read(dir.join("blocked.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn check_repo_name(n: &str) -> Result<()> {
+    ensure!(
+        !n.contains("..")
+            && n.split('/').count() == 2
+            && n.split('/').all(|p| !p.is_empty() && p != ".")
+            && n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)),
+        "`{n}` isn't a repository name (owner/name)"
+    );
+    Ok(())
 }
 
 /// Check an account name the way GitHub does (letters, digits, single hyphens).
@@ -44,13 +85,34 @@ pub fn check_account(a: &str) -> Result<()> {
     Ok(())
 }
 
-/// Save the account and token for an item (an empty token removes it).
-pub fn configure(dir: &Path, account: Option<&str>, token: Option<&str>) -> Result<()> {
+/// Save the account, token and chosen repositories for an item. An empty token removes it;
+/// an empty list of repositories means all of them.
+pub fn configure(
+    dir: &Path,
+    account: Option<&str>,
+    token: Option<&str>,
+    repos: Option<&[String]>,
+) -> Result<()> {
     std::fs::create_dir_all(dir.join("mirrors"))?;
+    for r in repos.unwrap_or_default() {
+        check_repo_name(r)?;
+    }
     if let Some(a) = account {
         let a = a.trim().trim_start_matches('@');
         check_account(a)?;
+        let old = std::fs::read_to_string(dir.join("account")).unwrap_or_default();
+        if !old.is_empty() && !old.trim().eq_ignore_ascii_case(a) {
+            // The choice was made among another account's repositories.
+            let _ = std::fs::remove_file(dir.join("pick"));
+        }
         std::fs::write(dir.join("account"), a)?;
+    }
+    if let Some(r) = repos {
+        if r.is_empty() {
+            let _ = std::fs::remove_file(dir.join("pick"));
+        } else {
+            std::fs::write(dir.join("pick"), serde_json::to_vec_pretty(r)?)?;
+        }
     }
     if let Some(t) = token.map(str::trim) {
         let p = dir.join("token");
@@ -221,31 +283,113 @@ fn git(dir: &Path, token: Option<&str>, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Bring every mirror up to date. Fails (so the last good backup is kept) if GitHub can't be
-/// listed or any repository can't be fetched.
-pub fn sync(dir: &Path) -> Result<String> {
+/// What the picker shows: every repository of the account, as `(name, private)`. Uses the
+/// typed token, else the one saved for the item, else the GitHub CLI's login.
+pub fn choices(
+    dir: Option<&Path>,
+    account: Option<&str>,
+    typed: Option<&str>,
+) -> Result<Vec<(String, bool)>> {
+    let account = match account.map(|a| a.trim().trim_start_matches('@')) {
+        Some(a) if !a.is_empty() => a.to_string(),
+        _ => dir
+            .and_then(|d| std::fs::read_to_string(d.join("account")).ok())
+            .map(|a| a.trim().to_string())
+            .context("which GitHub account?")?,
+    };
+    check_account(&account)?;
+    let tok = match typed.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            ensure!(
+                t.chars().all(|c| c.is_ascii_graphic()),
+                "that doesn't look like a GitHub token"
+            );
+            Some(t.to_string())
+        }
+        None => token(dir.unwrap_or(Path::new("/nonexistent"))),
+    };
+    let mut out: Vec<_> = list(&account, tok.as_deref())?
+        .into_iter()
+        .map(|r| (r.full_name, r.private))
+        .collect();
+    out.sort_by_key(|r| r.0.to_lowercase());
+    Ok(out)
+}
+
+/// Whether a failed fetch is GitHub refusing this one repository for good (blocked or gone),
+/// as opposed to a problem that should fail the run: network, token, rate limit.
+fn unavailable(full_name: &str, token: Option<&str>, git_said: &str) -> bool {
+    let said = git_said.to_lowercase();
+    if [
+        "dmca takedown",
+        "returned error: 451",
+        "access to this repository has been disabled",
+        "repository unavailable due to",
+    ]
+    .iter()
+    .any(|m| said.contains(m))
+    {
+        return true;
+    }
+    match get(&format!("{}/repos/{full_name}", api_base()), token) {
+        Ok((451 | 404, _)) => true,
+        Ok((403, body)) => String::from_utf8_lossy(&body)
+            .to_lowercase()
+            .contains("repository access blocked"),
+        _ => false,
+    }
+}
+
+/// Bring every chosen mirror up to date. Repositories GitHub has blocked or removed are left
+/// out. Any other failure fails the run, so the last good backup is kept. Returns what the owner
+/// should hear once.
+pub fn sync(dir: &Path) -> Result<Vec<String>> {
     let account = std::fs::read_to_string(dir.join("account"))
         .context("this GitHub item has no account set")?;
     let account = account.trim();
     check_account(account)?;
     let tok = token(dir);
-    let repos = list(account, tok.as_deref())?;
+    let mut repos = list(account, tok.as_deref())?;
+    for r in &repos {
+        check_repo_name(&r.full_name)
+            .with_context(|| format!("GitHub sent an odd repository name `{}`", r.full_name))?;
+    }
+    let pick = picked(dir)?;
+    let chosen = |name: &str| {
+        pick.as_ref()
+            .is_none_or(|p| p.iter().any(|n| n.eq_ignore_ascii_case(name)))
+    };
     let mirrors = dir.join("mirrors");
     std::fs::create_dir_all(&mirrors)?;
-    let mut failed = vec![];
+    // Un-picked mirrors go: they can be copied again. One GitHub refused last time can't be, so
+    // it is set aside instead, and comes back if picked again.
+    let refused = blocked(dir);
     for r in &repos {
-        ensure!(
-            !r.full_name.contains("..")
-                && r.full_name.split('/').count() == 2
-                && r.full_name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)),
-            "GitHub sent an odd repository name `{}`",
-            r.full_name
-        );
+        let name = format!("{}.git", r.full_name);
+        let (here, aside) = (mirrors.join(&name), dir.join("unpicked").join(&name));
+        let (from, to) = if chosen(&r.full_name) {
+            (aside, here)
+        } else if refused.contains(&r.full_name) {
+            (here, aside)
+        } else {
+            if here.exists() {
+                std::fs::remove_dir_all(here)?;
+            }
+            continue;
+        };
+        if from.exists() && !to.exists() {
+            std::fs::create_dir_all(to.parent().unwrap())?;
+            std::fs::rename(from, to)?;
+        }
+    }
+    repos.retain(|r| chosen(&r.full_name));
+
+    let (mut failed, mut left_out, mut copied) = (vec![], vec![], vec![]);
+    for r in repos {
         let p = mirrors.join(format!("{}.git", r.full_name));
+        let new = !p.join("HEAD").exists();
         let fetch = || -> Result<()> {
-            if !p.join("HEAD").exists() {
+            if new {
                 std::fs::create_dir_all(&p)?;
                 git(&p, None, &["init", "--bare", "-q"])?;
             }
@@ -272,30 +416,58 @@ pub fn sync(dir: &Path) -> Result<String> {
             let _ = git(&p, None, &["gc", "--auto", "--quiet"]);
             Ok(())
         };
-        if let Err(e) = fetch() {
-            failed.push(format!("{}: {e:#}", r.full_name));
+        match fetch() {
+            Ok(()) => copied.push(r),
+            Err(e) => {
+                let said = format!("{e:#}");
+                if new {
+                    let _ = std::fs::remove_dir_all(&p); // nothing in it worth keeping
+                }
+                if unavailable(&r.full_name, tok.as_deref(), &said) {
+                    left_out.push(r.full_name);
+                } else {
+                    failed.push(format!("{}: {said}", r.full_name));
+                }
+            }
         }
     }
     ensure!(
         failed.is_empty(),
         "couldn't copy {} of {} repositories from GitHub: {}",
         failed.len(),
-        repos.len(),
+        failed.len() + copied.len() + left_out.len(),
         failed.join("; ")
+    );
+    let have_mirror = std::fs::read_dir(&mirrors)?
+        .flatten()
+        .any(|owner| std::fs::read_dir(owner.path()).is_ok_and(|mut d| d.next().is_some()));
+    ensure!(
+        have_mirror || (left_out.is_empty() && pick.is_none()),
+        "there is nothing to back up: {}",
+        if left_out.is_empty() {
+            "none of the chosen repositories are on this account any more".to_string()
+        } else {
+            format!("GitHub won't hand over {}", left_out.join(", "))
+        }
     );
     std::fs::write(
         dir.join("repos.json"),
-        serde_json::to_string_pretty(&repos)?,
+        serde_json::to_string_pretty(&copied)?,
     )?;
-    let private = repos.iter().filter(|r| r.private).count();
-    Ok(format!(
-        "{} repositories from GitHub ({} private){}",
-        repos.len(),
-        private,
-        if tok.is_none() {
-            "; without a token only public ones are seen"
-        } else {
-            ""
-        }
-    ))
+    let known = blocked(dir);
+    let news: Vec<&str> = left_out
+        .iter()
+        .filter(|n| !known.contains(n))
+        .map(String::as_str)
+        .collect();
+    let notes = if news.is_empty() {
+        vec![]
+    } else {
+        vec![format!(
+            "left out {}, which GitHub has blocked or removed; the other repositories are backed up",
+            news.join(", ")
+        )]
+    };
+    std::fs::write(dir.join("blocked.json"), serde_json::to_vec(&left_out)?)?;
+    Ok(notes)
 }

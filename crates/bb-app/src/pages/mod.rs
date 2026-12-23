@@ -177,3 +177,133 @@ pub fn lines_of(t: &gtk::TextView) -> Vec<String> {
         .filter(|l| !l.is_empty())
         .collect()
 }
+
+/// Which GitHub repositories to back up: every one (the default), or the ticked ones.
+pub struct RepoPicker {
+    pub group: adw::PreferencesGroup,
+    all: adw::SwitchRow,
+    rows: std::rc::Rc<std::cell::RefCell<Vec<(String, gtk::CheckButton, adw::ActionRow)>>>,
+    chosen: Option<Vec<String>>,
+}
+
+impl RepoPicker {
+    /// `ask` is the request for the list (without account and token, read when asked).
+    pub fn new(
+        app: &Rc<App>,
+        account: &adw::EntryRow,
+        token: &adw::PasswordEntryRow,
+        ask: impl Fn() -> serde_json::Value + 'static,
+        chosen: Option<Vec<String>>,
+    ) -> Rc<RepoPicker> {
+        let g = group("Repositories", "");
+        let all = adw::SwitchRow::builder()
+            .title("Back up every repository")
+            .subtitle("Including ones you make later")
+            .active(chosen.is_none())
+            .name("all-repos")
+            .build();
+        g.add(&all);
+        let show = row("Choose from your repositories", "");
+        let b = gtk::Button::builder()
+            .label("Show them")
+            .name("show-repos")
+            .valign(gtk::Align::Center)
+            .build();
+        show.add_suffix(&b);
+        show.set_visible(chosen.is_some());
+        g.add(&show);
+        let picker = Rc::new(RepoPicker {
+            group: g,
+            all,
+            rows: Default::default(),
+            chosen,
+        });
+        let (s2, p) = (show.clone(), Rc::downgrade(&picker));
+        picker.all.connect_active_notify(move |a| {
+            s2.set_visible(!a.is_active());
+            if let Some(p) = p.upgrade() {
+                p.rows
+                    .borrow()
+                    .iter()
+                    .for_each(|r| r.2.set_visible(!a.is_active()));
+            }
+        });
+        let (app, acc, tok) = (app.clone(), account.clone(), token.clone());
+        let p = Rc::downgrade(&picker);
+        b.connect_clicked(move |b| {
+            let Some(p) = p.upgrade() else { return };
+            let mut v = ask();
+            v["github_account"] = serde_json::json!(acc.text().trim().trim_start_matches('@'));
+            v["github_token"] = serde_json::json!(tok.text().trim());
+            b.set_sensitive(false);
+            show.set_subtitle("Asking GitHub…");
+            let (b, show) = (b.clone(), show.clone());
+            app.run("github-repos", v, move |_, r| {
+                b.set_sensitive(true);
+                let list = r.and_then(|t| {
+                    serde_json::from_str::<Vec<(String, bool)>>(&t).map_err(|e| e.to_string())
+                });
+                match list {
+                    Ok(list) => {
+                        show.set_subtitle(&format!("{} found. Tick the ones to keep.", list.len()));
+                        p.fill(list);
+                    }
+                    Err(e) => show.set_subtitle(&plain(&e)),
+                }
+            });
+        });
+        // A saved choice is shown as soon as the page opens.
+        if picker.chosen.is_some() {
+            let b = b.clone();
+            gtk::glib::idle_add_local_once(move || b.emit_clicked());
+        }
+        picker
+    }
+
+    fn fill(&self, list: Vec<(String, bool)>) {
+        // Keep what is ticked when the list is loaded again.
+        let ticked = self.ticked().or_else(|| self.chosen.clone());
+        for r in self.rows.borrow_mut().drain(..) {
+            self.group.remove(&r.2);
+        }
+        for (name, private) in list {
+            let r = row(&name, if private { "Private" } else { "" });
+            let c = gtk::CheckButton::builder()
+                .valign(gtk::Align::Center)
+                .name(&name)
+                .active(
+                    ticked
+                        .as_ref()
+                        .is_some_and(|t| t.iter().any(|n| n.eq_ignore_ascii_case(&name))),
+                )
+                .build();
+            r.add_prefix(&c);
+            r.set_activatable_widget(Some(&c));
+            r.set_visible(!self.all.is_active());
+            self.group.add(&r);
+            self.rows.borrow_mut().push((name, c, r));
+        }
+    }
+
+    fn ticked(&self) -> Option<Vec<String>> {
+        let rows = self.rows.borrow();
+        (!rows.is_empty()).then(|| {
+            rows.iter()
+                .filter(|r| r.1.is_active())
+                .map(|r| r.0.clone())
+                .collect()
+        })
+    }
+
+    /// The choice to save: an empty list means every repository, `None` leaves it as it is.
+    pub fn value(&self) -> Result<Option<Vec<String>>, &'static str> {
+        if self.all.is_active() {
+            return Ok(Some(vec![]));
+        }
+        match self.ticked() {
+            Some(t) if !t.is_empty() => Ok(Some(t)),
+            None if self.chosen.is_some() => Ok(None),
+            _ => Err("Show your repositories and tick at least one, or back up all of them."),
+        }
+    }
+}

@@ -225,7 +225,7 @@ async fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -
     Ok(())
 }
 
-fn human_size(b: u64) -> String {
+pub(crate) fn human_size(b: u64) -> String {
     if b >= 1_000_000_000 {
         format!("{:.1} GB", b as f64 / 1e9)
     } else if b >= 1_000_000 {
@@ -466,7 +466,10 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
             .collect();
         (machines, v.seen.get("fleet").map(|(x, _, _)| x.clone()))
     };
-    let fleet = fleet.unwrap_or(Value::Null);
+    let mut fleet = fleet.unwrap_or(Value::Null);
+    let not_replacing = fleet
+        .pointer_mut("/fleet/replaceable")
+        .map_or(0, |l| offer_replaceable(home, &machines, l));
     let safety = crate::safety::judge(&machines, server.as_deref(), now);
     Ok(json!({
         "controller": {"version": crate::version::current(), "latest": update::latest_known(), "target": crate::version::target()},
@@ -477,6 +480,7 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
         "onboarding": onboarding(home),
         "server": server,
         "fleet": fleet["fleet"],
+        "not_replacing": not_replacing,
         "fleet_error": fleet["error"],
         "safety": safety,
         "now": now,
@@ -485,6 +489,35 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
         "app_note": std::fs::read_to_string(home.0.join(crate::service::APP_NOTE)).ok(),
         "has_agent": home.config().ok().and_then(|c| c.agent).is_some(),
     }))
+}
+
+/// Earlier computers the owner said this one doesn't replace.
+const NOT_REPLACING: &str = "not-replacing.json";
+
+fn not_replacing(home: &Home) -> Vec<String> {
+    std::fs::read(home.0.join(NOT_REPLACING))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Narrow the server's list of computers this one could take the place of: not one that is
+/// answering right now (it plainly wasn't reset or thrown away), and not one the owner already
+/// said no to. Returns how many were left out for that last reason, so they can be asked about
+/// again.
+fn offer_replaceable(home: &Home, machines: &[Value], list: &mut Value) -> usize {
+    let Some(list) = list.as_array_mut() else {
+        return 0;
+    };
+    list.retain(|r| {
+        !machines
+            .iter()
+            .any(|m| m["id"] == r["id"] && m["info"].is_object() && !m["error"].is_string())
+    });
+    let no = not_replacing(home);
+    let before = list.len();
+    list.retain(|r| !no.iter().any(|id| r["id"] == id.as_str()));
+    before - list.len()
 }
 
 fn install_url() -> String {
@@ -589,6 +622,8 @@ struct Action {
     /// Only sent when typed; never sent back to the page.
     #[serde(default)]
     github_token: Option<String>,
+    #[serde(default)]
+    github_repos: Option<Vec<String>>,
 }
 
 async fn act(home: &Home, a: Action) -> Result<Value> {
@@ -608,16 +643,27 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
             match net::ask(home, &need_m()?, Req::Backup { item: need_i()? }, long).await? {
                 Resp::Backup(r) => match r.outcome {
                     Outcome::Unchanged => {
-                        "Nothing changed since the last backup; nothing was sent.".to_string()
+                        let mut t =
+                            "Nothing changed since the last backup; nothing was sent.".to_string();
+                        for n in &r.notes {
+                            t.push_str(&format!(" Note: {n}."));
+                        }
+                        t
                     }
                     Outcome::Held => {
                         format!("Paused for your decision: {}", r.held.unwrap_or_default())
                     }
-                    Outcome::BackedUp => format!(
-                        "Backed up {} files, {} encrypted.",
-                        r.files,
-                        human_size(r.size)
-                    ),
+                    Outcome::BackedUp => {
+                        let mut t = format!(
+                            "Backed up {} files, {} encrypted.",
+                            r.files,
+                            human_size(r.size)
+                        );
+                        for n in &r.notes {
+                            t.push_str(&format!(" Note: {n}."));
+                        }
+                        t
+                    }
                 },
                 Resp::Err(e) => anyhow::bail!("{e}"),
                 _ => anyhow::bail!("unexpected answer"),
@@ -661,6 +707,23 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
                 .map(|(p, n)| format!("{n}\t{p}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
+            Resp::Err(e) => anyhow::bail!("{e}"),
+            _ => anyhow::bail!("unexpected answer"),
+        },
+        // The repositories of a GitHub account, as a JSON list of [name, private].
+        "github-repos" => match net::ask(
+            home,
+            &need_m()?,
+            Req::GithubRepos {
+                item: a.item.clone(),
+                account: a.github_account.clone(),
+                token: a.github_token.clone(),
+            },
+            Duration::from_secs(300),
+        )
+        .await?
+        {
+            Resp::Text(t) => t,
             Resp::Err(e) => anyhow::bail!("{e}"),
             _ => anyhow::bail!("unexpected answer"),
         },
@@ -772,6 +835,7 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
                 priority: a.priority,
                 github_account: a.github_account.clone().filter(|x| !x.trim().is_empty()),
                 github_token: a.github_token.clone(),
+                github_repos: a.github_repos.clone(),
             };
             match net::ask(
                 home,
@@ -1163,6 +1227,15 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
         "protect-keepass" => {
             protect_keepass(home, a.machine.as_deref(), a.paths.as_deref()).await?
         }
+        "extra-code" => format!(
+            "curl -fsSL {} | sh -s -- extra --code {}",
+            install_url(),
+            ok_note(ask_newer(home, &need_m()?, OwnerReq::ExtraCode).await?)?
+        ),
+        "extra-remove" => {
+            let id = a.arg.clone().context("which server?")?;
+            ok_note(ask_newer(home, &need_m()?, OwnerReq::ExtraRemove { id }).await?)?
+        }
         "add-device" => ok_note(ask_newer(home, &need_m()?, OwnerReq::PairCode).await?)?,
         "forget" => {
             let id = a.arg.clone().context("which device?")?;
@@ -1177,6 +1250,21 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
             t
         }
         // This computer takes over what another (reset, dead) one protected.
+        // "No, this computer doesn't replace those" (their IDs), and asking again.
+        "not-replacing" => {
+            let mut no = not_replacing(home);
+            for id in a.arg.as_deref().context("which computers?")?.split(',') {
+                if !no.iter().any(|x| x == id) {
+                    no.push(id.to_string());
+                }
+            }
+            crate::home::write_private(&home.0.join(NOT_REPLACING), &serde_json::to_string(&no)?)?;
+            "Fine, you won't be asked about those again.".into()
+        }
+        "ask-replacing" => {
+            let _ = std::fs::remove_file(home.0.join(NOT_REPLACING));
+            "Home now offers the earlier computers again.".into()
+        }
         "replace" => {
             replace_old(home, &need_m()?, &a.arg.clone().context("which computer?")?).await?
         }
@@ -1299,6 +1387,7 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
                 docker: a.docker.clone().filter(|d| !d.is_empty()),
                 github_account: a.github_account.clone(),
                 github_token: a.github_token.clone().filter(|t| !t.trim().is_empty()),
+                github_repos: a.github_repos.clone(),
                 await_restore: false,
                 shallow: a.shallow,
             };
@@ -1751,6 +1840,7 @@ async fn protect_keepass(
             docker: None,
             github_account: None,
             github_token: None,
+            github_repos: None,
             await_restore: false,
             shallow: true,
         };

@@ -168,6 +168,13 @@ until The one you're using
 shot $SHOTS/25-devices@.png
 click nav-activity
 until Today
+click activity-friends
+wait 1
+shot $SHOTS/26-friends@.png
+click activity-me
+wait 1
+click activity-all
+until Today
 shot $SHOTS/26-activity@.png
 click nav-settings
 until Getting back in
@@ -182,6 +189,15 @@ until Would it work?
 shot $SHOTS/29-item-narrow.png
 quit" || fail "narrow"
 pass "every page opens without a complaint from the toolkit"
+
+app pc "
+until Everything is safe
+click nav-devices
+until The one you're using
+click add-extra
+until sh -s -- extra --code bbext1-
+shot $SHOTS/37-extra.png
+quit" && pass "offers the command for an extra server" || fail "extra server"
 
 app pc "
 until Everything is safe

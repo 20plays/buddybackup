@@ -91,6 +91,10 @@ pub struct Last {
     pub at: u64,
     /// path -> "size:mtime", for noticing when everything changed at once.
     pub per_file: BTreeMap<String, String>,
+    /// Packed but not yet stored. Until it is, the set isn't "unchanged": otherwise a server
+    /// that was off would leave the changes unsent for good.
+    #[serde(default)]
+    pub unsent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +335,27 @@ pub struct Run {
     pub notes: Vec<String>,
 }
 
+/// Record that the last backup really reached the store or the server.
+pub fn mark_sent(state_dir: &Path, set: &str) -> Result<()> {
+    crate::changes::mark_sent(state_dir, set)?;
+    let mut st = load_state(state_dir, set);
+    match &mut st.last {
+        Some(l) if l.unsent => l.unsent = false,
+        _ => return Ok(()),
+    }
+    save_state(state_dir, set, &st)
+}
+
+/// Send the set again at the next backup even if nothing changed: the server may not have it.
+pub fn mark_unsent(state_dir: &Path, set: &str) -> Result<()> {
+    let mut st = load_state(state_dir, set);
+    match &mut st.last {
+        Some(l) if !l.unsent => l.unsent = true,
+        _ => return Ok(()),
+    }
+    save_state(state_dir, set, &st)
+}
+
 /// Scan, apply guards, copy consistently, and pack into `out` (only when there is something to send).
 pub fn backup(
     set: &str,
@@ -370,7 +395,10 @@ pub fn backup(
     }
 
     let (fp, per_file) = fingerprint(&sc.files);
-    let unchanged = st.last.as_ref().is_some_and(|l| l.fingerprint == fp);
+    let unchanged = st
+        .last
+        .as_ref()
+        .is_some_and(|l| !l.unsent && l.fingerprint == fp);
     if unchanged && st.held.is_none() {
         st.confirmed = false; // a go-ahead only covers the situation it was given for
         save_state(state_dir, set, &st)?;
@@ -447,6 +475,7 @@ pub fn backup(
         fingerprint: fp,
         at: now(),
         per_file,
+        unsent: true,
     });
     st.held = None;
     st.confirmed = false;
@@ -618,6 +647,7 @@ mod tests {
             fingerprint: "x".into(),
             at: 0,
             per_file: BTreeMap::new(),
+            unsent: false,
         }
     }
     fn fake(n: usize) -> Vec<Entry> {

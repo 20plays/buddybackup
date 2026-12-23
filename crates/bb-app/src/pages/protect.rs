@@ -46,7 +46,7 @@ const KINDS: &[Kind] = &[
     Kind {
         id: "github",
         title: "GitHub",
-        sub: "Every repository of an account or organisation",
+        sub: "Your repositories, all or the ones you pick",
         find: false,
         timer: true,
     },
@@ -477,7 +477,15 @@ fn form(app: &Rc<App>, f: &Flow, k: &'static Kind, machine: Option<String>, foun
         g.add(&a);
         g.add(&t);
         g.set_description(Some("A token is needed for private repositories. Make a fine-grained one on GitHub (Settings, Developer settings) with read-only access to Contents. It stays on that computer and is never in the backup."));
-        (a, t)
+        let pick_m = pick_m.clone();
+        let repos = RepoPicker::new(
+            app,
+            &a,
+            &t,
+            move || op("github-repos", json!({"machine": pick_m()})),
+            None,
+        );
+        (a, t, repos)
     });
     if found.is_some() {
         body.prepend(&label(
@@ -495,6 +503,9 @@ fn form(app: &Rc<App>, f: &Flow, k: &'static Kind, machine: Option<String>, foun
         ));
     }
     body.append(&g);
+    if let Some((_, _, repos)) = &gh {
+        body.append(&repos.group);
+    }
 
     let more = adw::ExpanderRow::builder().title("More options").build();
     let name = entry(
@@ -585,13 +596,17 @@ fn form(app: &Rc<App>, f: &Flow, k: &'static Kind, machine: Option<String>, foun
             }
             v["path"] = json!(d.text().trim());
         }
-        if let Some((acc, tok)) = &gh {
+        if let Some((acc, tok, repos)) = &gh {
             let acc = acc.text().trim().trim_start_matches('@').to_string();
             if acc.is_empty() {
                 return show_error(&err, "Type the GitHub account or organisation.");
             }
             v["github_account"] = json!(acc);
             v["github_token"] = json!(tok.text().trim());
+            match repos.value() {
+                Ok(r) => v["github_repos"] = json!(r),
+                Err(e) => return show_error(&err, e),
+            }
         }
         if !docker.is_empty() && !git && typed.is_empty() {
             v["docker"] = json!(docker);

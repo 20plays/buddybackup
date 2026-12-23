@@ -33,6 +33,10 @@ pub struct Source {
     /// SQLite databases (relative to data_dir), backed up with the online backup API.
     #[serde(default)]
     pub sqlite: Vec<String>,
+    /// `table.column` of those databases that only record activity: a change there alone is not
+    /// worth an upload.
+    #[serde(default)]
+    pub ignore_changes: Vec<String>,
     /// Globs (relative to data_dir) of other files to include.
     #[serde(default)]
     pub include: Vec<String>,

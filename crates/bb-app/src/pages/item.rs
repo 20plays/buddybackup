@@ -508,8 +508,44 @@ fn setup(app: &Rc<App>, m: &str, name: &str) {
                 g.add(&forget);
             }
             body.append(&g);
+            let chosen = st["github"]["repos"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            });
+            let (m2, n2) = (m.to_string(), name.to_string());
+            let repos = RepoPicker::new(
+                app,
+                &acc,
+                &tok,
+                move || op("github-repos", json!({"machine": m2, "item": n2})),
+                chosen,
+            );
+            body.append(&repos.group);
+            let left_out: Vec<_> = list(&st["github"], "blocked")
+                .iter()
+                .filter_map(|x| x.as_str())
+                .collect();
+            if !left_out.is_empty() {
+                body.append(&group(
+                    "Left out",
+                    &format!(
+                        "GitHub has blocked or removed these, so they aren't copied: {}",
+                        left_out.join(", ")
+                    ),
+                ));
+            }
+            let err2 = err.clone();
             Box::new(move || {
                 let mut v = json!({"github_account": acc.text().trim().trim_start_matches('@')});
+                match repos.value() {
+                    Ok(Some(r)) => v["github_repos"] = json!(r),
+                    Ok(None) => {}
+                    Err(e) => {
+                        show_error(&err2, e);
+                        return Value::Null;
+                    }
+                }
                 if !tok.text().trim().is_empty() {
                     v["github_token"] = json!(tok.text().trim());
                 } else if forget.is_active() {
@@ -560,7 +596,12 @@ fn setup(app: &Rc<App>, m: &str, name: &str) {
     body.append(&b);
     let d = app.dialog("What it covers", &body, 540);
     let a = app.clone();
-    b.connect_clicked(move |b| save(&a, &d, b, &err, build()));
+    b.connect_clicked(move |b| {
+        let v = build();
+        if !v.is_null() {
+            save(&a, &d, b, &err, v)
+        }
+    });
 }
 
 pub fn files(app: &Rc<App>, m: &str, name: &str) {

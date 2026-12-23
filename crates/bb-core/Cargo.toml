@@ -21,4 +21,5 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml = "1.2.3"
 walkdir = "3.1.1"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 zstd = "0.14.5"

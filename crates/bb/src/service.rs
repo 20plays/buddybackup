@@ -647,6 +647,11 @@ pub fn server(home: &Home, name: Option<String>, store: Option<PathBuf>) -> Resu
 
 /// `bb connect`: turn this server or container into a machine your controller manages. It protects
 /// whatever you choose on the controller's page, and sends the encrypted copies to your node.
+/// Start at boot, for a server that was just set up; says what to do if that isn't possible.
+pub fn keep_running(home: &Home) {
+    install_and_tell(home, Kind::Server);
+}
+
 pub fn connect(
     home: &Home,
     key: String,

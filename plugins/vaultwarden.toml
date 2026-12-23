@@ -11,6 +11,8 @@ data_dir = "/var/lib/vaultwarden"
 
 # Databases are backed up with SQLite's online backup API, never by copying the live file.
 sqlite = ["db.sqlite3"]
+# Every time a phone or browser checks in, this changes. That alone isn't worth an upload.
+ignore_changes = ["devices.updated_at"]
 
 # Everything else that matters, as globs relative to data_dir.
 include = ["rsa_key*", "attachments/**", "sends/**", "config.json"]

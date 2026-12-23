@@ -61,6 +61,17 @@ b C ctl status vault | tee "$T/o"; grep -q "friend copies 2/2" "$T/o" && pass "s
 b C ctl node-status node > "$T/o" 2>&1; V="$("$BB" selftest | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"; [ "$(grep -c "MB used, bb $V" "$T/o")" -ge 2 ] && pass "the node knows which bb version each friend runs" || { cat "$T/o"; fail "friend versions"; }
 grep -rq "bank" "$T"/F?-store "$T/O-store" 2>/dev/null && fail "plaintext found" || pass "nodes hold ciphertext only"
 
+grep -q '"text":"Received [^"]* from ' "$T/F1/activity.json" "$T/F2/activity.json" 2>/dev/null && pass "a friend's activity says what arrived and from whom" || fail "incoming backups not listed"
+
+# --- nothing changed, nothing sent ---------------------------------------------------------
+BEFORE="$(cat "$T/O-store/own/$KEY/current.json")"
+sleep 1; b C ctl backup vault vaultwarden | tee "$T/o"
+grep -q "nothing was sent" "$T/o" && [ "$(cat "$T/O-store/own/$KEY/current.json")" = "$BEFORE" ] && pass "an unchanged app sends nothing" || fail "unchanged app uploaded again"
+echo "new setting" >> "$D/config.json"
+b C ctl backup vault vaultwarden >/dev/null; [ "$(cat "$T/O-store/own/$KEY/current.json")" != "$BEFORE" ] && pass "a changed file is sent" || fail "a change was not sent"
+rm -f "$T/O-store/own/$KEY/current.json" "$T/O-store/own/$KEY"/current-*.bb
+b C ctl backup vault vaultwarden >/dev/null; [ -f "$T/O-store/own/$KEY/current.json" ] && pass "sent again when the server no longer has it" || fail "not resent to a server that lost it"
+
 # --- pin: survives the next backup --------------------------------------------------------
 b C ctl pin node vaultwarden | grep -q pinned && pass "pinned" || fail "not: pinned"
 sqlite3 "$D/db.sqlite3" "INSERT INTO c(n) VALUES ('new-after-pin')"

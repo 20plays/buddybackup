@@ -76,6 +76,14 @@ pub enum Req {
     UseHere {
         item: String,
     },
+    /// The repositories of a GitHub account, for choosing which to back up. Answers `Text` with
+    /// a JSON list of `[name, private]`. `item` names an existing item whose saved account and
+    /// token are used where none is given.
+    GithubRepos {
+        item: Option<String>,
+        account: Option<String>,
+        token: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,6 +111,9 @@ pub struct NewItem {
     pub github_account: Option<String>,
     #[serde(default)]
     pub github_token: Option<String>,
+    /// GitHub: only these repositories (`owner/name`). Empty or missing: all of them.
+    #[serde(default)]
+    pub github_repos: Option<Vec<String>>,
     /// There is a backup of this from an earlier computer: don't back up until its files are back.
     #[serde(default)]
     pub await_restore: bool,
@@ -137,12 +148,16 @@ pub struct ItemChange {
     pub github_account: Option<String>,
     #[serde(default)]
     pub github_token: Option<String>,
+    /// GitHub: the chosen repositories (empty: all of them).
+    #[serde(default)]
+    pub github_repos: Option<Vec<String>>,
 }
 
 impl ItemChange {
     pub fn is_empty(&self) -> bool {
         self.github_account.is_none()
             && self.github_token.is_none()
+            && self.github_repos.is_none()
             && self.data_dir.is_none()
             && self.target.is_none()
             && self.repos.is_none()
@@ -343,6 +358,15 @@ async fn endpoint_with(
     alpns: Vec<Vec<u8>>,
     key: iroh::SecretKey,
 ) -> Result<Endpoint> {
+    bind_endpoint(key, alpns, "BB_BIND").await
+}
+
+/// `bind_env` names the variable that may fix the listen address.
+pub(crate) async fn bind_endpoint(
+    key: iroh::SecretKey,
+    alpns: Vec<Vec<u8>>,
+    bind_env: &str,
+) -> Result<Endpoint> {
     let b = if std::env::var_os("BB_LOCAL").is_some() {
         Endpoint::builder(presets::Minimal)
     } else {
@@ -350,10 +374,10 @@ async fn endpoint_with(
     };
     let mut b = b.secret_key(key).alpns(alpns);
     // A fixed listen address (BB_BIND=ip:port) for LANs and tests where nothing can discover us.
-    if let Ok(a) = std::env::var("BB_BIND") {
+    if let Ok(a) = std::env::var(bind_env) {
         b = b
             .bind_addr(a.as_str())
-            .map_err(|e| anyhow::anyhow!("BB_BIND `{a}`: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{bind_env} `{a}`: {e}"))?;
     }
     Ok(b.bind().await?)
 }
@@ -386,6 +410,17 @@ pub async fn run(home: Home) -> Result<()> {
     // A desktop that isn't connected to a server yet has no role. Wait quietly until pairing gives it one.
     while home.config()?.roles.is_empty() {
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    if home.config()?.roles.iter().any(|r| r == "extra") {
+        return crate::extra::run(Arc::new(home)).await;
+    }
+    // Another server may have taken this one's place while it was off.
+    if home.config()?.roles.iter().any(|r| r == "node") {
+        match crate::extra::check_replaced(&home).await {
+            Ok(true) => return crate::extra::run(Arc::new(home)).await,
+            Ok(false) => {}
+            Err(e) => eprintln!("couldn't check on the other servers: {e:#}"),
+        }
     }
     let cfg = home.config()?;
     let agent = cfg.roles.iter().any(|r| r == "agent");
@@ -437,6 +472,7 @@ pub async fn run(home: Home) -> Result<()> {
     if is_node {
         let n = Node::new(home.clone(), ep.clone());
         node::spawn_background(n.clone());
+        crate::extra::spawn_main(home.clone());
         rb = rb
             .accept(node::OWNER_ALPN, node::OwnerHandler(n.clone()))
             .accept(node::PEER_ALPN, node::PeerHandler(n.clone()))
@@ -690,6 +726,20 @@ impl Ctl {
                     "`{item}` is backed up from what's on this computer now. The earlier backup is replaced by the next one."
                 )))
             }
+            Req::GithubRepos {
+                item,
+                account,
+                token,
+            } => {
+                let dir =
+                    item.map(|i| check_item_name(&i).map(|()| crate::github::dir(&self.home, &i)));
+                let dir = dir.transpose()?;
+                let list = tokio::task::spawn_blocking(move || {
+                    crate::github::choices(dir.as_deref(), account.as_deref(), token.as_deref())
+                })
+                .await??;
+                Ok(Resp::Text(serde_json::to_string(&list)?))
+            }
             Req::Files { item, op } => {
                 let it = cfg
                     .items
@@ -721,6 +771,7 @@ impl Ctl {
                 .map(|i| i.spec(&self.home).watchable())
                 .collect();
             let (cfg2, home) = (cfg.items.clone(), cfg.store.clone());
+            let agent_home = Home(self.home.0.clone());
             let items = tokio::task::spawn_blocking(move || {
                 cfg2.iter()
                     .zip(watch)
@@ -734,7 +785,7 @@ impl Ctl {
                         every_secs: i.every_secs,
                         watch: i.watch,
                         cfg: Some(i.clone()),
-                        github: crate::github::info(&Home(home.clone()), i),
+                        github: crate::github::info(&agent_home, i),
                     })
                     .collect::<Vec<_>>()
             })
@@ -802,6 +853,20 @@ impl Ctl {
         })
     }
 
+    /// An extra server that took over may not have had our last upload, so send the set again.
+    async fn resend_after_takeover(&self, link: &home::NodeRef, item: &str) {
+        let Ok(OwnerResp::Ok { note }) = self.node_call(link, OwnerReq::Epoch, None, None).await
+        else {
+            return;
+        };
+        let dir = self.home.0.join("files");
+        let seen = dir.join(format!("{item}.server"));
+        let before = std::fs::read_to_string(&seen).unwrap_or_else(|_| "0".into());
+        if before != note && bb_core::files::mark_unsent(&dir, item).is_ok() {
+            let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(seen, note));
+        }
+    }
+
     /// Back up one item now, to the folder or the node. Shared by the controller and the scheduler.
     pub async fn run_backup(&self, item: &str) -> Result<BackupSummary> {
         let _g = self.busy.lock().await;
@@ -832,15 +897,22 @@ impl Ctl {
             .with_context(|| format!("this agent has no item `{item}`"))?;
         ensure!(!it.is_stopped(), "`{item}` is no longer protected (it is being removed from friends). Undo that first to back it up again");
         let rec = bb_core::crypto::parse_recipient(&cfg.recipient)?;
+        let mut notes = vec![];
         if it.plugin == crate::github::PLUGIN {
             // Bring the mirrors up to date first; if that fails, the last good backup stays.
             let d = crate::github::dir(&self.home, &it.name);
-            tokio::task::spawn_blocking(move || crate::github::sync(&d)).await??;
+            notes = tokio::task::spawn_blocking(move || crate::github::sync(&d)).await??;
         }
         let spec = it.spec(&self.home);
+        if let (Some(link), "files") = (&cfg.node, it.plugin.as_str()) {
+            self.resend_after_takeover(link, &it.name).await;
+        }
         let Some(link) = cfg.node.clone() else {
             let store = cfg.store.clone();
-            return tokio::task::spawn_blocking(move || ops::backup(&spec, &store, &rec)).await?;
+            let mut sum =
+                tokio::task::spawn_blocking(move || ops::backup(&spec, &store, &rec)).await??;
+            sum.notes.extend(notes);
+            return Ok(sum);
         };
         let scratch = self.home.0.join("scratch");
         std::fs::create_dir_all(&scratch)?;
@@ -850,8 +922,24 @@ impl Ctl {
             home::unique()
         )));
         let (spec2, tmp2) = (spec.clone(), tmp.path().to_path_buf());
-        let sum =
-            tokio::task::spawn_blocking(move || ops::snapshot_file(&spec2, &rec, &tmp2)).await??;
+        // What the server holds now, to skip an upload that would change nothing.
+        let held = match bb_core::changes::last(&spec.state_dir, &it.name) {
+            Some(_) => match self.node_call(&link, OwnerReq::Status, None, None).await {
+                Ok(OwnerResp::Status(st)) => st
+                    .items
+                    .iter()
+                    .find(|c| c.name == it.name)
+                    .and_then(|c| c.state.current.as_ref())
+                    .map(|c| c.sha256.clone()),
+                _ => None,
+            },
+            None => None,
+        };
+        let mut sum = tokio::task::spawn_blocking(move || {
+            ops::snapshot_file(&spec2, &rec, &tmp2, held.as_deref())
+        })
+        .await??;
+        sum.notes.extend(notes);
         if !sum.has_blob() {
             return Ok(sum); // unchanged or held: nothing is sent, friends' copies stay as they are
         }
@@ -869,6 +957,7 @@ impl Ctl {
             OwnerResp::Err(e) => bail!("the node refused the backup: {e}"),
             _ => bail!("unexpected answer from the node"),
         }
+        bb_core::files::mark_sent(&self.home.0.join("files"), &it.name)?;
         Ok(sum)
     }
 
@@ -1065,7 +1154,12 @@ fn add_item(home: &Home, n: NewItem) -> Result<String> {
             n.name
         );
         let d = crate::github::dir(home, &n.name);
-        crate::github::configure(&d, Some(acct), n.github_token.as_deref())?;
+        crate::github::configure(
+            &d,
+            Some(acct),
+            n.github_token.as_deref(),
+            n.github_repos.as_deref(),
+        )?;
         data_dir = Some(d);
     }
     bb_core::exec::Target::from_opt(n.target.as_deref())?;
@@ -1132,7 +1226,7 @@ fn edit_item(
         ensure!(m >= 1, "the per-file limit must be at least 1 MB");
     }
     let schedule_only = ch.is_empty();
-    if ch.github_account.is_some() || ch.github_token.is_some() {
+    if ch.github_account.is_some() || ch.github_token.is_some() || ch.github_repos.is_some() {
         let it = home
             .agent_cfg()?
             .items
@@ -1147,6 +1241,7 @@ fn edit_item(
             &crate::github::dir(home, item),
             ch.github_account.as_deref(),
             ch.github_token.as_deref(),
+            ch.github_repos.as_deref(),
         )?;
     }
     home.edit_config(|cfg| {

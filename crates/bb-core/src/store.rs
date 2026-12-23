@@ -438,6 +438,14 @@ impl LocalStore {
         Ok(n)
     }
 
+    /// Remove everything held for `item` at once: for a copy of another store that says it is gone.
+    pub fn remove(&self, item: &str) -> Result<()> {
+        match fs::remove_dir_all(self.item_dir(item)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Remove half-received uploads and other temp files older than `max_age` seconds
     /// (left behind when a connection dropped or the machine crashed).
     pub fn clean_stale_temp(&self, max_age: u64) {

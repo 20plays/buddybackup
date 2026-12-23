@@ -39,6 +39,10 @@ pub struct SnapshotInfo {
     pub files: usize,
     pub sqlite: usize,
     pub warnings: Vec<String>,
+    /// What is in it, for telling whether the next one is any different (see `changes`).
+    pub parts: crate::changes::Parts,
+    /// Nothing differed from `same_as`, so nothing was written.
+    pub unchanged: bool,
 }
 
 pub(crate) struct HashWriter<W: Write> {
@@ -101,6 +105,7 @@ pub fn create(
     target: &Target,
     recipient: &age::pq::Recipient,
     out_path: &Path,
+    same_as: Option<&crate::changes::Parts>,
 ) -> Result<SnapshotInfo> {
     let remote_dir: PathBuf = data_dir_override
         .map(Path::to_path_buf)
@@ -258,16 +263,39 @@ pub fn create(
     let mut entries: Vec<(String, PathBuf)> = dumped.clone();
     entries.extend(staged_dbs.iter().cloned());
     entries.extend(files.iter().cloned());
-    let (sha256, size) = write_archive(
-        out_path,
-        recipient,
-        &manifest.plugin.name,
-        manifest.plugin.version,
-        dbs.clone(),
-        &entries,
-        app_version(manifest, target),
-    )?;
+    let version = app_version(manifest, target);
+    let mut parts = crate::changes::Parts::new();
+    parts.insert(
+        "version".into(),
+        format!(
+            "{}/{}",
+            manifest.plugin.version,
+            version.as_deref().unwrap_or("")
+        ),
+    );
+    for (name, db) in &staged_dbs {
+        crate::changes::sqlite(db, name, &manifest.source.ignore_changes, &mut parts)?;
+    }
+    for (name, path) in dumped.iter().chain(files.iter()) {
+        crate::changes::file(name, path, &manifest.source.ignore_changes, &mut parts)?;
+    }
+    let unchanged = same_as == Some(&parts);
+    let (sha256, size) = if unchanged {
+        (String::new(), 0)
+    } else {
+        write_archive(
+            out_path,
+            recipient,
+            &manifest.plugin.name,
+            manifest.plugin.version,
+            dbs.clone(),
+            &entries,
+            version,
+        )?
+    };
     Ok(SnapshotInfo {
+        parts,
+        unchanged,
         sha256,
         size,
         files: files.len() + dumped.len(),
@@ -579,5 +607,7 @@ pub fn pack(
         files: entries.len(),
         sqlite: 0,
         warnings: vec![],
+        parts: Default::default(),
+        unchanged: false,
     })
 }

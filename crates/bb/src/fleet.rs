@@ -46,6 +46,9 @@ pub struct SetupItem {
     pub cfg: ItemCfg,
     #[serde(default)]
     pub github_account: Option<String>,
+    /// The chosen repositories, when not all of them.
+    #[serde(default)]
+    pub github_repos: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -87,9 +90,16 @@ pub struct Replaceable {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {
     pub at: u64,
-    /// "backup", "copy", "check", "friend" or "problem".
+    /// "backup", "copy", "received", "check", "friend" or "problem".
     pub kind: String,
     pub text: String,
+    /// For "received": who sent, how many backups and how much.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub who: String,
+    #[serde(default)]
+    pub n: u64,
+    #[serde(default)]
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -173,10 +183,51 @@ pub fn log(home: &Home, kind: &str, text: impl Into<String>) {
         at: home::now(),
         kind: kind.into(),
         text: text.into(),
+        who: String::new(),
+        n: 0,
+        bytes: 0,
     };
     let _ = home.locked(|| {
         let mut v: Vec<Event> = read(home, ACTIVITY);
         v.insert(0, e);
+        v.truncate(KEEP_EVENTS);
+        write(home, ACTIVITY, &v)
+    });
+}
+
+/// A friend's backup arrived. Ones sent close together make one line.
+pub fn received(home: &Home, who: &str, size: u64) {
+    let now = home::now();
+    let _ = home.locked(|| {
+        let mut v: Vec<Event> = read(home, ACTIVITY);
+        let recent = v.iter().position(|e| {
+            e.kind == "received" && e.who == who && now.saturating_sub(e.at) < 10 * 60
+        });
+        let (mut n, mut bytes) = (1, size);
+        if let Some(i) = recent {
+            let e = v.remove(i);
+            n += e.n;
+            bytes += e.bytes;
+        }
+        let what = if n == 1 {
+            "a backup".to_string()
+        } else {
+            format!("{n} backups")
+        };
+        v.insert(
+            0,
+            Event {
+                at: now,
+                kind: "received".into(),
+                text: format!(
+                    "Received {what} from {who} ({})",
+                    crate::ui::human_size(bytes)
+                ),
+                who: who.into(),
+                n,
+                bytes,
+            },
+        );
         v.truncate(KEEP_EVENTS);
         write(home, ACTIVITY, &v)
     });
@@ -613,6 +664,9 @@ fn my_setup(home: &Home) -> Vec<SetupItem> {
             github_account: crate::github::info(home, &cfg)
                 .and_then(|g| g["account"].as_str().map(String::from))
                 .filter(|a| !a.is_empty()),
+            github_repos: crate::github::picked(&crate::github::dir(home, &cfg.name))
+                .ok()
+                .flatten(),
             cfg,
         })
         .collect()
@@ -627,7 +681,12 @@ pub fn adopt(home: &Home, items: Vec<SetupItem>) -> Result<String> {
         net::check_item_name(&it.name)?;
         if it.plugin == crate::github::PLUGIN {
             let d = crate::github::dir(home, &it.name);
-            crate::github::configure(&d, s.github_account.as_deref(), None)?;
+            crate::github::configure(
+                &d,
+                s.github_account.as_deref(),
+                None,
+                s.github_repos.as_deref(),
+            )?;
             it.data_dir = Some(d);
         }
         it.stopped_at = None;
@@ -936,6 +995,7 @@ mod tests {
             SetupItem {
                 cfg,
                 github_account: None,
+                github_repos: None,
             }
         };
         assert_eq!(adopt(&h, vec![s("keepass"), s("mine")]).unwrap(), "1");

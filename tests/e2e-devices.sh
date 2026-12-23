@@ -74,6 +74,10 @@ R="$(post new "{\"op\":\"pair-words\",\"arg\":\"$WORDS\",\"addr\":\"$SRV\"}" | t
 until_ok new '"box" in m and "Status" in m["box"]["agent"]' && pass "it manages the container again too" || fail "new desktop can't see the container"
 until_ok new 'any(r["items"] and "keepass" in r["items"] for r in d["fleet"]["replaceable"])' && pass "it is offered the old desktop's place" || fail "not offered"
 OLD="$(get new | python3 -c 'import json,sys; print([r["id"] for r in json.load(sys.stdin)["fleet"]["replaceable"] if "keepass" in r["items"]][0])')"
+post new "{\"op\":\"not-replacing\",\"arg\":\"$OLD\"}" >/dev/null
+until_ok new 'not any("keepass" in r["items"] for r in d["fleet"]["replaceable"]) and d["not_replacing"] == 1' && pass "saying no stops the offer" || fail "still offered"
+post new '{"op":"ask-replacing"}' >/dev/null
+until_ok new 'any("keepass" in r["items"] for r in d["fleet"]["replaceable"])' && pass "and it can be asked again" || fail "not offered again"
 # An app opened before the restore makes an empty new database in the same place.
 mkdir -p "$T/old-home/Passwords"; printf '\x03\xd9\xa2\x9a\x67\xfb\x4b\xb5brand-new-empty' > "$T/old-home/Passwords/main.kdbx"
 post new "{\"op\":\"replace\",\"machine\":\"srv\",\"arg\":\"$OLD\"}" | text | grep -q "2 things" && pass "it takes over what the old desktop protected" || fail "replace"

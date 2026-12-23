@@ -29,6 +29,9 @@ done
 cat > "$T/fake.py" <<PY
 import http.server, json, sys
 TOKEN, ROOT = sys.argv[1], sys.argv[2]
+STATE = ROOT + "/../state"
+def flag(n): return __import__("os").path.exists(STATE + "-" + n)
+def extra(): return [repo("taken-down", False)] if flag("dmca") else []
 def repo(n, private): return {"full_name": "me/" + n, "clone_url": "file://" + ROOT + "/" + n + ".git", "private": private, "default_branch": "main"}
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -40,8 +43,9 @@ class H(http.server.BaseHTTPRequestHandler):
         p = self.path.split("?")[0]
         if p == "/users/me": return self.send(200, {"login": "me", "type": "User"})
         if p == "/user": return self.send(200, {"login": "me"}) if auth else self.send(401, {})
-        if p == "/user/repos": return self.send(200, [repo("public-app", False), repo("private-notes", True)] if "page=1" in self.path else [])
+        if p == "/user/repos": return self.send(200, [repo("public-app", False), repo("private-notes", True)] + extra() if "page=1" in self.path else [])
         if p == "/users/me/repos": return self.send(200, [repo("public-app", False)] if "page=1" in self.path else [])
+        if p == "/repos/me/taken-down": return self.send(451, {"message": "Repository access blocked", "block": {"reason": "dmca"}})
         self.send(404, {})
 http.server.HTTPServer(("127.0.0.1", 47959), H).serve_forever()
 PY
@@ -79,7 +83,7 @@ python3 - "$T/ov.json" <<'PY' && pass "the page sees the account and that a toke
 import json, sys
 d = json.load(open(sys.argv[1]))
 it = [i for m in d["machines"] for i in (m.get("agent", {}).get("Status", {}).get("items") or []) if i["name"] == "github"][0]
-assert it["github"] == {"account": "me", "token": True}, it["github"]
+assert it["github"] == {"account": "me", "token": True, "repos": None, "blocked": []}, it["github"]
 assert it["watchable"] is False
 PY
 R="$(post '{"op":"backup","machine":"this computer","item":"github"}')"
@@ -100,7 +104,7 @@ post "{\"op\":\"edit-item\",\"machine\":\"this computer\",\"item\":\"github\",\"
 R="$(post '{"op":"backup","machine":"this computer","item":"github"}')"
 echo "$R" | grep -qi "refused the token" && pass "a bad token gives a clear message" || { echo "$R"; fail "bad token message"; }
 post "{\"op\":\"edit-item\",\"machine\":\"this computer\",\"item\":\"github\",\"github_token\":\"$TOKEN\"}" | grep -q "Saved the changes" || fail "edit token back"
-post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Unchanged\|Backed up\|unchanged" && pass "a good token works again" || fail "backup after fix"
+post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Nothing changed\|Backed up" && pass "a good token works again, and nothing new means nothing sent" || fail "backup after fix"
 
 echo "== restore: clonable repositories, no token"
 R="$(post "{\"op\":\"restore\",\"machine\":\"this computer\",\"item\":\"github\",\"node\":\"srv\",\"to\":\"$T/out\"}")"
@@ -109,6 +113,28 @@ git clone -q "$T/out/mirrors/me/private-notes.git" "$T/clone" && grep -q "privat
 [ "$(git --git-dir="$T/out/mirrors/me/public-app.git" rev-parse main)" = "$(git -C "$T/work-public-app" rev-parse main)" ] && pass "and has the newest commit" || fail "restored is old"
 grep -rq "$TOKEN" "$T/out" && fail "the token is in the backup"
 [ ! -e "$T/out/token" ] && pass "the token is not in the backup" || fail "token file restored"
+
+echo "== a repository taken down on GitHub is left out, the rest are still backed up"
+touch "$T/state-dmca"
+R="$(post '{"op":"backup","machine":"this computer","item":"github"}')"
+echo "$R" | grep -q "Backed up\|Nothing changed" && echo "$R" | grep -q "left out me/taken-down" && pass "carried on with the others and said which was left out" || { echo "$R"; fail "dmca"; }
+[ ! -e "$GD/mirrors/me/taken-down.git" ] && pass "no empty mirror is left behind" || fail "empty mirror"
+post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "left out" && fail "told twice" || pass "it is only said once"
+get /api/overview | grep -q 'me/taken-down' && pass "the item still lists it as left out" || fail "blocked not shown"
+rm "$T/state-dmca"
+
+echo "== choosing which repositories to back up"
+M="$GD/mirrors/me/public-app.git"
+R="$(post '{"op":"github-repos","machine":"this computer","item":"github"}')"
+echo "$R" | grep -q 'public-app' && echo "$R" | grep -q 'private-notes' && ! echo "$R" | grep -q "$TOKEN" && pass "the page can list them, without seeing the token" || { echo "$R"; fail "list"; }
+post '{"op":"edit-item","machine":"this computer","item":"github","github_repos":["me/public-app"]}' | grep -q "Saved the changes" || fail "choose"
+post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Backed up" || fail "backup chosen"
+[ -d "$M" ] && [ ! -e "$GD/mirrors/me/private-notes.git" ] && [ ! -e "$GD/unpicked/me/private-notes.git" ] && pass "only the chosen one is backed up; the other's mirror is removed" || fail "choice"
+post "{\"op\":\"restore\",\"machine\":\"this computer\",\"item\":\"github\",\"node\":\"srv\",\"to\":\"$T/out-pick\"}" | grep -qi "saved" || fail "restore chosen"
+[ -d "$T/out-pick/mirrors/me/public-app.git" ] && [ ! -e "$T/out-pick/mirrors/me/private-notes.git" ] && pass "and the restored copy has just that one" || fail "restored choice"
+post '{"op":"edit-item","machine":"this computer","item":"github","github_repos":[]}' | grep -q "Saved the changes" || fail "choose all"
+post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Backed up" || fail "backup all"
+[ -d "$GD/mirrors/me/private-notes.git" ] && pass "choosing everything brings it back" || fail "all again"
 
 echo "== without a token, only public repositories"
 post '{"op":"add-item","machine":"this computer","name":"gh-public","plugin":"github","github_account":"me","every":"6h"}' | grep -q Added || fail "add public"

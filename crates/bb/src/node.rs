@@ -243,6 +243,14 @@ pub enum OwnerReq {
         to: String,
         take: bool,
     },
+    /// How many times an extra server has taken over. Answers `Ok` with the number.
+    Epoch,
+    /// A one-use code for adding an extra server.
+    ExtraCode,
+    /// Stop copying to an extra server.
+    ExtraRemove {
+        id: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -281,6 +289,18 @@ pub struct NodeStatus {
     /// When friends were last asked (0: not yet, or a version before 0.5).
     #[serde(default)]
     pub checked_at: u64,
+    /// The owner's extra servers, each with a full copy of this one.
+    #[serde(default)]
+    pub extras: Vec<ExtraInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtraInfo {
+    pub id: String,
+    pub name: String,
+    /// Seconds since it last copied from this server (None: not yet).
+    #[serde(default)]
+    pub copied_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -360,6 +380,52 @@ pub struct ItemCoverage {
     /// When each holder last proved (by hashing it afresh) that their copy is intact.
     #[serde(default)]
     pub proven: std::collections::BTreeMap<String, u64>,
+}
+
+/// What "check everything" found, by name: which copies were proven just now, which weren't,
+/// and every warning in full.
+fn check_report(s: &NodeStatus, since: u64) -> String {
+    let names = store::item_key(NAMES_ITEM);
+    let mut proven = vec![];
+    let mut not = vec![];
+    let mut copies = 0;
+    for i in s.items.iter().filter(|i| i.key != names) {
+        let (now, before): (Vec<_>, Vec<_>) = i.proven.iter().partition(|(_, at)| **at >= since);
+        let who: Vec<&str> = now.iter().map(|(n, _)| n.as_str()).collect();
+        copies += who.len();
+        if !who.is_empty() {
+            proven.push(format!("• {}: {}", i.name, who.join(", ")));
+        }
+        for (n, at) in before {
+            not.push(format!(
+                "• {}: {n}'s copy couldn't be checked now (last proven {} ago)",
+                i.name,
+                fmt_secs(since.saturating_sub(*at))
+            ));
+        }
+        if i.proven.is_empty() {
+            not.push(format!("• {}: no friend has a checked copy", i.name));
+        }
+    }
+    let plural =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut t = format!(
+        "{} proven intact at friends just now.",
+        plural(copies, "copy", "copies")
+    );
+    let mut section = |title: String, lines: &[String]| {
+        if !lines.is_empty() {
+            t.push_str(&format!("\n\n{title}\n{}", lines.join("\n")));
+        }
+    };
+    section("Proven:".into(), &proven);
+    section("Not proven:".into(), &not);
+    let warnings: Vec<String> = s.warnings.iter().map(|w| format!("• {w}")).collect();
+    section(
+        format!("{}:", plural(warnings.len(), "warning", "warnings")),
+        &warnings,
+    );
+    t
 }
 
 pub(crate) async fn write_msg<T: Serialize>(
@@ -812,7 +878,6 @@ impl Node {
             }
         }
         let names_key = store::item_key(NAMES_ITEM);
-        let keys: Vec<String> = own.keys();
         let mut warnings = vec![];
 
         // What each friend holds for us.
@@ -833,6 +898,10 @@ impl Node {
             }
             views.insert(m.id, r.ok());
         }
+        if let Err(e) = self.catch_up(&friends, &views, &own).await {
+            eprintln!("couldn't bring back newer copies from friends: {e:#}");
+        }
+        let keys: Vec<String> = own.keys();
         let asked_at = home::now();
         let mut sent: std::collections::BTreeMap<String, usize> = Default::default();
         let mut proofs = self.proofs();
@@ -1156,6 +1225,7 @@ impl Node {
             has_key: cfg.identity.is_some(),
             group: group_view(&self.home),
             checked_at: asked_at,
+            extras: vec![],
         };
         *self.last.lock().unwrap() = Some((home::now(), status.clone()));
         Ok(status)
@@ -1208,6 +1278,105 @@ impl Node {
 
     /// What friends hold, without calling them all every time: the last sync's answer with
     /// this node's own item states read fresh. A stale answer is refreshed in the background.
+    fn record_unpin(&self, item: &str) -> Result<()> {
+        let p = self.cfg()?.store.join("unpinned.json");
+        self.home.locked(|| {
+            let mut m: HashMap<String, u64> = std::fs::read(&p)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default();
+            m.insert(store::item_key(item), home::now());
+            home::write_private(&p, &serde_json::to_string(&m)?)
+        })
+    }
+
+    fn add_extras(&self, s: &mut NodeStatus) {
+        let st = crate::extra::load(&self.home);
+        let now = home::now();
+        if st.took_over_at.is_some_and(|t| now < t + 14 * 86400) {
+            s.warnings.push("An extra server took over from your old one, which stayed away. If the old one comes back it becomes the extra".into());
+        }
+        // The peers of a server that took over are the old main and its fellows: not heard
+        // from until they are back as extras.
+        for p in st.peers {
+            let copied_secs = p.last_seen.map(|t| now.saturating_sub(t));
+            if copied_secs.is_some_and(|c| c > 86400) {
+                s.warnings.push(format!(
+                    "Your extra server {} hasn't copied anything for {} day(s)",
+                    p.name,
+                    copied_secs.unwrap_or(0) / 86400
+                ));
+            }
+            if let Some(why) = &p.problem {
+                s.warnings.push(format!(
+                    "Your extra server {} couldn't copy everything: {why}",
+                    p.name
+                ));
+            }
+            s.extras.push(ExtraInfo {
+                id: p.id,
+                name: p.name,
+                copied_secs,
+            });
+        }
+    }
+
+    /// After taking over: a friend may hold a newer copy than this server was given before the
+    /// old one stopped. Bring those back before anything is sent out over them.
+    async fn catch_up(
+        &self,
+        friends: &[Member],
+        views: &HashMap<String, Option<PeerList>>,
+        own: &LocalStore,
+    ) -> Result<()> {
+        let Some(took) = crate::extra::load(&self.home).took_over_at else {
+            return Ok(());
+        };
+        let tombs = self.tombstones();
+        for m in friends {
+            let Some(Some(PeerList { items, .. })) = views.get(&m.id) else {
+                continue;
+            };
+            for (key, there) in items {
+                let Some(theirs) = there.current.as_ref() else {
+                    continue;
+                };
+                let item = format!("key:{key}");
+                let mine = own.state(&item).current;
+                // Only what was stored before the takeover: ours since then are newer.
+                if !store::is_key(key)
+                    || tombs.contains_key(key)
+                    || theirs.created_unix > took
+                    || mine.is_some_and(|c| {
+                        c.sha256 == theirs.sha256 || c.created_unix >= theirs.created_unix
+                    })
+                {
+                    continue;
+                }
+                let inc = own.begin(&item)?;
+                let req = PeerReq::Get {
+                    key: key.clone(),
+                    slot: "current".into(),
+                };
+                match self.call(m, &req, None, Some(&inc.path)).await {
+                    Ok(PeerResp::Blob { sha256, size }) => {
+                        own.commit_slot_at(
+                            inc,
+                            &sha256,
+                            size,
+                            "current",
+                            Some(theirs.created_unix),
+                        )?;
+                    }
+                    _ => {
+                        let _ = std::fs::remove_file(&inc.path);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn status(&self) -> Result<NodeStatus> {
         let cached = self.last.lock().unwrap().clone();
         let (at, mut s) = match cached {
@@ -1239,6 +1408,7 @@ impl Node {
         };
         // Who is in the group, and what we may do in it, can change between syncs.
         s.group = group_view(&self.home);
+        self.add_extras(&mut s);
         let names: Vec<String> = self.home.members().into_iter().map(|m| m.name).collect();
         s.peers.retain(|p| names.contains(&p.name));
         // Someone who just joined shows up at once, not after the next sync.
@@ -1718,6 +1888,8 @@ pub async fn owner_local(
             | OwnerReq::CheckNow
             | OwnerReq::InviteState { .. }
             | OwnerReq::PairCode
+            | OwnerReq::ExtraCode
+            | OwnerReq::ExtraRemove { .. }
             | OwnerReq::RenameMachine { .. }
             | OwnerReq::Forget { .. }
             | OwnerReq::Replace { .. }
@@ -1732,7 +1904,11 @@ pub async fn owner_local(
             | OwnerReq::Unpin { item }
             | OwnerReq::Delete { item }
             | OwnerReq::Undelete { item } => Some(item.clone()),
-            OwnerReq::Status | OwnerReq::Sync | OwnerReq::Roster | OwnerReq::Setup { .. } => None,
+            OwnerReq::Status
+            | OwnerReq::Sync
+            | OwnerReq::Roster
+            | OwnerReq::Epoch
+            | OwnerReq::Setup { .. } => None,
         };
         if let Some(item) = item {
             match node.putter(&item) {
@@ -1808,6 +1984,9 @@ async fn owner_local_inner(
             OwnerResp::Blob { sha256, size }
         }
         OwnerReq::Status => OwnerResp::Status(node.status().await?),
+        OwnerReq::Epoch => OwnerResp::Ok { note: crate::extra::load(&node.home).epoch.to_string() },
+        OwnerReq::ExtraCode => OwnerResp::Ok { note: crate::extra::make_code(&node.home)? },
+        OwnerReq::ExtraRemove { id } => OwnerResp::Ok { note: crate::extra::remove(&node.home, &id)? },
         OwnerReq::Invite => OwnerResp::Ok { note: make_invite(&node.home)? },
         OwnerReq::Phrase => OwnerResp::Ok { note: std::fs::read_to_string(node.home.0.join("recovery-phrase.txt")).map(|t| t.trim().to_string()).unwrap_or_default() },
         OwnerReq::PhraseDone => {
@@ -1836,9 +2015,9 @@ async fn owner_local_inner(
         OwnerReq::Leave => OwnerResp::Ok { note: leave_group(node).await? },
         OwnerReq::GroupSettings { policy, admins } => OwnerResp::Ok { note: group_settings(node, &policy, &admins).await? },
         OwnerReq::CheckNow => {
+            let start = home::now();
             let s = node.sync_with(true).await?;
-            let copies: usize = s.items.iter().map(|i| i.proven.len()).sum();
-            OwnerResp::Ok { note: format!("{copies} copies proven intact at friends; {} warning(s)", s.warnings.len()) }
+            OwnerResp::Ok { note: check_report(&s, start) }
         }
         OwnerReq::InviteState { invite } => OwnerResp::Ok { note: invite_state(node, &invite)?.to_string() },
         OwnerReq::Roster => OwnerResp::Roster(crate::fleet::roster(&node.home)),
@@ -1873,10 +2052,14 @@ async fn owner_local_inner(
             }).await?,
         },
         OwnerReq::Unpin { item } => OwnerResp::Ok {
-            note: node.owner_op(&item, |own, i| {
-                own.unpin(i)?;
-                Ok("unpinned".into())
-            }).await?,
+            note: {
+                let note = node.owner_op(&item, |own, i| {
+                    own.unpin(i)?;
+                    Ok("unpinned".into())
+                }).await?;
+                node.record_unpin(&item)?; // extra servers drop theirs only then
+                note
+            },
         },
         OwnerReq::Delete { item } => OwnerResp::Ok {
             note: node.owner_op(&item, |own, i| {
@@ -2041,6 +2224,16 @@ async fn handle_peer(
                 return Err(e);
             }
             st.commit_slot(inc, &sha256, size, &slot)?;
+            // Their list of names isn't one of their backups.
+            if key != store::item_key(NAMES_ITEM) {
+                let who = node
+                    .home
+                    .members()
+                    .into_iter()
+                    .find(|m| m.id == peer)
+                    .map_or_else(|| "a friend".into(), |m| m.name);
+                crate::fleet::received(&node.home, &who, size);
+            }
             PeerResp::Ok
         }
         PeerReq::Get { key, slot } => {

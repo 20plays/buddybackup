@@ -46,6 +46,8 @@ pub struct App {
     asking: Cell<bool>,
     again: Cell<bool>,
     welcomed: Cell<bool>,
+    /// Which of the Activity page's lines are shown: "all", "friends" or "me".
+    pub shown_activity: Cell<&'static str>,
 }
 
 pub struct Section {
@@ -181,6 +183,7 @@ impl App {
             asking: Cell::new(false),
             again: Cell::new(false),
             welcomed: Cell::new(false),
+            shown_activity: Cell::new("all"),
         });
         let a = app.clone();
         app.side
@@ -312,7 +315,11 @@ impl App {
     }
 
     pub fn redraw(self: &Rc<Self>) {
-        let key = settle(&self.data.borrow()).to_string();
+        let key = format!(
+            "{}{}",
+            self.shown_activity.get(),
+            settle(&self.data.borrow())
+        );
         self.live
             .borrow_mut()
             .retain(|l| l.page.upgrade().is_some());

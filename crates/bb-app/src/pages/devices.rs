@@ -66,7 +66,21 @@ pub fn draw(app: &Rc<App>, d: &Value) -> Vec<Widget> {
         g.add(&computer(app, m, &srv));
     }
     out.push(g.upcast());
+    if let Some(g) = extras(app) {
+        out.push(g.upcast());
+    }
     if let Some(g) = super::home::take_over(app, d) {
+        out.push(g.upcast());
+    } else if d["not_replacing"].as_u64().unwrap_or(0) > 0 {
+        let g = group("", "");
+        let r = row(
+            "Replacing an earlier computer after all?",
+            "You said this one isn't. Home can ask again.",
+        );
+        r.add_suffix(&app.button("ask-replacing", "Ask again", "", |a| {
+            a.go("ask-replacing", op("ask-replacing", json!({})))
+        }));
+        g.add(&r);
         out.push(g.upcast());
     }
 
@@ -252,6 +266,65 @@ fn computer(app: &Rc<App>, m: &Value, srv: &str) -> adw::ExpanderRow {
         r.add_row(&x);
     }
     r
+}
+
+/// Other computers of yours with a full copy of your server, ready to stand in for it.
+fn extras(app: &Rc<App>) -> Option<adw::PreferencesGroup> {
+    let srv = app.server();
+    let node = app.machine(&srv)["node"].clone();
+    if !node.is_object() {
+        return None;
+    }
+    let g = group(
+        "Extra servers",
+        "Another computer of yours that stays on keeps a full copy of your server. If your server is gone for two days, it takes over by itself.",
+    );
+    g.set_header_suffix(Some(&app.button(
+        "add-extra",
+        "Add an extra server",
+        "",
+        add_extra,
+    )));
+    for x in list(&node, "extras") {
+        let r = row(
+            s(x, "name"),
+            &x["copied_secs"]
+                .as_u64()
+                .map(|t| format!("Last copied {}", ago(t)))
+                .unwrap_or_else(|| "Hasn't copied anything yet".into()),
+        );
+        r.add_prefix(&icon("network-server-symbolic", ""));
+        let (id, name) = (s(x, "id").to_string(), s(x, "name").to_string());
+        let srv = srv.clone();
+        r.add_suffix(
+            &app.button(&format!("extra-remove:{name}"), "Remove", "", move |a| {
+                let v = op("extra-remove", json!({"machine": srv, "arg": id}));
+                a.confirm(
+                &format!("Stop copying to {name}?"),
+                "It keeps your key and what it already copied, so wipe it if you don't trust it.",
+                "Remove",
+                true,
+                move |a| a.go("extra-remove", v),
+            )
+            }),
+        );
+        g.add(&r);
+    }
+    Some(g)
+}
+
+fn add_extra(app: &Rc<App>) {
+    let v = op("extra-code", json!({"machine": app.server()}));
+    app.run("extra-code", v, |a, r| match r {
+        Ok(cmd) => {
+            let b = vbox(14);
+            b.append(&label("Run this on the other computer. It should be one that stays on, and one you control: it gets your key.", &[]));
+            b.append(&code_box(cmd.trim()));
+            b.append(&label("It works once, within a day.", &["dim-label"]));
+            a.dialog("Add an extra server", &b, 540);
+        }
+        Err(e) => a.tell("That didn't work", &e),
+    });
 }
 
 fn add_device(app: &Rc<App>) {

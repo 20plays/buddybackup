@@ -2,13 +2,14 @@
 #
 # Before each backup, bb brings a mirror of each repository up to date on this machine
 # (every branch and tag, full history), then backs the mirrors up. The account and token are
-# set from the app; the token is never part of the backup. Issues, pull requests and wikis
+# set from the app, as is which repositories to keep; the token is never part of the backup.
+# Repositories GitHub has blocked or removed are left out. Issues, pull requests and wikis
 # are not included, only the git repositories.
 
 [plugin]
 name = "github"
 version = 1
-description = "Every repository of a GitHub account (all branches and tags, full history)"
+description = "The repositories of a GitHub account, all or the ones you choose (branches, tags, full history)"
 
 [source]
 # Set per item by bb (its own folder for this account's mirrors).

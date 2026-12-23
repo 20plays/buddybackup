@@ -1,5 +1,6 @@
 mod alerts;
 mod detect;
+mod extra;
 mod fleet;
 mod github;
 mod group;
@@ -150,6 +151,17 @@ enum Cmd {
         /// The storage machine's address on your network, only if it can't be found by itself.
         #[arg(long)]
         addr: Option<String>,
+    },
+    /// Make this computer an extra server: a full copy of your main one, which takes over if it
+    /// stays away. Copy the command from the app (Computers > Add an extra server).
+    Extra {
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Where to keep the copy.
+        #[arg(long)]
+        store: Option<PathBuf>,
     },
     /// What the desktop app talks to (not for people).
     #[command(hide = true)]
@@ -313,6 +325,12 @@ enum NodeCmd {
         identity: Option<PathBuf>,
     },
     /// One-time ticket for one of YOUR machines (agent or controller) to use this node.
+    /// A one-use code for adding an extra server (another of your computers that keeps a full copy)
+    ExtraCode,
+    /// Stop copying to an extra server
+    ExtraRemove {
+        name: String,
+    },
     Ticket,
     /// One-time invite (24 hours) for a friend to join your group.
     Invite,
@@ -327,7 +345,9 @@ enum NodeCmd {
         addr: Option<String>,
     },
     /// Remove a member from the group (the creator, or someone they appointed).
-    Remove { name: String },
+    Remove {
+        name: String,
+    },
     /// Leave the group and start a group of one. Friends delete your copies after 6 hours.
     Leave,
     /// Creator only: who may invite people (owner, appointed, everyone), and whom to appoint.
@@ -340,13 +360,18 @@ enum NodeCmd {
         appoint: Vec<String>,
     },
     /// Give this node the group identity so it can decrypt for agents that hold no key.
-    Key { identity: PathBuf },
+    Key {
+        identity: PathBuf,
+    },
     /// A ticket a friend can use to rebuild after a total loss (made on a friend's node).
     RecoveryTicket,
     /// List group members.
     Members,
     /// Set a member's direct address (ip:port) for LAN-only groups.
-    MemberAddr { name: String, addr: String },
+    MemberAddr {
+        name: String,
+        addr: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -509,10 +534,15 @@ fn ago_span(s: u64) -> String {
 
 fn print_backup(r: &ops::BackupSummary) {
     match r.outcome {
-        ops::Outcome::Unchanged => println!(
-            "`{}`: nothing changed since the last backup; nothing was sent.",
-            r.item
-        ),
+        ops::Outcome::Unchanged => {
+            println!(
+                "`{}`: nothing changed since the last backup; nothing was sent.",
+                r.item
+            );
+            for n in &r.notes {
+                println!("note: {n}");
+            }
+        }
         ops::Outcome::Held => println!(
             "`{}` is HELD, nothing was sent and friends' copies are untouched: {}",
             r.item,
@@ -610,6 +640,15 @@ fn main() -> Result<()> {
         }
         Cmd::Connect { key, node, addr } => {
             service::connect(&Home::resolve(cli.home)?, key, node, addr)
+        }
+        Cmd::Extra { code, name, store } => {
+            let home = Home::resolve(cli.home)?;
+            println!(
+                "{}",
+                rt()?.block_on(extra::join(&home, &code, name, store))?
+            );
+            service::keep_running(&home);
+            Ok(())
         }
         Cmd::Setup => service::setup(&Home::resolve(cli.home)?),
         Cmd::Server { name, store } => service::server(&Home::resolve(cli.home)?, name, store),
@@ -1045,6 +1084,11 @@ fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
             println!("Node role enabled. Node id: {me}");
             println!("Next: `bb node invite` to bring a friend in, `bb node ticket` to connect your own agents, then `bb run`.");
         }
+        NodeCmd::ExtraCode => {
+            println!("{}", extra::make_code(&home)?);
+            eprintln!("One use, 24 hours. On the other computer: bb extra --code <code>");
+        }
+        NodeCmd::ExtraRemove { name } => println!("{}", extra::remove(&home, &name)?),
         NodeCmd::Ticket => {
             home.node_cfg()?;
             println!("{}", net::make_ticket(&home, net::TicketFor::Controller)?);

@@ -69,7 +69,8 @@ until_ok 's["level"] == "ok" and s["title"] == "Everything is safe" and "fri" in
 curl -s -H "x-bb-token: $FTOK" -H 'content-type: application/json' -d '{"op":"node-status","machine":"fri"}' "http://127.0.0.1:47865/api/do" | text | python3 -c 'import json,sys; p=json.load(sys.stdin)["peers"][0]; assert p["reachable"] and p["keeping"]>=4, p' && pass "the friend's side shows the connection and what they keep too" || fail "friend side"
 
 echo "== copies are proved, not assumed"
-post '{"op":"check-now","machine":"srv"}' | text | grep -q "4 copies proven" && pass "the friend proves all 4 copies on request" || fail "prove"
+R="$(post '{"op":"check-now","machine":"srv"}' | text)"
+echo "$R" | grep -q "4 copies proven" && echo "$R" | grep -q "^• .*: " && pass "the friend proves all 4 copies on request, each named" || { echo "$R"; fail "prove"; }
 F="$(ls "$T"/fstore/replicas/*/*/current-*.bb | head -1)"; GOOD="$(sha256sum < "$F")"; printf X | dd of="$F" bs=1 seek=300 conv=notrunc status=none
 [ "$(sha256sum < "$F")" != "$GOOD" ] || fail "test setup: not damaged"
 post '{"op":"check-now","machine":"srv"}' >/dev/null

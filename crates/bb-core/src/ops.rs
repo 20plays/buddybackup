@@ -1,6 +1,7 @@
 //! High-level operations shared by the CLI and the agent: back up an app into a store,
 //! restore it, report its state. Everything here is synchronous.
 
+use crate::changes;
 use crate::exec::Target;
 use crate::files::{self, FileSetCfg};
 use crate::{crypto, restore, snapshot, store::LocalStore, Manifest};
@@ -222,6 +223,7 @@ pub fn snapshot_file(
     spec: &ItemSpec,
     recipient: &age::pq::Recipient,
     out: &Path,
+    held: Option<&str>,
 ) -> Result<BackupSummary> {
     let item = spec.name.clone();
     let mk = |info: snapshot::SnapshotInfo| BackupSummary {
@@ -260,17 +262,55 @@ pub fn snapshot_file(
         });
     }
     let manifest = spec.manifest()?;
+    // Skipped only if the server still holds the very copy that was sent last.
+    let last = changes::last(&spec.state_dir, &spec.name);
+    let same = last
+        .as_ref()
+        .filter(|l| held == Some(l.sha256.as_str()))
+        .map(|l| &l.parts);
     let info = snapshot::create(
         &manifest,
         spec.data_dir.as_deref(),
         &spec.tgt()?,
         recipient,
         out,
+        same,
     )
     .map_err(|e| {
         let _ = std::fs::remove_file(out);
         e.context("snapshot failed; the previous backup (if any) is untouched")
     })?;
+    if info.unchanged {
+        return Ok(BackupSummary {
+            outcome: Outcome::Unchanged,
+            ..mk(info)
+        });
+    }
+    if let Some(l) = &last {
+        // For the log: what made this one worth sending.
+        let d = changes::differences(&l.parts, &info.parts);
+        if !d.is_empty() {
+            let more = d.len().saturating_sub(8);
+            eprintln!(
+                "`{}` changed: {}{}",
+                spec.name,
+                d[..d.len() - more].join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    changes::packed(
+        &spec.state_dir,
+        &spec.name,
+        &changes::Sent {
+            parts: info.parts.clone(),
+            sha256: info.sha256.clone(),
+        },
+    )?;
     Ok(mk(info))
 }
 
@@ -282,12 +322,14 @@ pub fn backup(
 ) -> Result<BackupSummary> {
     let store = LocalStore::open(store)?;
     let incoming = store.begin(&spec.name)?;
-    let sum = snapshot_file(spec, recipient, &incoming.path)?;
+    let held = store.state(&spec.name).current.map(|c| c.sha256);
+    let sum = snapshot_file(spec, recipient, &incoming.path, held.as_deref())?;
     if !sum.has_blob() {
         let _ = std::fs::remove_file(&incoming.path);
         return Ok(sum);
     }
     let meta = store.commit(incoming, &sum.sha256, sum.size)?;
+    files::mark_sent(&spec.state_dir, &spec.name)?;
     Ok(BackupSummary {
         size: meta.size,
         sha256: meta.sha256,

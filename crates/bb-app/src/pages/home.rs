@@ -170,6 +170,8 @@ fn needs(app: &Rc<App>, d: &Value) -> Option<adw::PreferencesGroup> {
         };
         add(s(p, "title").into(), plain(s(p, "why")), btn);
     }
+    // Every computer passes on what the server says, so the same warning arrives once from each.
+    let mut warned: Vec<(&str, &str, usize)> = vec![];
     for m in list(d, "machines") {
         let name = s(m, "name");
         let st = &m["agent"]["Status"];
@@ -232,9 +234,16 @@ fn needs(app: &Rc<App>, d: &Value) -> Option<adw::PreferencesGroup> {
                 "copy to ",
             ];
             if !told.iter().any(|t| w.contains(t)) {
-                add(format!("From {name}"), plain(w), None);
+                match warned.iter_mut().find(|x| x.0 == w) {
+                    Some(x) => x.2 += 1,
+                    None => warned.push((w, name, 1)),
+                }
             }
         }
+    }
+    for (w, name, n_machines) in warned {
+        let from = if n_machines > 1 { "your server" } else { name };
+        add(format!("From {from}"), plain(w), None);
     }
     let behind: Vec<&str> = list(d, "machines")
         .iter()
@@ -261,6 +270,14 @@ pub fn take_over(app: &Rc<App>, d: &Value) -> Option<adw::PreferencesGroup> {
         "Is this computer replacing an earlier one?",
         "After a reset or a new computer: take over what the old one protected, then get the files back.",
     );
+    let ids: Vec<&str> = old.iter().map(|r| s(r, "id")).collect();
+    let ids = ids.join(",");
+    g.set_header_suffix(Some(&app.button(
+        "not-replacing",
+        "No, it isn't",
+        "flat",
+        move |a| a.go("not-replacing", op("not-replacing", json!({"arg": ids}))),
+    )));
     let now = d["now"].as_u64().unwrap_or(0);
     for r in old {
         let items: Vec<&str> = list(r, "items").iter().filter_map(|i| i.as_str()).collect();
@@ -441,7 +458,33 @@ fn orphans(app: &Rc<App>, d: &Value) -> Option<adw::PreferencesGroup> {
     Some(g)
 }
 
-pub fn draw_activity(_: &Rc<App>, d: &Value) -> Vec<Widget> {
+/// The All / Friends / Me switch above the activity list.
+fn activity_filter(app: &Rc<App>) -> gtk::Box {
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.add_css_class("linked");
+    bar.set_halign(gtk::Align::Center);
+    let mut first: Option<gtk::ToggleButton> = None;
+    for (id, label) in [("all", "All"), ("friends", "Friends"), ("me", "Me")] {
+        let b = gtk::ToggleButton::with_label(label);
+        b.set_widget_name(&format!("activity-{id}"));
+        b.set_group(first.as_ref());
+        b.set_active(app.shown_activity.get() == id);
+        let a = app.clone();
+        b.connect_toggled(move |b| {
+            if b.is_active() {
+                a.shown_activity.set(id);
+                let a = a.clone();
+                // Not from inside the button's own signal: redrawing replaces it.
+                gtk::glib::idle_add_local_once(move || a.redraw());
+            }
+        });
+        first.get_or_insert_with(|| b.clone());
+        bar.append(&b);
+    }
+    bar
+}
+
+pub fn draw_activity(app: &Rc<App>, d: &Value) -> Vec<Widget> {
     let ev = list(&d["fleet"], "activity");
     if ev.is_empty() {
         let p = adw::StatusPage::builder()
@@ -456,7 +499,25 @@ pub fn draw_activity(_: &Rc<App>, d: &Value) -> Vec<Widget> {
         return vec![p.upcast()];
     }
     let now = gtk::glib::DateTime::now_local().ok();
-    let mut out: Vec<Widget> = vec![];
+    let mut out: Vec<Widget> = vec![activity_filter(app).upcast()];
+    let shown = app.shown_activity.get();
+    // What came from friends, against what this side did itself.
+    let ev: Vec<_> = ev
+        .iter()
+        .filter(|e| {
+            let theirs = matches!(s(e, "kind"), "received" | "friend");
+            shown == "all" || theirs == (shown == "friends")
+        })
+        .collect();
+    if ev.is_empty() {
+        let none = gtk::Label::new(Some(if shown == "friends" {
+            "Nothing from friends yet."
+        } else {
+            "Nothing of yours yet."
+        }));
+        none.add_css_class("dim-label");
+        out.push(none.upcast());
+    }
     let mut day = String::new();
     let mut g: Option<adw::PreferencesGroup> = None;
     for e in ev {
@@ -485,6 +546,7 @@ pub fn draw_activity(_: &Rc<App>, d: &Value) -> Vec<Widget> {
         let (ic, class) = match s(e, "kind") {
             "backup" => ("bb-backup-symbolic", ""),
             "copy" => ("bb-sent-symbolic", ""),
+            "received" => ("folder-download-symbolic", ""),
             "check" => ("bb-safe-symbolic", "success"),
             "friend" => ("system-users-symbolic", ""),
             "device" => ("computer-symbolic", ""),

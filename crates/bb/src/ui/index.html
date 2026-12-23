@@ -230,7 +230,7 @@ function needs() {
           else out.push({ text: h.name + ": " + plain(n), sub: m.name });
         }
       }
-      for (const w of (st.warnings || []).filter(news)) out.push({ text: plain(w), sub: m.name });
+      for (const w of (st.warnings || []).filter(news)) if (!out.some(o => o.text === plain(w))) out.push({ text: plain(w), sub: m.name });
       for (const i of st.items) if (i.stopped || (i.node && i.node.pending_delete_secs != null)) out.push({ text: i.name + " is being removed from friends", sub: i.node && i.node.pending_delete_secs != null ? "in " + clock(i.node.pending_delete_secs) + ". Until then you can keep it." : "You can still keep it.", act: { label: "Undo", op: "undelete", machine: m.name, item: i.name } });
     }
     if (m.node) for (const w of (m.node.warnings || []).filter(news)) if (!data.machines.some(x => agentSt(x) && (agentSt(x).warnings || []).includes(w))) out.push({ text: plain(w), sub: m.name });
@@ -287,6 +287,8 @@ function home() {
     <p class="sub">${esc(plain(sf.detail))}</p></div>
     <button class="btn" data-act="add">Protect something</button></div>`;
   for (const x of (data.fleet && data.fleet.replaceable) || []) h += `<div class="need"><div>Is this computer replacing ${esc(x.name)}?<small>${x.items.length ? "It protected " + esc(x.items.join(", ")) + ". " : ""}Do this only if ${esc(x.name)} is gone or was reset: it loses its access.</small></div><button class="btn o sm" data-act="replace" data-m="${esc(nodeName())}" data-id="${esc(x.id)}">Take its place</button></div>`;
+  const olds = (data.fleet && data.fleet.replaceable) || [];
+  if (olds.length) h += `<p style="margin:0 0 14px"><button class="btn o sm" data-act="not-replacing" data-id="${esc(olds.map(x => x.id).join(","))}">No, this computer isn't replacing ${olds.length === 1 ? "it" : "any of them"}</button></p>`;
   if (nd.length) h += nd.map(a => `<div class="need"><div>${esc(a.text)}${a.sub ? `<small>${esc(a.sub)}</small>` : ""}</div>${a.act ? `<button class="btn ${a.act.r ? "r" : "o"} sm" data-act="${a.act.op}" data-m="${esc(a.act.machine || "")}" data-i="${esc(a.act.item || "")}">${esc(a.act.label)}</button>` : ""}</div>`).join("");
   if (its.length) {
     const row = (x) => { const s = state(x);
@@ -364,6 +366,9 @@ function computers() {
     return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="tags">${tags}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)}</div><div class="st">${esc(roles)}</div>${i.auto && i.auto.note ? `<div class="st">Updates: ${esc(i.auto.note)}</div>` : i.settings ? "" : `<div class="st bad">Can't update itself yet (before 0.3): use Update once</div>`}${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
       <div class="acts">${mine ? `<button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something here</button>` : ""}${m.relation === "behind" && i.can_update ? `<button class="btn sm" data-act="update" data-m="${esc(m.name)}">Update</button>` : ""}${i.previous ? `<button class="btn o sm" data-act="rollback" data-m="${esc(m.name)}">Go back to ${esc(i.previous)}</button>` : ""}</div></div>`;
   }).join("");
+  if (data.not_replacing) h += `<p style="margin-top:12px"><button class="link" type="button" data-act="ask-replacing">Is this computer replacing an earlier one after all?</button></p>`;
+  const main = data.machines.find(m => m.name === nodeName() && m.node);
+  if (main) h += `<h2>Extra servers</h2><p class="muted">Another computer of yours that stays on keeps a full copy of your server. If your server is gone for two days, it takes over by itself.</p>` + (main.node.extras || []).map(x => `<div class="row"><div><div class="nm">${esc(x.name)}</div><div class="st">${x.copied_secs == null ? "Hasn't copied anything yet" : "Last copied " + ago(x.copied_secs)}</div></div><div class="acts"><button class="btn o sm" data-act="extra-remove" data-id="${esc(x.id)}">Remove</button></div></div>`).join("") + `<p style="margin-top:12px"><button class="btn o sm" data-act="add-extra">Add an extra server</button></p>`;
   const devs = (data.fleet && data.fleet.devices) || [];
   if (devs.length) h += `<h2>Devices in control</h2><p class="muted">Each of these can manage your server and everything you protect.</p>` + devs.map(x => `<div class="row"><div><div class="nm">${esc(x.name)}</div><div class="st">${x.me ? "The one you're using" : x.last_seen ? "Last used " + ago(data.now - x.last_seen) : "Not used yet"}</div></div><div class="acts">${x.me ? "" : `<button class="btn o sm" data-act="forget" data-m="${esc(nodeName())}" data-id="${esc(x.id)}">Remove</button>`}</div></div>`).join("") + `<p style="margin-top:12px"><button class="btn o sm" data-act="add-device">Add a device</button></p>`;
   h += `<div class="group"><p>${data.controller.latest ? `The newest release is bb ${esc(data.controller.latest)}.` : "Checks GitHub for the newest release."} Your computers install new versions by themselves (see Settings). "Update all" does it now: every computer you own, one at a time, and it undoes itself if something goes wrong.</p>
@@ -416,7 +421,7 @@ const KINDS = [
   { id: "keepass-all", title: "All KeePass databases", sub: "Every one on your computers, at once" },
   { id: "keepassxc", title: "One KeePass database", sub: "Choose which", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", folder: true, detect: true },
   { id: "onepassword", title: "1Password", sub: "Exports you save to a folder", plugin: "onepassword", label: "Which folder do you save exports to?", folder: true },
-  { id: "github", title: "GitHub", sub: "Every repository on your GitHub account", plugin: "github", gh: true },
+  { id: "github", title: "GitHub", sub: "Your repositories, all or some", plugin: "github", gh: true },
   { id: "files", title: "Files and folders", sub: "Game saves, notes, anything else", plugin: "files", label: "Which files or folders? (one per line)", paths: true },
 ];
 let wiz = null, wizMachine = null, wizCands = [], wizPick = null;
@@ -456,11 +461,38 @@ const watchableKind = (k) => !k.git && !k.gh;
 // The token box: what it's for, and how to make one that can only read.
 const ghToken = (label) => `<label for="a-gt">${label}</label><input type="password" id="a-gt" autocomplete="off" spellcheck="false" placeholder="github_pat_…">
   <p class="muted" style="font-size:13px;margin-top:6px">Needed for private repositories. Make a fine-grained token at github.com → Settings → Developer settings, with read-only access to Contents on all repositories. Leave it empty to use the GitHub CLI's login on that computer, or to keep public repositories only. It's kept only on that computer, never in the backup.</p>`;
+// Which repositories: all of them (the default), or the ticked ones.
+let ghAsk = 0;
+const repoPick = (d) => `<div id="gh-pick" data-m="${esc(d.m || "")}" data-i="${esc(d.i || "")}" data-chosen="${esc(JSON.stringify(d.chosen || null))}">
+  <label class="check"><input type="checkbox" id="gh-all" ${d.chosen ? "" : "checked"}> Back up every repository, new ones included</label><div id="gh-list"></div>
+  ${d.blocked && d.blocked.length ? `<p class="muted" style="font-size:13px">Left out because GitHub has blocked or removed ${d.blocked.length === 1 ? "it" : "them"}: ${esc(d.blocked.join(", "))}</p>` : ""}</div>`;
+async function loadRepos() {
+  const box = $("#gh-pick"), list = $("#gh-list"), ask = ++ghAsk;
+  if (!box) return;
+  if ($("#gh-all").checked) { list.innerHTML = ""; return; }
+  const account = (($("#a-ga") || $("#ed-ga")).value || "").trim().replace(/^@/, "");
+  const machine = box.dataset.m || (($("#a-m") || {}).value) || wizMachine || (agentMachines().length === 1 ? agentMachines()[0].name : "");
+  if (!account || !machine) { list.innerHTML = `<p class="muted">Type the account${machine ? "" : " and choose the computer"} first.</p>`; return; }
+  list.innerHTML = `<p class="muted">Asking GitHub…</p>`;
+  let repos;
+  try { repos = JSON.parse((await api("/api/do", { op: "github-repos", machine, item: box.dataset.i || undefined, github_account: account, github_token: $("#a-gt").value.trim() })).text); }
+  catch (e) { if (ask === ghAsk) list.innerHTML = `<p class="red">${esc(plain(e.message))}</p>`; return; }
+  if (ask !== ghAsk) return;
+  const chosen = (JSON.parse(box.dataset.chosen) || []).map(n => n.toLowerCase());
+  list.innerHTML = repos.map(([n, p]) => `<label class="check"><input type="checkbox" class="gh-r" value="${esc(n)}" ${chosen.includes(n.toLowerCase()) ? "checked" : ""}> ${esc(n)}${p ? " (private)" : ""}</label>`).join("") || `<p class="muted">No repositories found.</p>`;
+}
+// [] means all of them; null means the list wasn't loaded, so nothing changes.
+function repoSel() {
+  if (!$("#gh-all") || $("#gh-all").checked) return [];
+  const boxes = [...document.querySelectorAll(".gh-r")];
+  return boxes.length ? boxes.filter(b => b.checked).map(b => b.value) : null;
+}
+document.addEventListener("change", (e) => { if (["gh-all", "a-ga", "ed-ga", "a-gt", "a-m"].includes(e.target.id)) loadRepos(); });
 // One screen: what was found and one button. Everything else is tucked under "More".
 function addPanel(k, c) {
   const ag = agentMachines(), known = new Set(data.plugins), manual = !c;
   const pick = manual && ag.length > 1 && !wizMachine ? `<label for="a-m">Which computer runs it?</label><select id="a-m"><option value="">Choose…</option>${ag.map(m => `<option>${esc(m.name)}</option>`).join("")}</select>` : "";
-  const folder = k.git ? "" : k.gh ? `<label for="a-ga">GitHub account or organisation</label><input type="text" id="a-ga" placeholder="octocat" autocomplete="off" spellcheck="false">${ghToken("Token (optional)")}` : k.paths ? `<label for="a-d">${esc(k.label)}</label><textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>`
+  const folder = k.git ? "" : k.gh ? `<label for="a-ga">GitHub account or organisation</label><input type="text" id="a-ga" placeholder="octocat" autocomplete="off" spellcheck="false">${ghToken("Token (optional)")}${repoPick({})}` : k.paths ? `<label for="a-d">${esc(k.label)}</label><textarea id="a-d" placeholder="/home/me/Documents/notes"></textarea>`
     : `<label for="a-d">${manual ? esc(k.label) : "Folder"}</label><input type="text" id="a-d" value="${esc(c && c.dir || "")}" placeholder="${esc(k.dir || "/path/to/folder")}">`;
   const opts = `${k.git ? `<label for="a-r">How much of your git server?</label><select id="a-r"><option value="">The latest version of every branch (small, recommended)</option><option value="full">Everything, including all history</option></select>` : ""}
     <label for="a-e">Back up</label><select id="a-e">${watchableKind(k) ? `<option value="change">Shortly after something changes (recommended)</option>` : ""}<option value="1h">Every hour${watchableKind(k) || k.gh ? "" : " (recommended)"}</option><option value="6h" ${k.gh ? "selected" : ""}>Every 6 hours${k.gh ? " (recommended)" : ""}</option><option value="1d">Once a day</option><option value="">Only when I click</option></select>
@@ -499,7 +531,7 @@ function itemDlg(m, name, mode) {
       <div class="actions"><button class="btn o" type="button" ${dataAttrs} data-act="item">Back</button></div>`);
   }
   open(`${closeBtn}<h3>${esc(name)}</h3><p class="${s.bad ? "red" : "muted"}">${esc(s.word)}</p>
-    <div class="facts"><div><span>Last backup</span><span>${c.size ? ago(c.age_secs) + " · " + mb(c.size) : "none yet"}</span></div>
+    <div class="facts"><div><span>Last sent</span><span>${c.size ? ago(c.age_secs) + " · " + mb(c.size) : "none yet"}</span></div>
     <div><span>Kept by friends</span><span>${n ? (n.holders.length ? esc(n.holders.join(", ")) : friendCount() ? "nobody yet" : "no friends yet") : "not using friends"}</span></div>
     <div><span>Restore last tested</span><span>${x.h.last_verified_age != null ? ago(x.h.last_verified_age) : "never"}</span></div>
     <div><span>Runs on</span><span>${esc(m)}</span></div></div>
@@ -515,6 +547,7 @@ function itemDlg(m, name, mode) {
       ${n ? `<div class="group"><b>Freeze a safety copy</b><p>Do this before an upgrade or a risky change. It stays until you remove it, even while normal backups continue.</p>${n.pinned ? `<div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn o sm" type="button" data-act="pin-replace" ${dataAttrs}>Replace it with the latest backup</button><button class="btn o sm" type="button" data-act="unpin" ${dataAttrs}>Remove the safety copy</button></div>` : `<button class="btn o sm" type="button" data-act="pin" ${dataAttrs}>Freeze the latest backup</button>`}</div>` : ""}
       <div class="group"><b>Stop protecting this</b><p>${n ? "It stops backing up here, and friends delete their copies after 6 hours. You can undo until then." : "It stops backing up."}</p>${x.stopped || (n && n.pending_delete_secs != null) ? `<button class="btn o sm" type="button" data-act="undelete" ${dataAttrs}>Undo (keep it)</button>` : `<button class="btn o sm" type="button" data-act="stop" data-n="${n ? 1 : 0}" ${dataAttrs}>Stop protecting</button>`}</div>
     </details>`);
+  if (x.it.plugin === "github" && x.it.github && x.it.github.repos) loadRepos();
 }
 // The latest backup as a folder tree with sizes, biggest first.
 async function contentsDlg(m, name) {
@@ -570,6 +603,7 @@ function setupGroup(x, dataAttrs) {
       <label for="ed-ga">Account or organisation</label><input type="text" id="ed-ga" value="${esc(g.account || "")}" spellcheck="false">
       ${ghToken(g.token ? "New token (a token is saved; leave empty to keep it)" : "Token (none saved)")}
       ${g.token ? `<label class="check"><input type="checkbox" id="ed-gx"> Forget the saved token</label>` : ""}
+      ${repoPick({ m: x.machine, i: x.it.name, chosen: g.repos, blocked: g.blocked })}
       <div style="margin-top:10px"><button class="btn o sm" type="button" data-act="edit-item" data-k="github" ${dataAttrs}>Save</button></div></div>`;
   }
   const git = ["forgejo", "gitea"].includes(x.it.plugin);
@@ -724,7 +758,11 @@ document.addEventListener("click", async (e) => {
       const b = { op: "add-item", machine, name: (($("#a-n") || {}).value || "").trim() || freeName(k.id, machine), plugin: ($("#a-p") || {}).value || k.plugin,
         target: typed || (dk && k.git ? "docker:" + dk : ""), docker: dk && !k.git && !typed ? dk : "", every: e === "change" ? "1d" : e, watch: e === "change", repos: ($("#a-r") || {}).value || "" };
       if (k.paths) b.paths = d.split("\n").map(x => x.trim()).filter(Boolean); else if (d.trim() && !k.gh) b.path = d.trim();
-      if (k.gh) { b.github_account = gha; b.github_token = $("#a-gt").value.trim(); }
+      if (k.gh) {
+        const repos = repoSel();
+        if (!$("#gh-all").checked && !(repos && repos.length)) { toast("Tick at least one repository, or back up all of them.", true); return; }
+        b.github_account = gha; b.github_token = $("#a-gt").value.trim(); b.github_repos = repos;
+      }
       const ok = await run(b, "Adding…", () => k.title + " is now protected. Starting its first backup…");
       if (ok !== null) run({ op: "backup", machine: b.machine, item: b.name }, "Making the first backup…", () => k.title + " is backed up.");
       return;
@@ -756,6 +794,9 @@ document.addEventListener("click", async (e) => {
         const tok = $("#a-gt").value.trim(), forget = $("#ed-gx") && $("#ed-gx").checked;
         const gb = { op: "edit-item", machine: m, item: i, github_account: $("#ed-ga").value.trim().replace(/^@/, "") };
         if (tok) gb.github_token = tok; else if (forget) gb.github_token = "";
+        const repos = repoSel();
+        if (!$("#gh-all").checked && repos && !repos.length) { toast("Tick at least one repository, or back up all of them.", true); return; }
+        if (repos) gb.github_repos = repos;
         await run(gb, "Saving…"); return;
       }
       const b = t.dataset.k === "files"
@@ -796,10 +837,14 @@ document.addEventListener("click", async (e) => {
     case "repair": pairDlg(); return;
     case "pair-words": { const w = $("#p-w").value.trim().toLowerCase().split(/\s+/).filter(Boolean); if (w.length !== 24) { toast("That's " + w.length + " of 24 words.", true); return; } await run({ op: "pair-words", arg: w.join(" ") }, "Looking for your server…", () => "Connected."); return; }
     case "replace": if (!armed(t, "Click again to take its place")) return; await run({ op: "replace", machine: m, arg: t.dataset.id }, "Taking over…", (x) => x); return;
+    case "not-replacing": await run({ op: "not-replacing", arg: t.dataset.id }, "Saving…", (x) => x); return;
+    case "ask-replacing": await run({ op: "ask-replacing" }, "Saving…", (x) => x); return;
+    case "add-extra": { const c = await run({ op: "extra-code", machine: nodeName() }, "Making a command…", () => ""); if (c) codeDlg("Add an extra server", c, "Run this on the other computer. It should be one that stays on, and one you control: it gets your key. It works once, within a day."); return; }
+    case "extra-remove": if (!armed(t, "Click again: it keeps what it copied")) return; await run({ op: "extra-remove", machine: nodeName(), arg: t.dataset.id }, "Removing…", (x) => x); return;
     case "use-here": if (!armed(t, "Click again: the old backup is replaced")) return; await run({ op: "use-here", machine: m, item: i }, "Saving…", (x) => x); return;
     case "forget": if (!armed(t, "Click again to remove")) return; await run({ op: "forget", machine: m, arg: t.dataset.id }, "Removing…", (x) => x); return;
     case "add-device": { const c = await run({ op: "add-device", machine: nodeName() }, "Making a code…", () => ""); if (c) codeDlg("Add a device", c, "Install Buddybackup on the other device, choose “I already use Buddybackup” and paste this. It works once, within a day. Whoever has it can manage your backups."); return; }
-    case "check-now": await run({ op: "check-now", machine: nodeName() }, "Checking every copy…", (x) => x); return;
+    case "check-now": { const r = await run({ op: "check-now", machine: nodeName() }, "Checking every copy…", () => ""); if (r) toast(r, false, true); return; }
     case "keepass-all": { const r = await run({ op: "protect-keepass", machine: wizMachine || undefined }, "Protecting every KeePass database…", (x) => { const v = JSON.parse(x); return (v.added.length ? v.added.length + " KeePass folder" + (v.added.length === 1 ? " is" : "s are") + " protected now." : v.already ? "All of them were protected already." : "No KeePass databases found.") + (v.partial ? " There may be more: not every folder could be searched in time." : "") + v.failed.map(f => "\n" + f.machine + ": " + plain(f.why)).join(""); }); return; }
     case "pair": { const c = ($("#p-c") || {}).value || ""; if (!c.trim()) { toast("Paste the code your server printed.", true); return; } await run({ op: "pair", ticket: c.trim() }, "Connecting to your server…", () => "Connected."); return; }
     case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved", machine: ob().server }, "…", () => ""); return;

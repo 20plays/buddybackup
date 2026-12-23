@@ -1,5 +1,6 @@
 //! buddybackup core: plugin manifests, snapshots, encryption, store, restore.
 
+pub mod changes;
 pub mod crypto;
 pub mod exec;
 pub mod files;
