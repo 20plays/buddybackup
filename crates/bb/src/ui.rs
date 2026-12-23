@@ -471,6 +471,7 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
         .pointer_mut("/fleet/replaceable")
         .map_or(0, |l| offer_replaceable(home, &machines, l));
     let safety = crate::safety::judge(&machines, server.as_deref(), now);
+    let standby = standby(home, &machines, server.as_deref());
     Ok(json!({
         "controller": {"version": crate::version::current(), "latest": update::latest_known(), "target": crate::version::target()},
         "machines": machines,
@@ -481,6 +482,7 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
         "server": server,
         "fleet": fleet["fleet"],
         "not_replacing": not_replacing,
+        "standby": standby,
         "fleet_error": fleet["error"],
         "safety": safety,
         "now": now,
@@ -489,6 +491,31 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
         "app_note": std::fs::read_to_string(home.0.join(crate::service::APP_NOTE)).ok(),
         "has_agent": home.config().ok().and_then(|c| c.agent).is_some(),
     }))
+}
+
+const EXTRAS: &str = "known-extras.json";
+
+/// The extra servers that could take over, when the main one can't be reached (it can't say
+/// then, so they are remembered here from when it could).
+fn standby(home: &Home, machines: &[Value], server: Option<&str>) -> Value {
+    let Some(m) = machines.iter().find(|m| m["name"].as_str() == server) else {
+        return Value::Null;
+    };
+    let p = home.0.join(EXTRAS);
+    if let Some(x) = m["node"]["extras"].as_array() {
+        let text = Value::from(x.clone()).to_string();
+        if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
+            let _ = crate::home::write_private(&p, &text);
+        }
+        return Value::Null;
+    }
+    if m["error"].is_null() && m["server_error"].is_null() {
+        return Value::Null;
+    }
+    std::fs::read(&p)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// Earlier computers the owner said this one doesn't replace.
@@ -1232,6 +1259,17 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
             install_url(),
             ok_note(ask_newer(home, &need_m()?, OwnerReq::ExtraCode).await?)?
         ),
+        "extra-keep" => ok_note(ask_newer(home, &need_m()?, OwnerReq::ExtraKeep).await?)?,
+        "extra-take-over" => {
+            let id = a.arg.clone().context("which extra server?")?;
+            let known = std::fs::read(home.0.join(EXTRAS)).context("no extra server is known")?;
+            let known: Vec<crate::extra::Peer> = serde_json::from_slice(&known)?;
+            let x = known
+                .iter()
+                .find(|x| x.id == id)
+                .context("that extra server isn't known")?;
+            net::take_over_now(home, x).await?
+        }
         "extra-remove" => {
             let id = a.arg.clone().context("which server?")?;
             ok_note(ask_newer(home, &need_m()?, OwnerReq::ExtraRemove { id }).await?)?

@@ -31,12 +31,14 @@ The computer running the app can be backed up straight away. For anything else, 
 
 If you have more than one computer that stays on, the others can each keep a full copy of your server: **Computers → Add an extra server**, and run the command there.
 
-- It copies your backups, your records and your key every few minutes. Use only a computer you control.
+- It copies your backups, your records and your key every minute. Use only a computer you control.
 - Your friends change nothing, and it isn't counted as one of their copies.
-- If your server is gone for two days, an extra takes its place by itself, under the same ID, so your computers and friends find it as before. You get an alert if you've set one up.
-- If the old server comes back, it becomes an extra. If it also backed up things of its own, those stop, and the alert names them.
-- If an extra has already taken over, don't also set up a new server from your 24 words: you'd have two.
-- A backup made in the last few minutes before your server died is fetched back from a friend, or sent again by the computer that made it.
+- If your server is gone for about five minutes, an extra stands in for it under the same ID, so your computers and friends find it as before. You get an alert if you've set one up.
+- Know it's dead? Press **Take over now** on the Computers page, or run `bb extra --take-over` on the extra.
+- When your server comes back, it gets whatever happened meanwhile, including things you removed, and takes its job back. If you changed the very same thing on both, the stand-in's version wins.
+- Server never coming back, or moving to new hardware? **Keep this one** on the Computers page (or `bb extra --keep`). The old one then becomes an extra and stops backing up apps of its own.
+- If you set up a new server from your 24 words, add your extra servers to it again.
+- A backup made just before your server died is fetched back from a friend, or sent again by the computer that made it.
 
 ## What you can protect
 
@@ -49,6 +51,8 @@ If you have more than one computer that stays on, the others can each keep a ful
 | 1Password | Exports you save into a folder. |
 
 ### GitHub
+
+Restoring gives you an ordinary folder of files for each repository (`mirrors/<owner>/<name>`), and beside it `<name>.git` with every branch and all history. To put one back on GitHub, create an empty repository there and run `git push --mirror <its address>` inside the `.git` folder.
 
 Every repository is backed up by default, including ones you make later. To pick some, turn off **Back up every repository**, choose **Show them** and tick the ones you want. Repositories you untick are no longer backed up, and their local copy is deleted (unless GitHub has blocked them, so it can't be copied again).
 

@@ -194,6 +194,9 @@ pub fn restore(
                 make_private_dir(&dest)?;
             }
             move_children(staging.path(), &dest)?;
+            if manifest.plugin.name == "github" {
+                check_out(&dest.join("mirrors"), &mut report);
+            }
         }
         Mode::InPlace => place_in_place(
             manifest,
@@ -210,6 +213,63 @@ pub fn restore(
         }
     }
     Ok(report)
+}
+
+/// A restored GitHub backup holds git's own storage (`mirrors/<owner>/<name>.git`). Put an
+/// ordinary folder of the files, `mirrors/<owner>/<name>`, next to each.
+fn check_out(mirrors: &Path, report: &mut RestoreReport) {
+    let repos = fs::read_dir(mirrors)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|owner| fs::read_dir(owner.path()).into_iter().flatten().flatten())
+        .map(|e| e.path());
+    let mut failed = vec![];
+    for repo in repos {
+        let (Some(owner), Some(name)) = (
+            repo.parent().and_then(Path::file_name),
+            repo.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".git")),
+        ) else {
+            continue;
+        };
+        let folder = repo.with_file_name(name);
+        let url = format!("https://github.com/{}/{name}.git", owner.to_string_lossy());
+        let git = |args: &[&std::ffi::OsStr]| {
+            Command::new("git")
+                .args(args)
+                // Large files aren't in the backup: don't try to download them.
+                .env("GIT_LFS_SKIP_SMUDGE", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let done = git(&[
+            "clone".as_ref(),
+            "-q".as_ref(),
+            // Its own copy of everything, so the two can be moved or deleted separately.
+            "--no-hardlinks".as_ref(),
+            repo.as_os_str(),
+            folder.as_os_str(),
+        ]) && git(&[
+            "-C".as_ref(),
+            folder.as_os_str(),
+            "remote".as_ref(),
+            "set-url".as_ref(),
+            "origin".as_ref(),
+            url.as_ref(),
+        ]);
+        if !done {
+            failed.push(name.to_string());
+        }
+    }
+    if !failed.is_empty() {
+        report.warnings.push(format!(
+            "couldn't make a folder of files for {} (is git installed here?); the .git folders have everything",
+            failed.join(", ")
+        ));
+    }
 }
 
 /// Create a folder for restored (decrypted) data that only its owner can open. An existing
@@ -300,6 +360,7 @@ fn unpack_stream<R: Read>(r: R, staging: &Path) -> Result<SnapshotMeta> {
     ar.set_preserve_permissions(true);
     ar.set_preserve_mtime(true);
     let mut meta: Option<SnapshotMeta> = None;
+    let mut repos = vec![];
     for ent in ar.entries()? {
         let mut ent = ent.context("reading snapshot (corrupt or truncated?)")?;
         let path = ent.path()?.to_string_lossy().into_owned();
@@ -309,6 +370,17 @@ fn unpack_stream<R: Read>(r: R, staging: &Path) -> Result<SnapshotMeta> {
             meta = Some(serde_json::from_slice(&buf)?);
         } else if !ent.unpack_in(staging)? {
             bail!("snapshot contains an unsafe path `{path}`");
+        } else if let Some(repo) = path.strip_suffix(".git/HEAD") {
+            repos.push(staging.join(format!("{repo}.git")));
+        }
+    }
+    // Backups hold files, not empty folders, and git won't open a repository without these:
+    // once its branch names are packed into one file, `refs` has nothing in it.
+    for repo in repos {
+        if repo.join("config").is_file() {
+            for d in ["refs/heads", "refs/tags", "objects"] {
+                fs::create_dir_all(repo.join(d))?;
+            }
         }
     }
     meta.ok_or_else(|| anyhow!("snapshot has no {META_NAME}; it is incomplete"))

@@ -66,6 +66,9 @@ pub fn draw(app: &Rc<App>, d: &Value) -> Vec<Widget> {
         g.add(&computer(app, m, &srv));
     }
     out.push(g.upcast());
+    if let Some(g) = standby(app, d) {
+        out.push(g.upcast());
+    }
     if let Some(g) = extras(app) {
         out.push(g.upcast());
     }
@@ -268,6 +271,31 @@ fn computer(app: &Rc<App>, m: &Value, srv: &str) -> adw::ExpanderRow {
     r
 }
 
+/// The main server can't be reached: the extras that could take over right now.
+pub fn standby(app: &Rc<App>, d: &Value) -> Option<adw::PreferencesGroup> {
+    let known = list(d, "standby");
+    if known.is_empty() {
+        return None;
+    }
+    let g = group(
+        "Your server can't be reached",
+        "An extra server takes over by itself after about five minutes. If you know the main one is down, don't wait. It takes its place back when it returns.",
+    );
+    for x in known {
+        let r = row(s(x, "name"), "Has a copy of your server");
+        r.add_prefix(&icon("network-server-symbolic", ""));
+        let (id, name) = (s(x, "id").to_string(), s(x, "name").to_string());
+        r.add_suffix(&app.button(
+            &format!("extra-take-over:{name}"),
+            "Take over now",
+            "suggested-action",
+            move |a| a.go("extra-take-over", op("extra-take-over", json!({"arg": id}))),
+        ));
+        g.add(&r);
+    }
+    Some(g)
+}
+
 /// Other computers of yours with a full copy of your server, ready to stand in for it.
 fn extras(app: &Rc<App>) -> Option<adw::PreferencesGroup> {
     let srv = app.server();
@@ -277,8 +305,26 @@ fn extras(app: &Rc<App>) -> Option<adw::PreferencesGroup> {
     }
     let g = group(
         "Extra servers",
-        "Another computer of yours that stays on keeps a full copy of your server. If your server is gone for two days, it takes over by itself.",
+        "Another computer of yours that stays on keeps a full copy of your server. If your server goes away, it stands in until the server is back.",
     );
+    if node["standing_in"].as_bool() == Some(true) {
+        let r = row(
+            "An extra server is standing in",
+            "Your main server takes its place back when it returns. If it never will, keep this one.",
+        );
+        let srv = srv.clone();
+        r.add_suffix(&app.button("extra-keep", "Keep this one", "", move |a| {
+            let v = op("extra-keep", json!({"machine": srv}));
+            a.confirm(
+                "Make the stand-in your server for good?",
+                "If the old server comes back it becomes an extra copy, and no longer backs up apps of its own.",
+                "Keep this one",
+                true,
+                move |a| a.go("extra-keep", v),
+            )
+        }));
+        g.add(&r);
+    }
     g.set_header_suffix(Some(&app.button(
         "add-extra",
         "Add an extra server",

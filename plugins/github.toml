@@ -18,4 +18,4 @@ include = ["mirrors/**", "repos.json"]
 
 [restore]
 extract_only = true
-note = "Restored into the folder you chose. Each repository is under mirrors/<owner>/<name>.git: `git clone` that folder to get a working copy, or `git push --mirror` it to put it back on GitHub."
+note = "Restored into the folder you chose. Your files are in mirrors/<owner>/<name>. Next to each, <name>.git holds every branch and all history: `git push --mirror` from it to put the repository back on GitHub."

@@ -21,6 +21,9 @@ pub fn draw(app: &Rc<App>, d: &Value) -> Vec<Widget> {
         out.push(g.upcast());
     }
     // Right after a reset this is what the owner came for.
+    if let Some(g) = super::devices::standby(app, d) {
+        out.push(g.upcast());
+    }
     if let Some(g) = take_over(app, d) {
         out.push(g.upcast());
     }

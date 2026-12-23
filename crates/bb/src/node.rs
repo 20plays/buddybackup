@@ -247,6 +247,8 @@ pub enum OwnerReq {
     Epoch,
     /// A one-use code for adding an extra server.
     ExtraCode,
+    /// The server that took over stays the main one.
+    ExtraKeep,
     /// Stop copying to an extra server.
     ExtraRemove {
         id: String,
@@ -292,6 +294,9 @@ pub struct NodeStatus {
     /// The owner's extra servers, each with a full copy of this one.
     #[serde(default)]
     pub extras: Vec<ExtraInfo>,
+    /// This server is only serving until the main one is back.
+    #[serde(default)]
+    pub standing_in: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +306,8 @@ pub struct ExtraInfo {
     /// Seconds since it last copied from this server (None: not yet).
     #[serde(default)]
     pub copied_secs: Option<u64>,
+    #[serde(default)]
+    pub addr: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1226,6 +1233,7 @@ impl Node {
             group: group_view(&self.home),
             checked_at: asked_at,
             extras: vec![],
+            standing_in: false,
         };
         *self.last.lock().unwrap() = Some((home::now(), status.clone()));
         Ok(status)
@@ -1293,8 +1301,13 @@ impl Node {
     fn add_extras(&self, s: &mut NodeStatus) {
         let st = crate::extra::load(&self.home);
         let now = home::now();
+        s.standing_in = st.standing_in();
         if st.took_over_at.is_some_and(|t| now < t + 14 * 86400) {
-            s.warnings.push("An extra server took over from your old one, which stayed away. If the old one comes back it becomes the extra".into());
+            s.warnings.push(if st.for_good {
+                "An extra server took over from your old one. If the old one comes back it becomes the extra".into()
+            } else {
+                "An extra server is standing in for your main one, which is away. The main one takes over again when it's back".into()
+            });
         }
         // The peers of a server that took over are the old main and its fellows: not heard
         // from until they are back as extras.
@@ -1317,6 +1330,7 @@ impl Node {
                 id: p.id,
                 name: p.name,
                 copied_secs,
+                addr: p.addr,
             });
         }
     }
@@ -1889,6 +1903,7 @@ pub async fn owner_local(
             | OwnerReq::InviteState { .. }
             | OwnerReq::PairCode
             | OwnerReq::ExtraCode
+            | OwnerReq::ExtraKeep
             | OwnerReq::ExtraRemove { .. }
             | OwnerReq::RenameMachine { .. }
             | OwnerReq::Forget { .. }
@@ -1986,6 +2001,7 @@ async fn owner_local_inner(
         OwnerReq::Status => OwnerResp::Status(node.status().await?),
         OwnerReq::Epoch => OwnerResp::Ok { note: crate::extra::load(&node.home).epoch.to_string() },
         OwnerReq::ExtraCode => OwnerResp::Ok { note: crate::extra::make_code(&node.home)? },
+        OwnerReq::ExtraKeep => OwnerResp::Ok { note: crate::extra::keep(&node.home)? },
         OwnerReq::ExtraRemove { id } => OwnerResp::Ok { note: crate::extra::remove(&node.home, &id)? },
         OwnerReq::Invite => OwnerResp::Ok { note: make_invite(&node.home)? },
         OwnerReq::Phrase => OwnerResp::Ok { note: std::fs::read_to_string(node.home.0.join("recovery-phrase.txt")).map(|t| t.trim().to_string()).unwrap_or_default() },

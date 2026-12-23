@@ -5,6 +5,7 @@ mod fleet;
 mod github;
 mod group;
 mod home;
+mod merge;
 mod net;
 mod node;
 mod release;
@@ -152,11 +153,20 @@ enum Cmd {
         #[arg(long)]
         addr: Option<String>,
     },
-    /// Make this computer an extra server: a full copy of your main one, which takes over if it
-    /// stays away. Copy the command from the app (Computers > Add an extra server).
+    /// Make this computer an extra server: a full copy of your main one, which stands in for it
+    /// while it is away. Copy the command from the app (Computers > Add an extra server).
     Extra {
-        #[arg(long)]
-        code: String,
+        #[arg(long, required_unless_present_any = ["take_over", "keep"])]
+        code: Option<String>,
+        /// On an extra: the main server is dead, take over now.
+        #[arg(long, conflicts_with_all = ["code", "keep"])]
+        take_over: bool,
+        /// With --take-over: stay the main one, even if the old one comes back.
+        #[arg(long, requires = "take_over")]
+        for_good: bool,
+        /// On a server that took over: stay the main one.
+        #[arg(long, conflicts_with = "code")]
+        keep: bool,
         #[arg(long)]
         name: Option<String>,
         /// Where to keep the copy.
@@ -641,13 +651,27 @@ fn main() -> Result<()> {
         Cmd::Connect { key, node, addr } => {
             service::connect(&Home::resolve(cli.home)?, key, node, addr)
         }
-        Cmd::Extra { code, name, store } => {
+        Cmd::Extra {
+            code,
+            take_over,
+            for_good,
+            keep,
+            name,
+            store,
+        } => {
             let home = Home::resolve(cli.home)?;
-            println!(
-                "{}",
-                rt()?.block_on(extra::join(&home, &code, name, store))?
-            );
-            service::keep_running(&home);
+            if take_over {
+                println!("{}", extra::ask_take_over(&home, for_good)?);
+            } else if keep {
+                println!("{}", extra::keep(&home)?);
+            } else {
+                let code = code.context("which code?")?;
+                println!(
+                    "{}",
+                    rt()?.block_on(extra::join(&home, &code, name, store))?
+                );
+                service::keep_running(&home);
+            }
             Ok(())
         }
         Cmd::Setup => service::setup(&Home::resolve(cli.home)?),

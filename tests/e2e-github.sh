@@ -107,9 +107,15 @@ post "{\"op\":\"edit-item\",\"machine\":\"this computer\",\"item\":\"github\",\"
 post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Nothing changed\|Backed up" && pass "a good token works again, and nothing new means nothing sent" || fail "backup after fix"
 
 echo "== restore: clonable repositories, no token"
+# git often keeps every branch name in one file, leaving `refs` empty.
+M="$(dirname "$(find "$H" -path '*mirrors/me/private-notes.git/HEAD')")"
+git --git-dir="$M" pack-refs --all; echo extra > "$(dirname "$(dirname "$(dirname "$M")")")/mirrors/me/marker"
+post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Backed up" || fail "backup of packed repository"
+[ -z "$(find "$M/refs" -type f)" ] || fail "test setup: refs not packed"
 R="$(post "{\"op\":\"restore\",\"machine\":\"this computer\",\"item\":\"github\",\"node\":\"srv\",\"to\":\"$T/out\"}")"
 echo "$R" | grep -qi "saved .* files into" || { echo "$R"; fail "restore"; }
 git clone -q "$T/out/mirrors/me/private-notes.git" "$T/clone" && grep -q "private-notes v1" "$T/clone/README" && pass "a restored repository clones with its files" || fail "clone restored"
+[ "$(cat "$T/out/mirrors/me/private-notes/README")" = "private-notes v1" ] && git -C "$T/out/mirrors/me/private-notes" remote get-url origin | grep -q "github.com/me/private-notes.git" && pass "and there is an ordinary folder of its files" || fail "no folder of files"
 [ "$(git --git-dir="$T/out/mirrors/me/public-app.git" rev-parse main)" = "$(git -C "$T/work-public-app" rev-parse main)" ] && pass "and has the newest commit" || fail "restored is old"
 grep -rq "$TOKEN" "$T/out" && fail "the token is in the backup"
 [ ! -e "$T/out/token" ] && pass "the token is not in the backup" || fail "token file restored"

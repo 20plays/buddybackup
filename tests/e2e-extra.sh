@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # An extra server: it copies everything from the main one, survives the main losing its disk,
-# takes over (same ID) when the main stays away, brings back from a friend what it hadn't
-# copied yet, and the old main steps down when it returns.
+# stands in (same ID) when the main stays away or the owner says it's dead, brings back from a
+# friend what it hadn't copied yet, and hands back when the main returns, unless kept for good.
 set -euo pipefail
 # Like grep, but -q reads all of its input: leaving early would break the pipe of the command
 # before it, which then fails (seen on slow machines).
@@ -103,7 +103,7 @@ until_ok 60 '[ "$(FSHA)" = "$LATE" ]' || fail "the friend never got the late cop
 stop_main
 kill -CONT $XS
 [ "$(sha $X/store)" != "$LATE" ] || fail "the extra had the late copy already; the test proves nothing"
-until_ok 200 "grep -q 'running roles: node' '$T/x.log'" && pass "the extra takes over" || fail "no takeover"
+until_ok 300 "grep -q 'running roles: node' '$T/x.log'" && pass "the extra takes over" || fail "no takeover"
 [ "$(cat "$X/secret.key")" = "$(cat "$SH/secret.key")" ] && pass "under the same ID" || fail "other ID"
 until_ok 60 '[ "$(sha $X/store)" = "$LATE" ]' && pass "and gets the late copy back from the friend" || fail "late copy lost"
 echo "written after the takeover" > "$HOME/notes/after.txt"; sleep 3
@@ -112,12 +112,65 @@ op "\"op\":\"restore\",\"item\":\"notes\",\"node\":\"srv\",\"to\":\"$T/out\"" | 
 [ -f "$T/out$HOME/notes/late.txt" ] && [ -f "$T/out$HOME/notes/after.txt" ] && pass "and everything restores" || fail "files missing"
 until_ok 80 '[ "$(FSHA)" = "$(sha $X/store)" ]' && pass "the friend accepts the new server's copies" || fail "friend"
 
+is_node() { tr -d '\n ' < "$1/config.toml" | command grep -q 'roles=\["node"\]'; }
+is_extra() { tr -d '\n ' < "$1/config.toml" | command grep -q 'roles=\["extra"\]'; }
+
 echo "== the old main comes back"
+# Something removed while the stand-in served must stay removed.
+R="$(op '"op":"unpin","item":"notes","node":"srv"')"; echo "$R" | grep -qi "unpinned\|removed\|\"ok\":true" || { echo "$R"; fail "unpin on the stand-in"; }
+echo "written while it was away" > "$HOME/notes/away.txt"; sleep 3
+until_ok 20 "op '\"op\":\"backup\",\"item\":\"notes\"' | grep -q 'Backed up'" || fail "backup to the stand-in"
 NOW="$(sha $X/store)"
 : > "$T/s.log"; start_main
-until_ok 80 "grep -q '\"extra\"' '$SH/config.toml'" && pass "it steps down and becomes the extra" || { cat "$SH/config.toml"; fail "did not step down"; }
-[ ! -e "$SH/secret.key" ] && pass "it no longer holds the shared ID" || fail "shared key still there"
-until_ok 60 '[ "$(sha $SH/store)" = "$NOW" ]' && [ "$(sha $X/store)" = "$NOW" ] && pass "it catches up, and overwrites nothing" || fail "overwrite"
+until_ok 200 "is_extra '$X'" && pass "the stand-in steps back" || fail "stand-in still serving"
+is_node "$SH" && pass "the old main is the main again" || fail "main lost its job"
+until_ok 60 '[ "$(sha $SH/store)" = "$NOW" ]' && pass "with what happened while it was away" || fail "missed the newer copy"
+[ ! -e "$SH/store/own/$ITEM/pinned.json" ] && pass "and what was removed stays removed" || fail "removed safety copy came back"
+until_ok 40 "[ ! -e '$X/secret.key' ] && [ ! -e '$X/store/own/$ITEM/pinned.json' ]" && pass "the extra lets go of the shared ID and follows" || fail "extra did not follow"
+XS="$(pgrep -f -- "--home $X run" | head -1)"
+echo "== time the extra was off says nothing about the main"
+kill $XS; while kill -0 $XS 2>/dev/null; do sleep 0.2; done
+stop_main; sleep 25
+BB_BIND=$MAIN BB_SIDE_BIND=$XSIDE BB_SIDE_ADDR=$XSIDE HOME="$T/shome" "$BB" --home "$X" run >> "$T/x.log" 2>&1 &
+XS=$!
+sleep 10
+is_extra "$X" && pass "it waits before stepping in" || fail "took over the moment it started"
+until_ok 300 "is_node '$X'" && pass "and steps in once it has waited itself" || fail "no takeover"
+# (Both use one port on this machine, so the stand-in must have it before the main starts.)
+sleep 30
+start_main; until_ok 200 "is_extra '$X'" || fail "no hand back"
+sleep 8
+
+echo "== the owner knows the main is dead"
+# An automatic takeover is an hour away from here on: only asking can do it.
+XS="$(pgrep -f -- "--home $X run" | head -1)"; kill $XS; while kill -0 $XS 2>/dev/null; do sleep 0.2; done
+BB_TAKEOVER_SECS=3600 BB_BIND=$MAIN BB_SIDE_BIND=$XSIDE BB_SIDE_ADDR=$XSIDE HOME="$T/shome" "$BB" --home "$X" run >> "$T/x.log" 2>&1 &
+sleep 5
+XID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["peers"][0]["id"])' "$SH/extra.json")"
+stop_main
+until_ok 80 "curl -s -H 'x-bb-token: $TOK' http://127.0.0.1:$UI/api/overview | grep -q '\"standby\":\[{'" && pass "the app offers to take over now" || fail "no offer"
+R="$(post "{\"op\":\"extra-take-over\",\"arg\":\"$XID\"}")"
+echo "$R" | grep -q "is taking over" && until_ok 180 "is_node '$X'" && pass "and the extra does, without the wait" || { echo "$R"; fail "take over now"; }
+grep -q '"for_good": false' "$X/extra.json" || fail "should be a stand-in"
+
+echo "== the owner keeps the stand-in for good"
+sleep 30
+HOME="$T/shome" "$BB" --home "$X" extra --keep | grep -q "main server now" || fail "keep"
+: > "$T/s.log"; start_main
+until_ok 200 "is_extra '$SH'" && pass "then the old main becomes the extra" || fail "did not step down"
+[ ! -e "$SH/secret.key" ] && is_node "$X" && pass "and lets go of the shared ID" || fail "both serving"
+until_ok 60 '[ "$(sha $SH/store)" = "$(sha $X/store)" ]' && pass "and follows the new main" || fail "not following"
+echo "== a main rebuilt from the words doesn't know the old extra"
+XPID() { pgrep -f -- "--home $X run" | head -1; }
+start_x() { BB_BIND=$MAIN BB_SIDE_BIND=$XSIDE BB_SIDE_ADDR=$XSIDE HOME="$T/shome" "$BB" --home "$X" run >> "$T/x.log" 2>&1 & }
+stop_x() { local p; p="$(XPID)"; kill "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.2; done; }
+cp "$X/extra.json" "$T/extra.keep"; cp "$X/side.key" "$T/side.keep"
+stop_x; rm "$X/extra.json" "$X/side.key"; start_x
+until_ok 300 "grep -q '\"orphaned\": true' '$SH/extra.json'" && pass "the old extra sees there is a main it can't copy from" || fail "not noticed"
+stop_x; sleep 90
+is_extra "$SH" && pass "and doesn't take over by itself even when that one goes away" || fail "two mains"
+cp "$T/extra.keep" "$X/extra.json"; cp "$T/side.keep" "$X/side.key"; start_x
+until_ok 200 "grep -q '\"orphaned\": false' '$SH/extra.json'" || fail "not cleared"
 echo "== a removed extra stays out of the way"
 XID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["peers"][0]["id"])' "$X/extra.json")"
 HOME="$T/shome" "$BB" --home "$X" node extra-remove "$XID" >/dev/null || fail "remove"

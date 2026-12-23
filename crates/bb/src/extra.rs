@@ -1,5 +1,5 @@
 //! Extra servers: more always-on computers of the same owner that hold a full copy of the main
-//! server, and take its place if it stays away.
+//! server, and stand in for it while it is away.
 //!
 //! Each server has a permanent "side" key of its own, used only for this. An extra pulls from
 //! the main: the owner's encrypted copies, the records about computers and friends, and the
@@ -8,8 +8,10 @@
 //!
 //! - Nothing is removed from an extra just because the main no longer has it: only what the
 //!   main's records say was deleted. A main that lost its disk is refilled, not copied.
-//! - Every takeover raises `epoch`. A server that finds a peer serving with a higher one (the
-//!   old main coming back) stops serving under the shared ID and becomes an extra.
+//! - Every takeover raises `epoch`. The one that took over is only a stand-in: when the main
+//!   comes back it takes over what happened meanwhile (`rejoin`), raises the epoch again, and
+//!   the stand-in goes back to being an extra. Unless the owner kept the stand-in for good: then
+//!   the old main is the one that becomes an extra.
 
 use crate::home::{self, Home, NodeCfg};
 use crate::node::{exchange, read_msg, recv_file, send_file, write_msg, ANSWER_WITHIN};
@@ -25,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const ALPN: &[u8] = b"buddybackup/extra/0";
 const PREFIX: &str = "bbext1-";
@@ -52,13 +54,14 @@ fn secs(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// How long the main must be silent before an extra takes over.
+/// How long an extra must keep finding the main silent, while running itself, to stand in.
+/// Long enough for a reboot or an update.
 fn takeover_after() -> u64 {
-    secs("BB_TAKEOVER_SECS", 48 * 3600)
+    secs("BB_TAKEOVER_SECS", 5 * 60)
 }
 
 fn every() -> Duration {
-    Duration::from_secs(secs("BB_EXTRA_EVERY", 300))
+    Duration::from_secs(secs("BB_EXTRA_EVERY", 60))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,10 +92,19 @@ pub struct State {
     /// When this extra took over, if it did.
     #[serde(default)]
     pub took_over_at: Option<u64>,
+    /// On a server that took over: the owner said it stays the main.
     #[serde(default)]
-    main_answered: u64,
+    pub for_good: bool,
+    /// On a stand-in: the main took over again at this epoch.
     #[serde(default)]
-    alerted: bool,
+    handed_back: Option<u64>,
+    /// The owner asked this extra to take over now (and whether for good).
+    #[serde(default)]
+    take_now: Option<bool>,
+    /// Something answers as the main that this extra can't copy from: a main rebuilt from the
+    /// words. It never takes over by itself then.
+    #[serde(default)]
+    orphaned: bool,
     /// Where an extra keeps its copy, and the main's settings it would serve with.
     #[serde(default)]
     store: Option<PathBuf>,
@@ -104,6 +116,13 @@ pub struct State {
     /// On an extra: the main removed it. It stops copying and never takes over.
     #[serde(default)]
     pub dropped: bool,
+}
+
+impl State {
+    /// Serving only until the main is back.
+    pub fn standing_in(&self) -> bool {
+        self.took_over_at.is_some() && !self.for_good
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +234,14 @@ enum Req {
     },
     /// Who serves, as far as you know?
     Epoch,
+    /// From the main, back again, to its stand-in: everything is taken over, step back.
+    HandBack {
+        epoch: u64,
+    },
+    /// From one of the owner's devices: take over now.
+    TakeOver {
+        for_good: bool,
+    },
     Manifest,
     /// A copy finished; `problem` says what it couldn't bring over.
     Copied {
@@ -246,6 +273,8 @@ enum Resp {
     Epoch {
         serving: bool,
         epoch: u64,
+        #[serde(default)]
+        standin: bool,
     },
     Manifest(Box<Manifest>),
     Blob {
@@ -271,7 +300,23 @@ struct Manifest {
     /// Safety copies removed on purpose (key -> when).
     #[serde(default)]
     unpinned: HashMap<String, u64>,
+    /// From a stand-in: how things were when it took over.
+    #[serde(default)]
+    base: Option<Box<Base>>,
 }
+
+/// The last state both servers agreed on.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Base {
+    home: BTreeMap<String, String>,
+    own: BTreeMap<String, String>,
+    items: Vec<(String, ItemState)>,
+    tombstones: Option<String>,
+    unpinned: Option<String>,
+    settings: Option<Settings>,
+}
+
+const BASE: &str = "takeover-base.json";
 
 fn addr_of(p: &Peer) -> Result<EndpointAddr> {
     let id: EndpointId = p.id.parse().context("bad server id")?;
@@ -374,8 +419,11 @@ fn manifest(home: &Home) -> Result<Manifest> {
         own: read_texts(&node.store.join("own"), OWN_FILES),
         items: items_of(&LocalStore::open(node.store.join("own"))?),
         tombstones: read_json(&node.store.join("tombstones.json")),
-        extras: st.peers,
+        extras: st.peers.clone(),
         unpinned: read_json(&node.store.join("unpinned.json")),
+        base: st
+            .standing_in()
+            .then(|| Box::new(read_json::<Base>(&home.0.join(BASE)))),
     })
 }
 
@@ -453,6 +501,19 @@ impl Handler {
             });
         }
         let st = load(home);
+        if let Req::TakeOver { for_good } = req {
+            ensure!(
+                home.controllers().iter().any(|c| c.id == peer),
+                "only the owner's own devices can ask that"
+            );
+            ensure!(!serving, "that server is the main one already");
+            ensure!(st.server.is_some(), "it hasn't copied anything yet");
+            edit(home, |s| {
+                s.take_now = Some(for_good);
+                Ok(())
+            })?;
+            return Ok(Resp::Ok);
+        }
         if st.removed.iter().any(|r| r == peer) {
             return Ok(Resp::Removed);
         }
@@ -464,6 +525,7 @@ impl Handler {
             return Ok(Resp::Epoch {
                 serving,
                 epoch: st.epoch,
+                standin: st.standing_in(),
             });
         }
         ensure!(serving, "that server isn't the main one");
@@ -527,7 +589,18 @@ impl Handler {
                 }
                 Resp::Ok
             }
-            Req::Join { .. } | Req::Epoch => unreachable!("answered above"),
+            Req::HandBack { epoch } => {
+                ensure!(
+                    st.standing_in() && st.peers.first().is_some_and(|p| p.id == peer),
+                    "this server isn't standing in for you"
+                );
+                edit(home, |s| {
+                    s.handed_back = Some(epoch);
+                    Ok(())
+                })?;
+                Resp::Ok
+            }
+            Req::Join { .. } | Req::Epoch | Req::TakeOver { .. } => unreachable!("answered above"),
         })
     }
 }
@@ -695,6 +768,10 @@ async fn pull(home: &Home, ep: &Endpoint, main: &Peer) -> Result<Vec<String>> {
         &dir.join("tombstones.json"),
         &serde_json::to_string(&m.tombstones)?,
     )?;
+    home::write_private(
+        &dir.join("unpinned.json"),
+        &serde_json::to_string(&m.unpinned)?,
+    )?;
     let me = side_key(home)?.public().to_string();
     home.edit_config(|c| {
         c.alert_url = m.settings.alert_url.clone();
@@ -711,19 +788,244 @@ async fn pull(home: &Home, ep: &Endpoint, main: &Peer) -> Result<Vec<String>> {
     Ok(problems)
 }
 
-/// A peer that is serving in our place (a higher epoch).
-async fn serving_instead(home: &Home, ep: &Endpoint) -> Option<(Peer, u64)> {
+/// A peer that is serving in our place (a higher epoch), and whether only as a stand-in.
+async fn serving_instead(home: &Home, ep: &Endpoint) -> Option<(Peer, u64, bool)> {
     let st = load(home);
     let me = side_key(home).ok()?.public().to_string();
     for p in st.peers {
-        if let Ok(Resp::Epoch { serving, epoch }) = call(ep, &p, &Req::Epoch, None, None).await {
+        if let Ok(Resp::Epoch {
+            serving,
+            epoch,
+            standin,
+        }) = call(ep, &p, &Req::Epoch, None, None).await
+        {
             // Two that took over at once: the lower ID keeps serving.
             if serving && (epoch > st.epoch || (epoch == st.epoch && epoch > 0 && p.id < me)) {
-                return Some((p, epoch));
+                return Some((p, epoch, standin));
             }
         }
     }
     None
+}
+
+/// The main is back and a stand-in has been serving: take over what happened there, then raise
+/// the epoch so it steps back. Nothing changed here is lost: see `merge`.
+async fn rejoin(home: &Home, ep: &Endpoint, standin: &Peer) -> Result<()> {
+    let Resp::Manifest(m) = call(ep, standin, &Req::Manifest, None, None).await? else {
+        bail!("unexpected answer");
+    };
+    let base = m.base.clone().map(|b| *b).unwrap_or_default();
+    let node = home.node_cfg()?;
+    let own = LocalStore::open(node.store.join("own"))?;
+    let gone: HashMap<String, u64> = read_json(&node.store.join("tombstones.json"));
+    for (key, there) in &m.items {
+        if !store::is_key(key) {
+            continue;
+        }
+        let item = format!("key:{key}");
+        for slot in ["current", "pinned"] {
+            let Some(want) = slot_meta(there, slot) else {
+                continue;
+            };
+            // Deleted here since that copy was made.
+            if gone.get(key).is_some_and(|t| *t >= want.created_unix) {
+                continue;
+            }
+            let here = own.state(&item);
+            if slot_meta(&here, slot)
+                .is_some_and(|h| h.sha256 == want.sha256 || h.created_unix >= want.created_unix)
+            {
+                continue;
+            }
+            // One bad copy doesn't hold up the rest; the stand-in sends it again as an extra.
+            if let Err(e) = fetch(ep, standin, &own, key, slot, want.created_unix).await {
+                eprintln!("couldn't get a copy back from {}: {e:#}", standin.name);
+            }
+        }
+        let before = base.items.iter().find(|(k, _)| k == key);
+        let was_pending = before.is_some_and(|(_, s)| s.pending_delete.is_some());
+        if there.pending_delete.is_some() && !was_pending && own.has_current(&item) {
+            own.mark_delete(&item, home::now())?;
+        } else if there.pending_delete.is_none() && was_pending {
+            own.undelete(&item)?;
+        }
+        let pin = own.state(&item).pinned;
+        if pin.is_some_and(|p| m.unpinned.get(key) >= Some(&p.created_unix)) {
+            own.unpin(&item)?;
+        }
+    }
+    let theirs: std::collections::HashSet<&String> = m.items.iter().map(|(k, _)| k).collect();
+    for (key, here) in items_of(&own) {
+        let made = here.current.as_ref().map_or(0, |c| c.created_unix);
+        if !theirs.contains(&key) && m.tombstones.get(&key).is_some_and(|t| *t >= made) {
+            own.remove(&format!("key:{key}"))?;
+        }
+    }
+
+    let merge_in = |p: PathBuf, was: Option<&String>, new: Option<String>| -> Result<()> {
+        let mine = std::fs::read_to_string(&p).ok();
+        match crate::merge::texts(was.map(String::as_str), mine.as_deref(), new.as_deref()) {
+            Some(t) if Some(&t) != mine.as_ref() => home::write_private(&p, &t),
+            // Never removed outright: an empty record is still a record.
+            _ => Ok(()),
+        }
+    };
+    home.locked(|| {
+        for n in HOME_FILES {
+            if let Some(t) = m.home.get(*n) {
+                merge_in(home.0.join(n), base.home.get(*n), Some(t.clone()))?;
+            }
+        }
+        for n in OWN_FILES {
+            if let Some(t) = m.own.get(*n) {
+                merge_in(
+                    node.store.join("own").join(n),
+                    base.own.get(*n),
+                    Some(t.clone()),
+                )?;
+            }
+        }
+        merge_in(
+            node.store.join("tombstones.json"),
+            base.tombstones.as_ref(),
+            Some(serde_json::to_string(&m.tombstones)?),
+        )?;
+        merge_in(
+            node.store.join("unpinned.json"),
+            base.unpinned.as_ref(),
+            Some(serde_json::to_string(&m.unpinned)?),
+        )?;
+        sort_activity(&home.0.join("activity.json"))
+    })?;
+    // Settings changed on the stand-in.
+    if let Some(was) = &base.settings {
+        let new = &m.settings;
+        home.edit_config(|c| {
+            if let Some(n) = c.node.as_mut() {
+                if new.quota_bytes != was.quota_bytes {
+                    n.quota_bytes = new.quota_bytes;
+                }
+                if new.copies != was.copies {
+                    n.copies = new.copies;
+                }
+                if new.name != was.name {
+                    n.name = new.name.clone();
+                }
+            }
+            if new.alert_url != was.alert_url {
+                c.alert_url = new.alert_url.clone();
+            }
+            Ok(())
+        })?;
+    }
+    let me = side_key(home)?.public().to_string();
+    edit(home, |s| {
+        s.epoch = m.epoch + 1;
+        // Extras added while it stood in.
+        for p in &m.extras {
+            if p.id != me && !s.removed.contains(&p.id) && !s.peers.iter().any(|x| x.id == p.id) {
+                s.peers.push(p.clone());
+            }
+        }
+        Ok(())
+    })?;
+    // Tell it to step back, and give it a moment, so there aren't two at once.
+    let epoch = load(home).epoch;
+    if call(ep, standin, &Req::HandBack { epoch }, None, None)
+        .await
+        .is_ok()
+    {
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if matches!(
+                ask(ep, standin, &Req::Epoch, None, None).await,
+                Ok(Resp::Epoch { serving: false, .. })
+            ) {
+                break;
+            }
+        }
+    }
+    crate::alerts::notify(
+        home,
+        "Buddybackup: your server is back",
+        &format!(
+            "It took over again from {}, with everything that happened there meanwhile.",
+            standin.name
+        ),
+        false,
+    );
+    Ok(())
+}
+
+/// Lines from two servers, newest first again.
+fn sort_activity(p: &Path) -> Result<()> {
+    let Ok(text) = std::fs::read(p) else {
+        return Ok(());
+    };
+    let Ok(mut v) = serde_json::from_slice::<Vec<serde_json::Value>>(&text) else {
+        return Ok(());
+    };
+    v.sort_by_key(|e| std::cmp::Reverse(e["at"].as_u64()));
+    v.truncate(200);
+    home::write_private(p, &serde_json::to_string(&v)?)
+}
+
+/// Another server is serving with a higher epoch: take back from a stand-in, or give way.
+/// Returns whether this one stepped down.
+async fn settle_with(
+    home: &Home,
+    ep: &Endpoint,
+    peer: Peer,
+    epoch: u64,
+    standin: bool,
+) -> Result<bool> {
+    if standin && !load(home).standing_in() {
+        rejoin(home, ep, &peer).await?;
+        return Ok(false);
+    }
+    step_down(home, peer, epoch)?;
+    Ok(true)
+}
+
+/// On the server that took over: it stays the main, and the old one becomes its extra.
+pub fn keep(home: &Home) -> Result<String> {
+    ensure!(
+        load(home).took_over_at.is_some(),
+        "this server didn't take over from another one"
+    );
+    edit(home, |s| {
+        s.for_good = true;
+        Ok(())
+    })?;
+    Ok("This is your main server now. If the old one comes back it becomes an extra copy of this one.".into())
+}
+
+/// From one of the owner's devices, when the main can't be reached: tell an extra to take over.
+pub async fn tell_to_take_over(ep: &Endpoint, extra: &Peer) -> Result<String> {
+    call(ep, extra, &Req::TakeOver { for_good: false }, None, None)
+        .await
+        .with_context(|| {
+            format!(
+                "couldn't ask {}. On that computer you can run `bb extra --take-over`",
+                extra.name
+            )
+        })?;
+    Ok(format!("{} is taking over. Give it a minute.", extra.name))
+}
+
+/// `bb extra --take-over`: picked up by the running service at its next check.
+pub fn ask_take_over(home: &Home, for_good: bool) -> Result<String> {
+    let st = load(home);
+    ensure!(
+        !is_serving(home) && !st.peers.is_empty(),
+        "this computer isn't an extra server"
+    );
+    ensure!(st.server.is_some(), "it hasn't copied anything yet");
+    edit(home, |s| {
+        s.take_now = Some(for_good);
+        Ok(())
+    })?;
+    Ok("Taking over within a minute.".into())
 }
 
 /// Serve as the main from now on, under the main's ID.
@@ -740,11 +1042,21 @@ fn take_over(home: &Home) -> Result<()> {
         .context("no key in the identity file")?;
     let key = bb_core::recovery::node_key_from_identity(line)?;
     home::write_private(&home.0.join("secret.key"), &hex::encode(key))?;
+    let base = Base {
+        home: read_texts(&home.0, HOME_FILES),
+        own: read_texts(&store.join("own"), OWN_FILES),
+        items: items_of(&LocalStore::open(store.join("own"))?),
+        tombstones: std::fs::read_to_string(store.join("tombstones.json")).ok(),
+        unpinned: std::fs::read_to_string(store.join("unpinned.json")).ok(),
+        settings: Some(settings.clone()),
+    };
+    home::write_private(&home.0.join(BASE), &serde_json::to_string(&base)?)?;
     let now = home::now();
     edit(home, |s| {
         s.epoch += 1;
         s.took_over_at = Some(now);
-        s.alerted = false;
+        s.for_good = s.take_now.take() == Some(true);
+        s.orphaned = false;
         Ok(())
     })?;
     home.edit_config(|c| {
@@ -775,8 +1087,10 @@ fn step_down(home: &Home, main: Peer, epoch: u64) -> Result<()> {
         });
         s.epoch = epoch;
         s.took_over_at = None;
-        s.main_answered = home::now();
-        s.alerted = false;
+        s.handed_back = None;
+        s.for_good = false;
+        s.take_now = None;
+        s.orphaned = false;
         s.peers = vec![main.clone()];
         s.removed.clear();
         s.dropped = false;
@@ -803,9 +1117,9 @@ fn step_down(home: &Home, main: Peer, epoch: u64) -> Result<()> {
     };
     crate::alerts::notify(
         home,
-        "Buddybackup: your old server is back",
+        "Buddybackup: now an extra server",
         &format!(
-            "{} stays your server. The old one is now an extra copy of it.{lost}",
+            "{} is your server. This one is an extra copy of it.{lost}",
             main.name
         ),
         !own_items.is_empty(),
@@ -813,22 +1127,19 @@ fn step_down(home: &Home, main: Peer, epoch: u64) -> Result<()> {
     Ok(())
 }
 
-/// Before serving: has another server taken this one's place while it was away? Then step down.
-/// Returns whether it did.
+/// Before serving: has another server been serving while this one was away? Returns whether
+/// this one now is an extra.
 pub async fn check_replaced(home: &Home) -> Result<bool> {
     if load(home).peers.is_empty() {
         return Ok(false);
     }
     let ep = side_endpoint(home, vec![]).await?;
-    let found = serving_instead(home, &ep).await;
-    ep.close().await;
-    match found {
-        Some((p, epoch)) => {
-            step_down(home, p, epoch)?;
-            Ok(true)
-        }
+    let r = match serving_instead(home, &ep).await {
+        Some((p, epoch, standin)) => settle_with(home, &ep, p, epoch, standin).await,
         None => Ok(false),
-    }
+    };
+    ep.close().await;
+    r
 }
 
 /// Start this program afresh, to serve in its new role.
@@ -860,14 +1171,26 @@ pub fn spawn_main(home: Arc<Home>) {
             .accept(ALPN, Handler(home.clone()))
             .spawn();
         loop {
-            tokio::time::sleep(every()).await;
-            if let Some((p, epoch)) = serving_instead(&home, &ep).await {
-                match step_down(&home, p, epoch).and_then(|()| restart()) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        eprintln!("couldn't step down: {e:#}");
-                        std::process::exit(75);
+            // At once if the main says it is back.
+            let until = Instant::now() + every();
+            while Instant::now() < until && load(&home).handed_back.is_none() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let st = load(&home);
+            let found = match (st.handed_back, st.peers.first()) {
+                (Some(epoch), Some(main)) => Some((main.clone(), epoch, false)),
+                _ => serving_instead(&home, &ep).await,
+            };
+            if let Some((p, epoch, standin)) = found {
+                match settle_with(&home, &ep, p, epoch, standin).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        if let Err(e) = restart() {
+                            eprintln!("couldn't step down: {e:#}");
+                            std::process::exit(75);
+                        }
                     }
+                    Err(e) => eprintln!("couldn't sort out who serves (trying again): {e:#}"),
                 }
             }
         }
@@ -905,8 +1228,9 @@ async fn main_id_answers(home: &Home, ep: &Endpoint) -> Result<bool> {
     Ok(matches!(c, Ok(Ok(_))))
 }
 
-/// One round on an extra. Returns true when it has just taken over.
-async fn round(home: &Home, ep: &Endpoint) -> Result<bool> {
+/// One round on an extra. `silent_since` is when this run first found the main silent (time
+/// this computer was off says nothing about the main). Returns true when it has just taken over.
+async fn round(home: &Home, ep: &Endpoint, silent_since: &mut Option<Instant>) -> Result<bool> {
     let st = load(home);
     if st.dropped {
         return Ok(false);
@@ -916,7 +1240,15 @@ async fn round(home: &Home, ep: &Endpoint) -> Result<bool> {
         .first()
         .context("this extra has no main server")?
         .clone();
-    let why = match ask(ep, &main, &Req::Epoch, None, None).await {
+    let answer = ask(ep, &main, &Req::Epoch, None, None).await;
+    if st.take_now.is_some() {
+        // Asked for. One last copy if the main still answers.
+        if answer.is_ok() {
+            let _ = pull(home, ep, &main).await;
+        }
+        return step_up(home, &main.name).map(|()| true);
+    }
+    let why = match answer {
         Ok(Resp::Removed) => {
             edit(home, |s| {
                 s.dropped = true;
@@ -932,12 +1264,15 @@ async fn round(home: &Home, ep: &Endpoint) -> Result<bool> {
         Ok(Resp::Epoch {
             serving: true,
             epoch,
+            ..
         }) if epoch >= st.epoch => {
-            edit(home, |s| {
-                s.main_answered = home::now();
-                s.alerted = false;
-                Ok(())
-            })?;
+            *silent_since = None;
+            if st.orphaned {
+                edit(home, |s| {
+                    s.orphaned = false;
+                    Ok(())
+                })?;
+            }
             let problem = match pull(home, ep, &main).await {
                 Ok(p) if p.is_empty() => None,
                 Ok(p) => Some(p.join("; ")),
@@ -957,56 +1292,60 @@ async fn round(home: &Home, ep: &Endpoint) -> Result<bool> {
     };
     eprintln!("couldn't reach {}: {why:#}", main.name);
     // Another extra may have taken over already: copy from that one.
-    if let Some((p, epoch)) = serving_instead(home, ep).await {
+    if let Some((p, epoch, _)) = serving_instead(home, ep).await {
+        *silent_since = None;
         edit(home, |s| {
             s.epoch = epoch;
-            s.main_answered = home::now();
             s.peers.retain(|x| x.id != p.id);
             s.peers.insert(0, p);
             Ok(())
         })?;
         return Ok(false);
     }
-    let silent = home::now().saturating_sub(st.main_answered);
+    let silent = silent_since.get_or_insert_with(Instant::now).elapsed();
     let after = takeover_after();
     // Several extras take turns, so that only one steps in.
     let me = side_key(home)?.public().to_string();
     let ahead = st.peers.iter().skip(1).filter(|p| p.id < me).count() as u64;
-    let due = st.server.is_some() && silent >= after + ahead * (after / 4);
-    if silent < after / 8 || !online(ep).await {
+    let due = st.server.is_some() && silent.as_secs() >= after + ahead * (after / 4);
+    if !due || !online(ep).await {
         return Ok(false);
     }
-    let answers = due && main_id_answers(home, ep).await?;
-    if !due || answers {
-        if !st.alerted {
-            let what = if answers {
-                format!("{} is running, but this extra server can't copy from it. Add it as an extra again.", main.name)
-            } else {
-                format!(
-                    "{} hasn't answered. If it stays away, this extra server takes over in about {} hours.",
-                    main.name,
-                    after.saturating_sub(silent) / 3600
-                )
-            };
-            crate::alerts::notify(home, "Buddybackup: check your server", &what, true);
+    if main_id_answers(home, ep).await? {
+        if !st.orphaned {
+            crate::alerts::notify(
+                home,
+                "Buddybackup: check your extra server",
+                &format!("{} is running, but this extra server can't copy from it. Add it as an extra again.", main.name),
+                true,
+            );
             edit(home, |s| {
-                s.alerted = true;
+                s.orphaned = true;
                 Ok(())
             })?;
         }
         return Ok(false);
     }
+    if st.orphaned {
+        return Ok(false);
+    }
+    step_up(home, &main.name).map(|()| true)
+}
+
+fn step_up(home: &Home, main: &str) -> Result<()> {
     take_over(home)?;
+    let then = if load(home).for_good {
+        "It stays the main one."
+    } else {
+        "When the old one is back it takes over again by itself."
+    };
     crate::alerts::notify(
         home,
         "Buddybackup: an extra server took over",
-        &format!(
-            "{} stayed away, so this computer is your server now. Nothing else needs changing.",
-            main.name
-        ),
+        &format!("This computer is your server now, in place of {main}. {then}"),
         true,
     );
-    Ok(true)
+    Ok(())
 }
 
 /// `bb run` on an extra server.
@@ -1029,17 +1368,22 @@ pub async fn run(home: Arc<Home>) -> Result<()> {
         }
     };
     let work = async {
+        let mut silent_since = None;
         loop {
             let took = {
                 let _g = busy.lock().await;
-                round(&home, &ep).await
+                round(&home, &ep, &mut silent_since).await
             };
             match took {
                 Ok(true) => break,
                 Ok(false) => {}
                 Err(e) => eprintln!("{e:#}"),
             }
-            tokio::time::sleep(every()).await;
+            // Sooner if the owner asks to take over now.
+            let until = Instant::now() + every();
+            while Instant::now() < until && load(&home).take_now.is_none() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
         }
     };
     let took_over = tokio::select! {
@@ -1111,7 +1455,6 @@ pub async fn join(
     edit(home, |s| {
         s.epoch = epoch;
         s.store = Some(store);
-        s.main_answered = home::now();
         s.dropped = false;
         s.peers = vec![Peer {
             name: main_name.clone(),
@@ -1124,6 +1467,6 @@ pub async fn join(
         Ok(())
     })?;
     Ok(format!(
-        "This computer is now an extra server for {main_name}: it copies everything from it, and takes over if it stays away for two days. It holds your key, so only use a computer you control."
+        "This computer is now an extra server for {main_name}: it copies everything from it, and stands in for it if it goes away. It holds your key, so only use a computer you control."
     ))
 }

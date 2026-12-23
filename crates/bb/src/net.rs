@@ -1780,6 +1780,14 @@ fn hostname_hint() -> String {
 }
 
 /// Send a request to an enrolled *node* (an agent-list entry that points at a node).
+/// Tell an extra server to take over, as one of the owner's devices.
+pub async fn take_over_now(home: &Home, extra: &crate::extra::Peer) -> Result<String> {
+    let ep = ctl_ep(home).await?;
+    let r = crate::extra::tell_to_take_over(&ep, extra).await;
+    ctl_done(ep).await;
+    r
+}
+
 pub async fn ask_node(
     home: &Home,
     name: &str,
