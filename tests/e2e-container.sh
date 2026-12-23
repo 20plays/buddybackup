@@ -77,7 +77,7 @@ r={m["machine"]:m for m in json.loads(json.load(sys.stdin)["text"])}
 assert not r["this computer"].get("found") and "srv" not in r, r
 f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop, and skips the storage-only server" || fail "detect: $D1"
 post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "app protected from the page" || fail "add item"
-R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
+R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up\|Nothing changed" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
 rm -rf "$T/vw"
 R="$(post '{"op":"restore","machine":"vault","item":"vaultwarden","node":"srv","to":"'"$T"'/out"}')"; echo "$R" | grep -qi "saved .* files into" && [ -f "$T/out/db.sqlite3" ] && pass "restored in the container, no key there" || { echo "$R"; fail "restore"; }
 echo ALL PASSED

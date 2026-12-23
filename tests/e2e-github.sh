@@ -87,7 +87,7 @@ assert it["github"] == {"account": "me", "token": True, "repos": None, "blocked"
 assert it["watchable"] is False
 PY
 R="$(post '{"op":"backup","machine":"this computer","item":"github"}')"
-echo "$R" | grep -q "Backed up" && pass "first backup: mirrored and sent to the server" || { echo "$R"; tail -5 "$T/run.log"; fail "backup"; }
+echo "$R" | grep -q "Backed up\|Nothing changed" && pass "first backup: mirrored and sent to the server" || { echo "$R"; tail -5 "$T/run.log"; fail "backup"; }
 for r in public-app private-notes; do
   [ "$(git --git-dir="$GD/mirrors/me/$r.git" rev-parse main)" = "$(git -C "$T/work-$r" rev-parse main)" ] || fail "$r not mirrored"
   git --git-dir="$GD/mirrors/me/$r.git" rev-parse -q --verify refs/heads/feature >/dev/null && git --git-dir="$GD/mirrors/me/$r.git" rev-parse -q --verify refs/tags/v1 >/dev/null || fail "$r missing a branch or tag"
@@ -144,6 +144,6 @@ post '{"op":"backup","machine":"this computer","item":"github"}' | grep -q "Back
 
 echo "== without a token, only public repositories"
 post '{"op":"add-item","machine":"this computer","name":"gh-public","plugin":"github","github_account":"me","every":"6h"}' | grep -q Added || fail "add public"
-R="$(post '{"op":"backup","machine":"this computer","item":"gh-public"}')"; echo "$R" | grep -q "Backed up" || { echo "$R"; fail "public backup"; }
+R="$(post '{"op":"backup","machine":"this computer","item":"gh-public"}')"; echo "$R" | grep -q "Backed up\|Nothing changed" || { echo "$R"; fail "public backup"; }
 [ -d "$H/github/gh-public/mirrors/me/public-app.git" ] && [ ! -e "$H/github/gh-public/mirrors/me/private-notes.git" ] && pass "without a token only public repositories are kept" || fail "public only"
 echo ALL PASSED

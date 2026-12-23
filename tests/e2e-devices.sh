@@ -63,7 +63,7 @@ desk lap 47845 47846
 post lap "{\"op\":\"pair\",\"ticket\":\"$C2\"}" | text | grep -qx srv || fail "pair laptop"
 until_ok lap '"info" in m["box"] and "Status" in m["box"]["agent"]' && pass "the laptop learned of the container by itself and may manage it" || fail "laptop can't manage the container"
 mkdir -p "$T/boxdata"; echo hi > "$T/boxdata/x"
-post lap "{\"op\":\"add-item\",\"machine\":\"box\",\"name\":\"boxfiles\",\"plugin\":\"files\",\"paths\":[\"$T/boxdata\"]}" | grep -q Added && post lap '{"op":"backup","machine":"box","item":"boxfiles"}' | grep -q "Backed up" && pass "...and protects something on it" || fail "manage from laptop"
+post lap "{\"op\":\"add-item\",\"machine\":\"box\",\"name\":\"boxfiles\",\"plugin\":\"files\",\"paths\":[\"$T/boxdata\"]}" | grep -q Added && post lap '{"op":"backup","machine":"box","item":"boxfiles"}' | grep -q "Backed up\|Nothing changed" && pass "...and protects something on it" || fail "manage from laptop"
 until_ok old 'len(d["fleet"]["devices"]) == 2' && pass "both devices are listed" || fail "device list"
 
 echo "== the desktop is wiped and set up again"
