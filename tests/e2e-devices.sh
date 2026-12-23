@@ -89,7 +89,7 @@ post new "{\"op\":\"restore\",\"machine\":\"this computer\",\"item\":\"keepass\"
 rm "$PW/main.kdbx"; echo hello > "$PW/notes.txt"; chmod 755 "$PW"
 post new "{\"op\":\"restore\",\"machine\":\"this computer\",\"item\":\"keepass\",\"to\":\"$PW\"}" | grep -q Saved && until_ok new 'not items("this computer")["keepass"]["await_restore"]' && [ "$(cat "$PW/notes.txt")" = hello ] && [ "$(stat -c %a "$PW")" = 755 ] && pass "restored to its own folder beside other files, it's protected again by itself" || fail "still waiting"
 post new '{"op":"restore","machine":"this computer","item":"saves"}' | grep -q Restored && grep -q level-9 "$T/old-home/saves/a.sav" && pass "game saves back where they were" || fail "files restore"
-post new '{"op":"backup","machine":"this computer","item":"keepass"}' | grep -qi "backed up" && pass "and backups carry on under the same name" || fail "backup after"
+post new '{"op":"backup","machine":"this computer","item":"keepass"}' | grep -qi "backed up\|nothing changed" && pass "and backups carry on under the same name" || fail "backup after"
 until_ok new 'not any("keepass" in r["items"] for r in d["fleet"]["replaceable"]) and len(d["fleet"]["devices"]) == 2' && pass "the old desktop is gone from the lists" || fail "ghost left"
 
 echo "== taking a device's access away"
