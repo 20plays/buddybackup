@@ -2,6 +2,9 @@
 # End-to-end test of the Vaultwarden plugin against a FAKE data folder in a temp dir.
 # Needs: sqlite3, a built `bb` (BB=path/to/bb, default: target/debug/bb). Leaves nothing behind.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 # Never install or restart a real background service on the machine running the tests.
 export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
@@ -28,14 +31,14 @@ sed -e 's|^stop = .*|stop = "true"|' -e 's|^start = .*|start = "true"|' -e 's|^h
 "$BB" backup "$T/vw.toml" --store "$S" --identity "$T/id.txt" --data-dir "$D" | tee "$T/out"
 grep -q "1 databases, 4 files" "$T/out" || fail "expected 1 db + 4 files (rsa_key, config, attachment, send)"
 pass "backup made; icon_cache/tmp excluded"
-"$BB" status "$T/vw.toml" --store "$S" >/dev/null && pass "status verifies stored copy"
+"$BB" status "$T/vw.toml" --store "$S" >/dev/null && pass "status verifies stored copy" || fail "not: status verifies stored copy"
 
 # the store holds only ciphertext
 grep -rq "bank" "$S" && fail "plaintext found in store" || pass "no plaintext in store"
 grep -rq "secret attachment" "$S" && fail "plaintext found in store" || true
 
 # verify-only
-"$BB" restore "$T/vw.toml" --store "$S" --identity "$T/id.txt" --verify >/dev/null && pass "verify-only restore"
+"$BB" restore "$T/vw.toml" --store "$S" --identity "$T/id.txt" --verify >/dev/null && pass "verify-only restore" || fail "not: verify-only restore"
 # wrong key
 "$BB" restore "$T/vw.toml" --store "$S" --identity "$T/other.txt" --verify 2>/dev/null && fail "wrong identity decrypted" || pass "wrong identity rejected"
 

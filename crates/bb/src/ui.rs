@@ -67,6 +67,90 @@ pub async fn serve(home: Home, port: u16) -> Result<()> {
     }
 }
 
+/// `bb api`: the same operations for the desktop app, which starts this as its own child and
+/// talks over stdin/stdout, one JSON object per line. Nothing listens on the network.
+///   -> {"id": 1, "overview": true}          -> {"id": 2, "do": {"op": "backup", ...}}
+///   <- {"id": 1, "result": {...}}           <- {"id": 2, "error": "..."}
+///   <- {"event": "updated"}  (this program was replaced; the app starts the new one)
+pub async fn serve_api(home: Home) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    home.ensure_local_controller()?;
+    net::use_shared_endpoint();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async {
+        loop {
+            let _ = update::latest_release().await;
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+    let stamp = || {
+        update::own_binary()
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    // Operations under way. They always finish, also when the window is closed or this program
+    // is replaced meanwhile: taking over a computer or updating the others can't stop halfway.
+    let doing = Arc::new(tokio::sync::RwLock::new(()));
+    let (first, up, idle) = (stamp(), tx.clone(), doing.clone());
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            let now = stamp();
+            if now.is_some() && now != first {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let _all_done = idle.write().await;
+                let _ = up.send(json!({"event": "updated"}));
+                return;
+            }
+        }
+    });
+    let writer = tokio::spawn(async move {
+        let mut out = tokio::io::stdout();
+        // Null: that was the last answer.
+        while let Some(v) = rx.recv().await.filter(|v| !v.is_null()) {
+            let line = v.to_string() + "\n";
+            if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let home = Arc::new(home);
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    // The app closing its end is how this stops.
+    while let Some(line) = lines.next_line().await? {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let (home, tx) = (home.clone(), tx.clone());
+        let busy = if v["do"].is_object() {
+            Some(doing.clone().read_owned().await)
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            let _busy = busy;
+            let id = v["id"].clone();
+            let r = if v["do"].is_object() {
+                match serde_json::from_value::<Action>(v["do"].clone()) {
+                    Ok(a) => act(&home, a).await,
+                    Err(e) => Err(anyhow::anyhow!("bad request: {e}")),
+                }
+            } else {
+                overview(&home).await
+            };
+            let _ = tx.send(match r {
+                Ok(v) => json!({"id": id, "result": v}),
+                Err(e) => json!({"id": id, "error": format!("{e:#}")}),
+            });
+        });
+    }
+    let _all_done = doing.write().await;
+    let _ = tx.send(Value::Null);
+    let _ = writer.await;
+    Ok(())
+}
+
 struct Request {
     method: String,
     path: String,
@@ -249,33 +333,156 @@ fn extract_only_plugins() -> Vec<String> {
         .collect()
 }
 
-/// Everything the page shows, gathered from every enrolled machine (all at once).
+/// What was last learned about each computer (and, under `fleet`, the owner's devices), so the
+/// app has something to show at once and one computer that is off never holds up the rest.
+#[derive(Default)]
+struct Views {
+    /// By machine ID: what it said, which refresh said it, and when.
+    seen: std::collections::HashMap<String, (Value, u64, u64)>,
+    /// Refreshes on their way.
+    asking: std::collections::HashMap<String, u64>,
+    seq: u64,
+    /// The last thing the owner did: anything asked before it may be out of date.
+    acted: u64,
+}
+static VIEWS: std::sync::LazyLock<std::sync::Mutex<Views>> =
+    std::sync::LazyLock::new(Default::default);
+/// How long an answer is waited for before the last known one is shown instead.
+const PATIENCE: Duration = Duration::from_secs(4);
+
+/// Start learning about `id` again unless that is already under way. Returns which refresh to
+/// wait for.
+fn refresh<F>(id: &str, ask: impl FnOnce() -> F) -> u64
+where
+    F: std::future::Future<Output = Value> + Send + 'static,
+{
+    let mut v = VIEWS.lock().unwrap();
+    if let Some(&s) = v.asking.get(id) {
+        if s > v.acted {
+            return s;
+        }
+    }
+    v.seq += 1;
+    let seq = v.seq;
+    v.asking.insert(id.to_string(), seq);
+    let (id, fut) = (id.to_string(), ask());
+    tokio::spawn(async move {
+        let value = fut.await;
+        let mut v = VIEWS.lock().unwrap();
+        if v.asking.get(&id) == Some(&seq) {
+            v.asking.remove(&id);
+        }
+        if v.seen.get(&id).is_none_or(|(_, s, _)| *s < seq) {
+            v.seen.insert(id, (value, seq, crate::home::now()));
+        }
+    });
+    seq
+}
+
+/// Everything the app shows. Every computer is asked at the same time; whatever hasn't answered
+/// in a few seconds is shown as last known (`checking`), and is there on the next call.
 async fn overview(home: &Arc<Home>) -> Result<Value> {
     let _ = home.ensure_local_controller();
-    let mut set = tokio::task::JoinSet::new();
-    for (i, a) in home.agents().into_iter().enumerate() {
-        let home = home.clone();
-        set.spawn(async move { (i, machine_view(&home, a).await) });
+    let mut waiting: Vec<(String, u64)> = vec![];
+    let ask = |waiting: &mut Vec<(String, u64)>, a: &crate::home::AgentRef| {
+        let (h, a2) = (home.clone(), a.clone());
+        let seq = refresh(&a.id, move || async move {
+            machine_view(&h, a2)
+                .await
+                .unwrap_or_else(|e| json!({"error": format!("{e:#}")}))
+        });
+        waiting.push((a.id.clone(), seq));
+    };
+    let known = home.agents();
+    for a in &known {
+        ask(&mut waiting, a);
     }
-    let mut machines: Vec<(usize, Value)> = vec![];
-    while let Some(r) = set.join_next().await {
-        let (i, v) = r?;
-        machines.push((i, v?));
+    // The owner's other devices and computers, as the server knows them.
+    let server = server_name(home);
+    if let Some(s) = server.clone() {
+        let h = home.clone();
+        let seq = refresh("fleet", move || async move {
+            match crate::fleet::sync(&h, &s).await {
+                Ok((f, _)) => json!({ "fleet": f }),
+                Err(e) => json!({"error": format!("{e:#}")}),
+            }
+        });
+        waiting.push(("fleet".into(), seq));
     }
-    machines.sort_by_key(|(i, _)| *i);
-    let machines: Vec<Value> = machines.into_iter().map(|(_, v)| v).collect();
-    let onboarding = std::fs::read(home.0.join("onboarding.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .unwrap_or_else(|| json!({}));
+    let until = tokio::time::Instant::now() + PATIENCE;
+    let mut added = false;
+    loop {
+        let done = {
+            let v = VIEWS.lock().unwrap();
+            waiting
+                .iter()
+                .all(|(id, seq)| v.seen.get(id).is_some_and(|(_, s, _)| s >= seq))
+        };
+        if done && !added {
+            // The server may just have told us about computers we didn't know.
+            added = true;
+            for a in home.agents() {
+                if !known.iter().any(|k| k.id == a.id) {
+                    ask(&mut waiting, &a);
+                }
+            }
+            continue;
+        }
+        if done || tokio::time::Instant::now() >= until {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let now = crate::home::now();
+    let me = home
+        .secret_key()
+        .map(|k| k.public().to_string())
+        .unwrap_or_default();
+    let (machines, fleet) = {
+        let v = VIEWS.lock().unwrap();
+        let fresh = |id: &str| {
+            let want = waiting.iter().find(|(w, _)| w == id).map(|(_, s)| *s);
+            want.is_some_and(|w| v.seen.get(id).is_some_and(|(_, s, _)| *s >= w))
+        };
+        let machines: Vec<Value> = home
+            .agents()
+            .into_iter()
+            .map(|a| {
+                let mut m = match v.seen.get(&a.id) {
+                    Some((x, _, at)) => {
+                        let mut m = x.clone();
+                        m["checked_secs"] = json!(now.saturating_sub(*at));
+                        m
+                    }
+                    None => json!({}),
+                };
+                m["name"] = json!(a.name);
+                m["id"] = json!(a.id);
+                m["addr"] = json!(a.addr);
+                m["local"] = json!(a.id == me);
+                m["checking"] = json!(!fresh(&a.id));
+                m
+            })
+            .collect();
+        (machines, v.seen.get("fleet").map(|(x, _, _)| x.clone()))
+    };
+    let fleet = fleet.unwrap_or(Value::Null);
+    let safety = crate::safety::judge(&machines, server.as_deref(), now);
     Ok(json!({
         "controller": {"version": crate::version::current(), "latest": update::latest_known(), "target": crate::version::target()},
         "machines": machines,
         "plugins": bb_core::builtin_plugin_names(),
         "extract_only": extract_only_plugins(),
         "home_dir": std::env::var("HOME").unwrap_or_default(),
-        "onboarding": onboarding,
+        "onboarding": onboarding(home),
+        "server": server,
+        "fleet": fleet["fleet"],
+        "fleet_error": fleet["error"],
+        "safety": safety,
+        "now": now,
         "install_url": install_url(),
+        "service_note": std::fs::read_to_string(home.0.join(crate::service::NOTE)).ok(),
+        "app_note": std::fs::read_to_string(home.0.join(crate::service::APP_NOTE)).ok(),
         "has_agent": home.config().ok().and_then(|c| c.agent).is_some(),
     }))
 }
@@ -342,6 +549,8 @@ struct Action {
     path: Option<String>,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    shallow: bool,
     // enroll
     ticket: Option<String>,
     name: Option<String>,
@@ -383,6 +592,14 @@ struct Action {
 }
 
 async fn act(home: &Home, a: Action) -> Result<Value> {
+    let r = act_inner(home, a).await;
+    // Whatever was asked while this ran may already be out of date.
+    let mut v = VIEWS.lock().unwrap();
+    v.acted = v.seq;
+    r
+}
+
+async fn act_inner(home: &Home, a: Action) -> Result<Value> {
     let need_m = || a.machine.clone().context("which machine?");
     let need_i = || a.item.clone().context("which item?");
     let long = Duration::from_secs(30 * 60);
@@ -683,6 +900,7 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                     crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
                 }
             }
+            share_name(home, &new).await;
             format!("{old} is now called {new}.")
         }
         "remove" => match net::ask(
@@ -857,6 +1075,7 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 a.name.clone().context("give it a name")?,
             );
             net::enroll(home, &t, &n, a.addr.clone().filter(|x| !x.is_empty())).await?;
+            share_name(home, &n).await;
             format!("Enrolled `{n}`.")
         }
         "detect" => {
@@ -913,104 +1132,67 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
             String::new()
         }
         "pair" => {
-            // Connect this desktop to the server whose code was pasted: an agent here that sends
-            // backups to the server's node, and this controller allowed to manage it.
-            let p = net::parse_pair_code(
+            pair_with(
+                home,
                 a.ticket
                     .as_deref()
                     .context("paste the code your server printed")?,
-            )?;
-            // Already connected: allowed only to the same keys (a server rebuilt from your
-            // 24 words, or the same server after its records were lost).
-            let existing = home.config()?.agent;
-            if let Some(ag) = &existing {
-                anyhow::ensure!(ag.recipient.trim() == p.k.trim(), "this computer is connected to a different server (one with other keys). Codes from a server rebuilt with your 24 words work here");
-                // Still connected and the server still knows us: nothing to fix.
-                let sid = net::ticket_issuer(&p.a)?;
-                if let Some(s) = home.agents().into_iter().find(|x| x.id == sid) {
-                    if matches!(
-                        net::ask_node(home, &s.name, OwnerReq::Status, None).await,
-                        Ok(OwnerResp::Status(_))
-                    ) {
-                        anyhow::bail!("this computer is already connected to that server");
-                    }
-                }
-            }
-            let me = std::env::current_exe()?;
-            let sh = |args: Vec<String>| -> Result<()> {
-                let o = std::process::Command::new(&me)
-                    .arg("--home")
-                    .arg(&home.0)
-                    .args(&args)
-                    .output()?;
-                anyhow::ensure!(
-                    o.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                );
-                Ok(())
-            };
-            if existing.is_none() {
-                sh(vec![
-                    "agent".into(),
-                    "init".into(),
-                    "--store".into(),
-                    home.0.join("unused").to_string_lossy().into(),
-                    "--recipient".into(),
-                    p.k.clone(),
-                ])?;
-            }
-            let mut link = vec!["agent".into(), "link-node".into(), p.a.clone()];
-            if let Some(ad) = p.addr.clone().filter(|x| !x.is_empty()) {
-                link.extend(["--addr".into(), ad]);
-            }
-            let linked = sh(link);
-            if let Err(e) = linked {
-                // Leave this computer as it was, so the person can try again with a fresh code.
-                if existing.is_none() {
-                    home.edit_config(|cfg| {
-                        cfg.agent = None;
-                        cfg.roles.retain(|r| r != "agent");
-                        Ok(())
-                    })?;
-                }
-                return Err(e.context("couldn't reach your server. Is it on and connected to the internet? Codes also expire after 24 hours; run the install command on the server again for a new one"));
-            }
-            // Forget an earlier record of this same server (rebuilt with the same keys).
-            let sid = net::ticket_issuer(&p.c)?;
-            home.locked(|| {
-                let mut ags = home.agents();
-                ags.retain(|x| x.id != sid);
-                home.save_agents(&ags)
-            })?;
-            let mut name: String =
-                p.n.chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                    .collect();
-            if name.is_empty()
-                || name == "this computer"
-                || home.agents().iter().any(|x| x.name == name)
-            {
-                name = format!("{name}-server");
-            }
-            net::enroll(home, &p.c, &name, p.addr.clone().filter(|x| !x.is_empty())).await?;
-            let path = home.0.join("onboarding.json");
-            let mut cur: Value = std::fs::read(&path)
-                .ok()
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_else(|| json!({}));
-            cur["phrase_pending"] = json!(true);
-            cur["server"] = json!(name);
-            crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
-            for _ in 0..40 {
-                if home.0.join("local-addr").exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            home.ensure_local_controller()?;
+            )
+            .await?
+        }
+        // Get back in with the 24 words alone (a reset or new desktop, no other device needed).
+        "pair-words" => {
+            let words = a.arg.as_deref().context("type your 24 words")?;
+            let code = crate::fleet::regain(home, words, a.addr.clone()).await?;
+            let name = pair_with(home, &code).await?;
+            set_onboarding(home, "phrase_pending", json!(false))?; // they clearly have them
             name
         }
+        // Sync now, with every friend proving their copies on the spot.
+        "check-now" => ok_note(ask_newer(home, &need_m()?, OwnerReq::CheckNow).await?)?,
+        "invite-state" => {
+            let invite = a.arg.clone().context("which invite?")?;
+            ok_note(ask_newer(home, &need_m()?, OwnerReq::InviteState { invite }).await?)?
+        }
+        // Friends and copies only, for watching someone join without asking every computer.
+        "node-status" => match net::ask_node(home, &need_m()?, OwnerReq::Status, None).await? {
+            OwnerResp::Status(s) => serde_json::to_string(&s)?,
+            OwnerResp::Err(e) => anyhow::bail!("{e}"),
+            _ => anyhow::bail!("unexpected answer"),
+        },
+        "protect-keepass" => {
+            protect_keepass(home, a.machine.as_deref(), a.paths.as_deref()).await?
+        }
+        "add-device" => ok_note(ask_newer(home, &need_m()?, OwnerReq::PairCode).await?)?,
+        "forget" => {
+            let id = a.arg.clone().context("which device?")?;
+            let t =
+                ok_note(ask_newer(home, &need_m()?, OwnerReq::Forget { id: id.clone() }).await?)?;
+            let sid = home.agent_ref(&need_m()?)?.id;
+            home.locked(|| {
+                let mut v = home.agents();
+                v.retain(|x| x.id != id || x.id == sid);
+                home.save_agents(&v)
+            })?;
+            t
+        }
+        // This computer takes over what another (reset, dead) one protected.
+        "replace" => {
+            replace_old(home, &need_m()?, &a.arg.clone().context("which computer?")?).await?
+        }
+        // An item waiting for its files: start from what is on that computer instead.
+        "use-here" => match net::ask(
+            home,
+            &need_m()?,
+            Req::UseHere { item: need_i()? },
+            Duration::from_secs(60),
+        )
+        .await?
+        {
+            Resp::Text(t) => t,
+            Resp::Err(e) => anyhow::bail!("{e}"),
+            _ => anyhow::bail!("unexpected answer"),
+        },
         "get-phrase" => match net::ask_node(home, &need_m()?, OwnerReq::Phrase, None).await? {
             OwnerResp::Ok { note } => note,
             OwnerResp::Err(e) => anyhow::bail!("{e}"),
@@ -1080,6 +1262,7 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                     a.addr.clone().filter(|x| !x.is_empty()),
                 )
                 .await?;
+                share_name(home, &name).await;
                 json!({ "name": name }).to_string()
             }
         }
@@ -1116,19 +1299,10 @@ async fn act(home: &Home, a: Action) -> Result<Value> {
                 docker: a.docker.clone().filter(|d| !d.is_empty()),
                 github_account: a.github_account.clone(),
                 github_token: a.github_token.clone().filter(|t| !t.trim().is_empty()),
+                await_restore: false,
+                shallow: a.shallow,
             };
-            match net::ask(
-                home,
-                &need_m()?,
-                Req::AddItem(item),
-                Duration::from_secs(60),
-            )
-            .await?
-            {
-                Resp::Text(t) => t,
-                Resp::Err(e) => anyhow::bail!("{e}"),
-                _ => anyhow::bail!("unexpected answer"),
-            }
+            add_item(home, &need_m()?, item).await?
         }
         "restore" => {
             let kind = match a.to.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -1205,4 +1379,388 @@ fn free_agent_name(home: &Home, host: &str) -> String {
         .map(|i| format!("{base}-{i}"))
         .find(|n| !taken.contains(n))
         .unwrap()
+}
+
+fn onboarding(home: &Home) -> Value {
+    std::fs::read(home.0.join("onboarding.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+fn set_onboarding(home: &Home, key: &str, v: Value) -> Result<()> {
+    let mut cur = onboarding(home);
+    cur[key] = v;
+    crate::home::write_private(
+        &home.0.join("onboarding.json"),
+        &serde_json::to_string(&cur)?,
+    )
+}
+
+/// The name of this owner's server in the list of computers, if there is one.
+fn server_name(home: &Home) -> Option<String> {
+    let link = home
+        .config()
+        .ok()
+        .and_then(|c| c.agent)
+        .and_then(|a| a.node);
+    let named = onboarding(home)["server"].as_str().map(String::from);
+    home.agents()
+        .into_iter()
+        .find(|a| link.as_ref().is_some_and(|n| n.id == a.id) || named.as_deref() == Some(&a.name))
+        .map(|a| a.name)
+}
+
+fn ok_note(r: OwnerResp) -> Result<String> {
+    match r {
+        OwnerResp::Ok { note } => Ok(note),
+        OwnerResp::Err(e) => anyhow::bail!("{e}"),
+        _ => anyhow::bail!("unexpected answer"),
+    }
+}
+
+/// Ask a server something versions before 0.5 don't know: they drop the connection.
+async fn ask_newer(home: &Home, server: &str, req: OwnerReq) -> Result<OwnerResp> {
+    match net::ask_node(home, server, req, None).await {
+        Err(e)
+            if ![
+                "didn't answer",
+                "couldn't reach",
+                "too long",
+                "doesn't know this machine",
+            ]
+            .iter()
+            .any(|x| format!("{e:#}").contains(x)) =>
+        {
+            anyhow::bail!("{server} is on an older version that can't do this yet. Update it first (Computers), then try again")
+        }
+        r => r,
+    }
+}
+
+/// Tell the server what a computer is called, so the owner's other devices see the same name.
+async fn share_name(home: &Home, name: &str) {
+    let (Some(s), Ok(a)) = (server_name(home), home.agent_ref(name)) else {
+        return;
+    };
+    if s != name {
+        let req = OwnerReq::RenameMachine {
+            id: a.id,
+            name: a.name,
+            addr: a.addr,
+        };
+        let _ =
+            tokio::time::timeout(Duration::from_secs(15), net::ask_node(home, &s, req, None)).await;
+    }
+}
+
+async fn replace_old(home: &Home, server: &str, old: &str) -> Result<String> {
+    let me = home.secret_key()?.public().to_string();
+    let local = home
+        .agents()
+        .into_iter()
+        .find(|a| a.id == me)
+        .context("this computer isn't ready yet; try again in a moment")?
+        .name;
+    let items = match ask_newer(
+        home,
+        server,
+        OwnerReq::Replace {
+            old: old.to_string(),
+            new: me,
+        },
+    )
+    .await?
+    {
+        OwnerResp::Setup(v) => v,
+        OwnerResp::Err(e) => anyhow::bail!("{e}"),
+        _ => anyhow::bail!("unexpected answer"),
+    };
+    let n = items.len();
+    match net::ask(home, &local, Req::Adopt { items }, Duration::from_secs(60)).await? {
+        Resp::Text(_) => {}
+        Resp::Err(e) => anyhow::bail!("{e}"),
+        _ => anyhow::bail!("unexpected answer"),
+    }
+    let _ = net::ask_node(
+        home,
+        server,
+        OwnerReq::Replaced {
+            old: old.to_string(),
+        },
+        None,
+    )
+    .await;
+    home.locked(|| {
+        let mut v = home.agents();
+        v.retain(|x| x.id != old);
+        home.save_agents(&v)
+    })?;
+    Ok(if n == 0 {
+        "The old computer's access is gone. It didn't leave a list of what it protected, so add those things again under the same names: their backups will be found and wait for you to restore them.".into()
+    } else {
+        format!(
+            "This computer took over {n} thing{}. Get the files back next; nothing is backed up from here until then.",
+            if n == 1 { "" } else { "s" }
+        )
+    })
+}
+
+/// Connect this desktop to a server with the code it gave: an agent here that sends backups to
+/// the server's node, and this controller allowed to manage it. Returns the server's name.
+async fn pair_with(home: &Home, code: &str) -> Result<String> {
+    // Connect this desktop to the server whose code was pasted: an agent here that sends
+    // backups to the server's node, and this controller allowed to manage it.
+    let p = net::parse_pair_code(code)?;
+    // Already connected: allowed only to the same keys (a server rebuilt from your
+    // 24 words, or the same server after its records were lost).
+    let existing = home.config()?.agent;
+    if let Some(ag) = &existing {
+        anyhow::ensure!(ag.recipient.trim() == p.k.trim(), "this computer is connected to a different server (one with other keys). Codes from a server rebuilt with your 24 words work here");
+        // Still connected and the server still knows us: nothing to fix.
+        let sid = net::ticket_issuer(&p.a)?;
+        if let Some(s) = home.agents().into_iter().find(|x| x.id == sid) {
+            if matches!(
+                net::ask_node(home, &s.name, OwnerReq::Status, None).await,
+                Ok(OwnerResp::Status(_))
+            ) {
+                anyhow::bail!("this computer is already connected to that server");
+            }
+        }
+    }
+    let me = std::env::current_exe()?;
+    let sh = |args: Vec<String>| -> Result<()> {
+        let o = std::process::Command::new(&me)
+            .arg("--home")
+            .arg(&home.0)
+            .args(&args)
+            .output()?;
+        anyhow::ensure!(
+            o.status.success(),
+            "{}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+        Ok(())
+    };
+    if existing.is_none() {
+        sh(vec![
+            "agent".into(),
+            "init".into(),
+            "--store".into(),
+            home.0.join("unused").to_string_lossy().into(),
+            "--recipient".into(),
+            p.k.clone(),
+        ])?;
+    }
+    let mut link = vec!["agent".into(), "link-node".into(), p.a.clone()];
+    if let Some(ad) = p.addr.clone().filter(|x| !x.is_empty()) {
+        link.extend(["--addr".into(), ad]);
+    }
+    let linked = sh(link);
+    if let Err(e) = linked {
+        // Leave this computer as it was, so the person can try again with a fresh code.
+        if existing.is_none() {
+            home.edit_config(|cfg| {
+                cfg.agent = None;
+                cfg.roles.retain(|r| r != "agent");
+                Ok(())
+            })?;
+        }
+        return Err(e.context("couldn't reach your server. Is it on and connected to the internet? Codes also expire after 24 hours; run the install command on the server again for a new one"));
+    }
+    // Forget an earlier record of this same server (rebuilt with the same keys).
+    let sid = net::ticket_issuer(&p.c)?;
+    home.locked(|| {
+        let mut ags = home.agents();
+        ags.retain(|x| x.id != sid);
+        home.save_agents(&ags)
+    })?;
+    let mut name: String =
+        p.n.chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+    if name.is_empty() || name == "this computer" || home.agents().iter().any(|x| x.name == name) {
+        name = format!("{name}-server");
+    }
+    net::enroll(home, &p.c, &name, p.addr.clone().filter(|x| !x.is_empty())).await?;
+    // Ask to write the 24 words down only while the server still shows them (another
+    // device may have done it already).
+    let pending = match net::ask_node(home, &name, OwnerReq::Phrase, None).await {
+        Ok(OwnerResp::Ok { note }) => !note.is_empty(),
+        _ => true,
+    };
+    set_onboarding(home, "phrase_pending", json!(pending))?;
+    set_onboarding(home, "server", json!(name))?;
+    for _ in 0..40 {
+        if home.0.join("local-addr").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    home.ensure_local_controller()?;
+    Ok(name)
+}
+
+/// Protect something new. If a computer that is gone left a backup under that name, this one
+/// takes it over and waits for the files to be restored instead of overwriting it.
+async fn add_item(home: &Home, machine: &str, mut item: net::NewItem) -> Result<String> {
+    let id = home.agent_ref(machine)?.id;
+    let assign = |take| OwnerReq::Assign {
+        item: item.name.clone(),
+        to: id.clone(),
+        take,
+    };
+    let (ask, take) = (assign(false), assign(true));
+    let mut orphan = None;
+    if let Some(s) = server_name(home) {
+        match net::ask_node(home, &s, ask, None).await {
+            Ok(OwnerResp::Ok { note }) if note == "orphan" => orphan = Some(s),
+            Ok(OwnerResp::Err(e)) => anyhow::bail!("{e}"),
+            _ => {} // an older or unreachable server: it decides itself at the first backup
+        }
+    }
+    item.await_restore = orphan.is_some();
+    let name = item.name.clone();
+    let text = match net::ask(home, machine, Req::AddItem(item), Duration::from_secs(60)).await? {
+        Resp::Text(t) => t,
+        Resp::Err(e) => anyhow::bail!("{e}"),
+        _ => anyhow::bail!("unexpected answer"),
+    };
+    let Some(s) = orphan else { return Ok(text) };
+    // Hand the old backup over only once that computer confirms it will wait (an older version
+    // ignores the flag; the server then keeps refusing it, and the backup stays safe).
+    let waits = match net::ask(home, machine, Req::Status, Duration::from_secs(60)).await? {
+        Resp::Status { items, .. } => items
+            .iter()
+            .any(|i| i.name == name && i.cfg.as_ref().is_some_and(|c| c.await_restore)),
+        _ => false,
+    };
+    anyhow::ensure!(waits, "{machine} needs an update before it can take over the earlier backup of `{name}` (Computers, Update)");
+    ok_note(net::ask_node(home, &s, take, None).await?)?;
+    Ok(format!("Added `{name}`. There is already a backup of it from an earlier computer: get your files back first, then it's protected from here."))
+}
+
+/// Back up every KeePass database there is: each folder that holds one, on every computer (or
+/// only `machine`, or only the `dirs` given), becomes its own item. Folders already covered are
+/// left alone, so this can be run again whenever a new database turns up.
+async fn protect_keepass(
+    home: &Home,
+    machine: Option<&str>,
+    dirs: Option<&[String]>,
+) -> Result<String> {
+    use std::collections::HashSet;
+    let mut set = tokio::task::JoinSet::new();
+    for a in home.agents() {
+        let h = Home(home.0.clone());
+        let look = machine.is_none_or(|m| m == a.name);
+        set.spawn(async move {
+            let st = net::ask(&h, &a.name, Req::Status, Duration::from_secs(60)).await;
+            let found = if look {
+                let req = Req::Detect {
+                    plugin: "keepassxc".into(),
+                };
+                net::ask(&h, &a.name, req, Duration::from_secs(30)).await
+            } else {
+                Ok(Resp::Found(vec![]))
+            };
+            (a.name, st, found)
+        });
+    }
+    let mut taken: HashSet<String> = HashSet::new();
+    if let Some(s) = server_name(home) {
+        if let Ok(OwnerResp::Status(st)) = net::ask_node(home, &s, OwnerReq::Status, None).await {
+            taken.extend(st.items.into_iter().map(|i| i.name));
+        }
+    }
+    let (mut todo, mut already, mut partial, mut failed) = (vec![], 0usize, false, vec![]);
+    while let Some(r) = set.join_next().await {
+        let (m, st, found) = r?;
+        let items = match st {
+            Ok(Resp::Status { items, .. }) => items,
+            _ => vec![],
+        };
+        taken.extend(items.iter().map(|i| i.name.clone()));
+        let found = match found {
+            Ok(Resp::Found(f)) => f,
+            Ok(Resp::Err(e)) => {
+                failed.push(json!({"machine": m, "why": e}));
+                continue;
+            }
+            Err(e) if format!("{e:#}").contains("support any known protocol") => continue,
+            Err(e) => {
+                failed.push(json!({"machine": m, "why": format!("{e:#}")}));
+                continue;
+            }
+            Ok(_) => continue,
+        };
+        for f in found {
+            partial |= f.partial;
+            let Some(dir) = f.dir.map(PathBuf::from) else {
+                continue;
+            };
+            if dirs.is_some_and(|d| !d.iter().any(|x| dir == std::path::Path::new(x))) {
+                continue;
+            }
+            let covered = items.iter().any(|i| {
+                i.plugin == "keepassxc"
+                    && !i.stopped
+                    && i.cfg.as_ref().is_some_and(|c| {
+                        c.data_dir
+                            .as_ref()
+                            .is_some_and(|d| *d == dir || (!c.shallow && dir.starts_with(d)))
+                    })
+            });
+            if covered {
+                already += 1;
+            } else {
+                todo.push((m.clone(), dir));
+            }
+        }
+    }
+    todo.sort();
+    let mut added = vec![];
+    for (m, dir) in todo {
+        let slug: String = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .take(24)
+            .collect();
+        let slug = slug.trim_matches('-').to_string();
+        let base = match slug.as_str() {
+            "" | "keepass" | "keepassxc" => "keepass".to_string(),
+            s => format!("keepass-{s}"),
+        };
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|i| format!("{base}-{i}")))
+            .find(|n| !taken.contains(n))
+            .unwrap();
+        taken.insert(name.clone());
+        let item = net::NewItem {
+            name: name.clone(),
+            plugin: "keepassxc".into(),
+            data_dir: Some(dir.clone()),
+            target: None,
+            every_secs: Some(86400),
+            watch: true,
+            paths: None,
+            repos: None,
+            docker: None,
+            github_account: None,
+            github_token: None,
+            await_restore: false,
+            shallow: true,
+        };
+        match add_item(home, &m, item).await {
+            Ok(_) => added.push(json!({"machine": m, "name": name, "dir": dir})),
+            Err(e) => failed.push(json!({"machine": m, "dir": dir, "why": format!("{e:#}")})),
+        }
+    }
+    Ok(
+        json!({"added": added, "already": already, "failed": failed, "partial": partial})
+            .to_string(),
+    )
 }

@@ -2,6 +2,9 @@
 # M4 end to end: new plugins, loose files with guardrails, container targets, scheduling,
 # health, and key-less restore through the node. Loopback only; leaves nothing behind.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 # Never install or restart a real background service on the machine running the tests.
 export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
@@ -28,7 +31,7 @@ head -c 8 "$T/kp-out/main.kdbx" | od -An -tx1 | grep -q "03 d9 a2 9a" && grep -q
 grep -q "live file was not touched" "$T/o" || fail "restore note missing"
 pass "kdbx: header checked, broken file refused, last good copy restored, live file untouched"
 "$BB" restore keepassxc --store "$T/s1" --identity "$ID" --data-dir "$KD" > "$T/o" 2>&1 && fail "kdbx restored over the live file"
-grep -q "never over the live file" "$T/o" && pass "kdbx is only ever restored into a folder, never over the live file"
+grep -q "never over the live file" "$T/o" && pass "kdbx is only ever restored into a folder, never over the live file" || fail "not: kdbx is only ever restored into a folder, never over the live file"
 mkdir -p "$T/empty"
 "$BB" backup keepassxc --store "$T/s1" --recipient "$PUB" --data-dir "$T/empty" > "$T/o" 2>&1 && fail "empty folder accepted" || pass "an empty folder never replaces a good backup"
 
@@ -53,13 +56,13 @@ R="$T/fg-out/proj.git"; mkdir -p "$R"; tar -xf "$T/fg-out/repos-tips/owner/proj.
 [ "$(git --git-dir "$R" rev-list --count main)" = 1 ] && pass "default (tips): main restored as one commit, no history" || fail "main history: $(git --git-dir "$R" rev-list --count main)"
 [ "$(git --git-dir "$R" rev-list --count feature)" = 1 ] && git --git-dir "$R" rev-parse -q --verify refs/tags/v1.0 >/dev/null && pass "tips: every branch and tag is there" || fail "branches/tags missing"
 [ "$(git --git-dir "$R" show main:f)" = v3 ] && pass "tips: the latest content of main is intact" || fail "wrong content"
-[ -f "$T/fg-out/repos-tips/owner/empty.git.tar" ] && pass "tips: an empty repo doesn't break the backup"
+[ -f "$T/fg-out/repos-tips/owner/empty.git.tar" ] && pass "tips: an empty repo doesn't break the backup" || fail "not: tips: an empty repo doesn't break the backup"
 mk tips 1024; sed -i '/^repos_mode/d' "$T/forgejo.toml"
-"$BB" backup "$T/forgejo.toml" --store "$T/s3" --recipient "$PUB" >/dev/null && "$BB" restore "$T/forgejo.toml" --store "$T/s3" --identity "$ID" --to "$T/fg-def" >/dev/null && [ -d "$T/fg-def/repos-tips" ] && pass "tips is the default when nothing is set"
+"$BB" backup "$T/forgejo.toml" --store "$T/s3" --recipient "$PUB" >/dev/null && "$BB" restore "$T/forgejo.toml" --store "$T/s3" --identity "$ID" --to "$T/fg-def" >/dev/null && [ -d "$T/fg-def/repos-tips" ] && pass "tips is the default when nothing is set" || fail "not: tips is the default when nothing is set"
 mk full 1024
 "$BB" backup "$T/forgejo.toml" --store "$T/s4" --recipient "$PUB" >/dev/null
 "$BB" restore "$T/forgejo.toml" --store "$T/s4" --identity "$ID" --to "$T/fg-full" >/dev/null
-grep -q PKFULL "$T/fg-full/forgejo-dump.zip" && [ ! -d "$T/fg-full/repos-tips" ] && pass "full mode: the whole git server dump, no tips copy"
+grep -q PKFULL "$T/fg-full/forgejo-dump.zip" && [ ! -d "$T/fg-full/repos-tips" ] && pass "full mode: the whole git server dump, no tips copy" || fail "not: full mode: the whole git server dump, no tips copy"
 mk full 0
 "$BB" backup "$T/forgejo.toml" --store "$T/s5f" --recipient "$PUB" > "$T/o" 2>&1; grep -q "latest commit of every branch instead" "$T/o" && pass "full mode over the size limit falls back to branch tips, with a warning (never to nothing)" || fail "no fallback warning"
 mk sideways 1024
@@ -89,7 +92,7 @@ BB_APP_INI="$T/rapp.ini" "$BB" backup "$T/forgejo.toml" --store "$T/s-ini" --rec
 BB_APP_INI="$T/rapp4.ini" "$BB" backup "$T/forgejo.toml" --store "$T/s-ini" --recipient "$PUB" > "$T/o" 2>&1 && fail "backup with missing repos succeeded" || { grep -q "couldn't find the git repositories" "$T/o" && grep -q "$T/missing" "$T/o" && pass "a backup that can't find the repositories says where it looked" || fail "bad error: $(cat "$T/o")"; }
 mk full 1024 keep; BB_APP_INI="$T/rapp4.ini" "$BB" backup "$T/forgejo.toml" --store "$T/s-ini-full" --recipient "$PUB" > "$T/o" 2>&1 && grep -q "without the size cap" "$T/o" && pass "full mode still backs up when the repositories can't be found (warning, no size cap)" || fail "full mode blocked by discovery: $(cat "$T/o")"
 for n in forgejo gitea 1password; do :; done
-"$BB" plugins > "$T/o"; grep -q gitea "$T/o" && grep -q onepassword "$T/o" && pass "gitea and onepassword are built in"
+"$BB" plugins > "$T/o"; grep -q gitea "$T/o" && grep -q onepassword "$T/o" && pass "gitea and onepassword are built in" || fail "not: gitea and onepassword are built in"
 
 echo "== a restore does everything: Forgejo comes back without hand steps"
 LV="$T/live"; mkdir -p "$LV/data" "$LV/etc"; echo OLD > "$LV/data/old.txt"
@@ -271,7 +274,7 @@ BB_BIND=127.0.0.1:47822 "$BB" --home "$NH" run > "$T/node.log" 2>&1 & PIDS="$PID
 for i in $(seq 1 50); do grep -q "node id" "$T/node.log" 2>/dev/null && break; sleep 0.2; done
 "$BB" --home "$CH2" ctl enroll "$("$BB" --home "$NH" agent ticket 2>/dev/null)" --name box --addr 127.0.0.1:47822 >/dev/null
 "$BB" --home "$CH2" ctl backup box vw >/dev/null
-"$BB" --home "$CH2" ctl restore box vw --verify > "$T/o" 2>&1 && fail "restored without any key anywhere" || grep -q "doesn't hold the group key" "$T/o" && pass "without the key on the node, restore says so plainly"
+"$BB" --home "$CH2" ctl restore box vw --verify > "$T/o" 2>&1 && fail "restored without any key anywhere" || grep -q "doesn't hold the group key" "$T/o" && pass "without the key on the node, restore says so plainly" || fail "not: without the key on the node, restore says so plainly"
 "$BB" --home "$NH" node key "$ID" >/dev/null
 kill $(echo $PIDS | awk '{print $NF}'); sleep 1
 BB_BIND=127.0.0.1:47822 "$BB" --home "$NH" run > "$T/node.log" 2>&1 & PIDS="$PIDS $!"
@@ -286,7 +289,7 @@ echo "== restore the pinned copy, and undelete-by-restore"
 echo "v2-data" > "$T/vw/config.json"
 "$BB" --home "$CH2" ctl backup box vw >/dev/null
 "$BB" --home "$CH2" ctl pin box vw > "$T/o" 2>&1 && fail "second pin replaced the first without asking"
-grep -q "already pinned" "$T/o" && pass "pinning again asks first (--replace)"
+grep -q "already has a safety copy" "$T/o" && pass "pinning again asks first (--replace)" || fail "not: pinning again asks first (--replace)"
 "$BB" --home "$CH2" ctl restore box vw --pinned --to "$T/pin-out" >/dev/null
 "$BB" --home "$CH2" ctl restore box vw --to "$T/cur-out" >/dev/null
 [ "$(cat "$T/pin-out/config.json")" = secret-data ] && [ "$(cat "$T/cur-out/config.json")" = v2-data ] && pass "--pinned restores the frozen copy; the default restores the newest" || fail "pinned/current mixed up"

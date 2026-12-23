@@ -203,13 +203,13 @@ function items() {
 function state(x) {
   const n = x.n, s = x.h.status || (x.it.copy.size ? "ok" : "never");
   if (x.stopped || (n && n.pending_delete_secs != null)) return { word: "Being removed" + (n && n.pending_delete_secs != null ? ": gone from friends in " + clock(n.pending_delete_secs) : ""), bad: true };
-  if (s === "held") return { word: "Paused until you say it's OK", bad: true };
-  if (s === "failing") return { word: "The last backup failed", bad: true };
-  if (s === "overdue") return { word: "Hasn't backed up on time", bad: true };
-  if (s === "never") return { word: "Not backed up yet", bad: true };
-  if (n && friendCount() > 0 && n.holders.length < n.wanted) return { word: `Only ${n.holders.length} of ${n.wanted} friends have it`, bad: true };
-  return { word: "Safe", bad: false };
+  // bb decides (the app says the same).
+  const v = data.safety.items.find(i => i.machine === x.machine && i.name === x.it.name);
+  if (v) return { word: plain(v.line), bad: v.level === "warn" || v.level === "bad" };
+  return { word: s === "ok" ? "Backed up" : "Not backed up yet", bad: s !== "ok" };
 }
+// How many copies there are and who is away is in the verdict and on Friends already.
+const news = (w) => !/friend copies|friend\(s\) reachable|is unreachable|copy to /.test(w);
 function needs() {
   const out = [], behind = [];
   for (const m of data.machines) {
@@ -220,18 +220,20 @@ function needs() {
     if (st) {
       const kind = Object.fromEntries(st.items.map(i => [i.name, i.plugin]));
       for (const h of st.health || []) {
-        if (h.held) out.push({ text: h.name + " is paused", sub: plain(h.held) + " Your friends' copies are untouched.", act: { label: "It's fine, go ahead", op: "confirm-held", machine: m.name, item: h.name, r: true } });
+        if (h.status === "waiting") out.push({ text: h.name + " waits for you to get its files back", sub: "Its backup from your earlier computer is safe. Once the files are back, it's protected from here.", act: { label: "Get them back", op: "restore", machine: m.name, item: h.name } });
+        else if (h.held) out.push({ text: h.name + " is paused", sub: plain(h.held) + " Your friends' copies are untouched.", act: { label: "It's fine, go ahead", op: "confirm-held", machine: m.name, item: h.name, r: true } });
         else if (h.status === "failing") out.push({ text: h.name + ": the last backup failed", sub: plain(h.last_err), act: { label: "Try again", op: "backup", machine: m.name, item: h.name } });
         else if (h.status === "overdue") out.push({ text: h.name + " hasn't backed up on time", sub: "Last good backup " + ago(h.last_ok_age) + " on " + m.name });
+        if (h.verify_err) out.push({ text: h.name + ": the test restore failed", sub: plain(h.verify_err), act: { label: "Test again", op: "verify", machine: m.name, item: h.name } });
         for (const n of h.notes || []) {
           if (kind[h.name] === "files" && /^skipped /.test(n)) out.push({ text: h.name + ": " + plain(n), sub: m.name, act: { label: "Decide", op: "files-dlg", machine: m.name, item: h.name } });
           else out.push({ text: h.name + ": " + plain(n), sub: m.name });
         }
       }
-      for (const w of st.warnings || []) out.push({ text: plain(w), sub: m.name });
+      for (const w of (st.warnings || []).filter(news)) out.push({ text: plain(w), sub: m.name });
       for (const i of st.items) if (i.stopped || (i.node && i.node.pending_delete_secs != null)) out.push({ text: i.name + " is being removed from friends", sub: i.node && i.node.pending_delete_secs != null ? "in " + clock(i.node.pending_delete_secs) + ". Until then you can keep it." : "You can still keep it.", act: { label: "Undo", op: "undelete", machine: m.name, item: i.name } });
     }
-    if (m.node) for (const w of m.node.warnings || []) if (!data.machines.some(x => agentSt(x) && (agentSt(x).warnings || []).includes(w))) out.push({ text: plain(w), sub: m.name });
+    if (m.node) for (const w of (m.node.warnings || []).filter(news)) if (!data.machines.some(x => agentSt(x) && (agentSt(x).warnings || []).includes(w))) out.push({ text: plain(w), sub: m.name });
     if (m.relation === "behind") behind.push(m.name);
   }
   if (behind.length) out.push({ text: behind.length === 1 ? behind[0] + " has an update" : behind.length + " computers have an update", sub: "Updates go one computer at a time and undo themselves if something goes wrong.", act: { label: "Update", op: "update-all" } });
@@ -257,12 +259,9 @@ function connectPage() {
     <li><span class="n">3</span><div class="body"><h3>Paste the code it prints</h3><label for="p-c">Code from your server</label><input type="text" id="p-c" placeholder="bbpair1-…" autocomplete="off" spellcheck="false"><div class="actions"><button class="btn" type="button" data-act="pair">Connect</button></div></div></li>
     </ol>
     <p class="muted">Your server and this desktop need to be able to reach each other over the internet. Nothing is opened to the public.</p>
+    <details><summary>Already used Buddybackup before?</summary><div class="group"><p>Type the 24 words you wrote down. Your server has to be on.</p><label for="p-w">24 words</label><input type="text" id="p-w" autocomplete="off" spellcheck="false"><div class="actions"><button class="btn" type="button" data-act="pair-words">Get back in</button></div></div></details>
     <details><summary>Lost your old server?</summary><div class="group"><p>Set up a new one from your 24 words. You also need a recovery ticket from one friend (they make it on their Friends page). Run this on the new server; it asks for the words, brings your backups back from friends, and prints a code to paste above.</p>
     <pre class="code">${esc(`curl -fsSL ${data.install_url} | sh -s -- recover --ticket <the ticket from your friend>`)}</pre></div></details>`;
-}
-function friendsNote() {
-  if (!items().length || friendCount() > 0) return "";
-  return `<div class="need" style="background:transparent"><div>Only your server has copies so far.<small>Friends keep a second and third copy in case the server is lost. Invite them whenever you're ready.</small></div><button class="btn o sm" data-view="friends">Friends</button></div>`;
 }
 
 // ---- pages ----------------------------------------------------------------------------
@@ -281,16 +280,17 @@ function render() {
 
 function home() {
   if (!hasServer()) return connectPage();
-  const its = items(), nd = needs();
-  const bad = its.filter(x => state(x).bad).length;
-  let h = `<div class="head-row"><div><h1 class="${nd.length ? "red" : ""}">${nd.length ? (nd.length === 1 ? "One thing needs you" : nd.length + " things need you") : its.length ? "Everything is safe" : "Nothing is protected yet"}</h1>
-    <p class="sub">${its.length ? `${its.length} thing${its.length === 1 ? "" : "s"} protected${multi() ? ` on ${agentMachines().length} computers` : ""}${bad ? `, ${bad} not fully safe` : ""}.` : "Choose what you want to keep safe."}</p></div>
+  // The verdict is bb's own (the app shows the same one); the list under it is what to do.
+  const its = items(), nd = needs(), sf = data.safety;
+  let h = (data.app_note ? `<div class="need" style="background:transparent"><div>You're using the page in the browser<small>${esc(data.app_note)}.</small></div></div>` : "")
+    + `<div class="head-row"><div><h1 class="${sf.level === "bad" || sf.level === "warn" ? "red" : ""}">${esc(sf.title)}</h1>
+    <p class="sub">${esc(plain(sf.detail))}</p></div>
     <button class="btn" data-act="add">Protect something</button></div>`;
+  for (const x of (data.fleet && data.fleet.replaceable) || []) h += `<div class="need"><div>Is this computer replacing ${esc(x.name)}?<small>${x.items.length ? "It protected " + esc(x.items.join(", ")) + ". " : ""}Do this only if ${esc(x.name)} is gone or was reset: it loses its access.</small></div><button class="btn o sm" data-act="replace" data-m="${esc(nodeName())}" data-id="${esc(x.id)}">Take its place</button></div>`;
   if (nd.length) h += nd.map(a => `<div class="need"><div>${esc(a.text)}${a.sub ? `<small>${esc(a.sub)}</small>` : ""}</div>${a.act ? `<button class="btn ${a.act.r ? "r" : "o"} sm" data-act="${a.act.op}" data-m="${esc(a.act.machine || "")}" data-i="${esc(a.act.item || "")}">${esc(a.act.label)}</button>` : ""}</div>`).join("");
-  h += friendsNote();
   if (its.length) {
-    const row = (x) => { const s = state(x), c = x.it.copy; const line = c.size ? `Backed up ${ago(c.age_secs)}` : "No backup yet";
-      return `<div class="row"><div><div class="nm">${esc(x.it.name)}</div><div class="st ${s.bad ? "bad" : ""}">${esc(s.word)}${s.word === "Safe" ? " · " + esc(line.toLowerCase()) : ""}</div></div>
+    const row = (x) => { const s = state(x);
+      return `<div class="row"><div><div class="nm">${esc(x.it.name)}</div><div class="st ${s.bad ? "bad" : ""}">${esc(s.word)}</div></div>
         <div class="acts"><button class="btn o sm" data-act="item" data-m="${esc(x.machine)}" data-i="${esc(x.it.name)}">Details</button><button class="btn sm" data-act="backup" data-m="${esc(x.machine)}" data-i="${esc(x.it.name)}">Back up now</button></div></div>`; };
     if (multi()) {
       for (const m of agentMachines()) {
@@ -298,7 +298,7 @@ function home() {
         h += `<h2>On ${esc(m.name)}</h2>` + (mine.length ? mine.map(row).join("") : `<div class="row"><div class="st">Nothing protected here yet.</div><div class="acts"><button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something</button></div></div>`);
       }
     } else h += `<h2>What's protected</h2>` + its.map(row).join("");
-    if (its.length > 1) h += `<p style="margin-top:18px"><button class="link" data-act="backup-all">Back up everything now</button></p>`;
+    h += `<p style="margin-top:18px"><button class="link" data-act="check-now">Check every copy now</button>${its.length > 1 ? ` · <button class="link" data-act="backup-all">Back up everything now</button>` : ""}</p>`;
   }
   const lost = orphans();
   if (lost.length) h += `<h2>Backups not linked to a computer</h2><p class="muted">Your server keeps ${esc(lost.join(", "))}, but no computer here protects ${lost.length === 1 ? "it" : "them"}. To get one back, protect the same app again with exactly the same name, then use Restore.</p>`;
@@ -364,6 +364,8 @@ function computers() {
     return `<div class="row"><div><div class="nm">${esc(m.name)}</div><div class="tags">${tags}</div><div class="st ${m.relation === "behind" ? "bad" : ""}">${esc(rel)} · bb ${esc(i.version)}</div><div class="st">${esc(roles)}</div>${i.auto && i.auto.note ? `<div class="st">Updates: ${esc(i.auto.note)}</div>` : i.settings ? "" : `<div class="st bad">Can't update itself yet (before 0.3): use Update once</div>`}${mine ? `<div class="st">${mine.length ? "Protects: " + esc(mine.join(", ")) : "Protects nothing yet"}</div>` : ""}</div>
       <div class="acts">${mine ? `<button class="btn o sm" data-act="add-on" data-m="${esc(m.name)}">Protect something here</button>` : ""}${m.relation === "behind" && i.can_update ? `<button class="btn sm" data-act="update" data-m="${esc(m.name)}">Update</button>` : ""}${i.previous ? `<button class="btn o sm" data-act="rollback" data-m="${esc(m.name)}">Go back to ${esc(i.previous)}</button>` : ""}</div></div>`;
   }).join("");
+  const devs = (data.fleet && data.fleet.devices) || [];
+  if (devs.length) h += `<h2>Devices in control</h2><p class="muted">Each of these can manage your server and everything you protect.</p>` + devs.map(x => `<div class="row"><div><div class="nm">${esc(x.name)}</div><div class="st">${x.me ? "The one you're using" : x.last_seen ? "Last used " + ago(data.now - x.last_seen) : "Not used yet"}</div></div><div class="acts">${x.me ? "" : `<button class="btn o sm" data-act="forget" data-m="${esc(nodeName())}" data-id="${esc(x.id)}">Remove</button>`}</div></div>`).join("") + `<p style="margin-top:12px"><button class="btn o sm" data-act="add-device">Add a device</button></p>`;
   h += `<div class="group"><p>${data.controller.latest ? `The newest release is bb ${esc(data.controller.latest)}.` : "Checks GitHub for the newest release."} Your computers install new versions by themselves (see Settings). "Update all" does it now: every computer you own, one at a time, and it undoes itself if something goes wrong.</p>
     <div class="actions"><button class="btn o sm" data-act="check-all">Check for updates</button></div></div>
     <details><summary>Install a specific file instead</summary><div class="group"><label for="binpath">Program file to install (optional)</label><input type="text" id="binpath" placeholder="/path/to/bb">
@@ -411,7 +413,8 @@ const KINDS = [
   { id: "vaultwarden", title: "Vaultwarden", sub: "Your password server", plugin: "vaultwarden", dir: "/var/lib/vaultwarden", label: "Where does Vaultwarden keep its data?", db: true, detect: true },
   { id: "forgejo", title: "Forgejo", sub: "Your git server", plugin: "forgejo", git: true, detect: true },
   { id: "gitea", title: "Gitea", sub: "Your git server", plugin: "gitea", git: true, detect: true },
-  { id: "keepassxc", title: "KeePassXC", sub: "Your password database file", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", folder: true, detect: true },
+  { id: "keepass-all", title: "All KeePass databases", sub: "Every one on your computers, at once" },
+  { id: "keepassxc", title: "One KeePass database", sub: "Choose which", plugin: "keepassxc", label: "Which folder holds your .kdbx file? (If it also uses a key file, keep that file in the same folder and it is included.)", folder: true, detect: true },
   { id: "onepassword", title: "1Password", sub: "Exports you save to a folder", plugin: "onepassword", label: "Which folder do you save exports to?", folder: true },
   { id: "github", title: "GitHub", sub: "Every repository on your GitHub account", plugin: "github", gh: true },
   { id: "files", title: "Files and folders", sub: "Game saves, notes, anything else", plugin: "files", label: "Which files or folders? (one per line)", paths: true },
@@ -419,7 +422,7 @@ const KINDS = [
 let wiz = null, wizMachine = null, wizCands = [], wizPick = null;
 function addStart(machine) {
   wiz = null; wizMachine = machine || null;
-  open(`${closeBtn}<h3>What do you want to protect${wizMachine && multi() ? " on " + esc(wizMachine) : ""}?</h3><div class="choices">${KINDS.map(k => `<button class="choice" type="button" data-act="kind" data-k="${k.id}"><b>${esc(k.title)}</b><span>${esc(k.sub)}</span></button>`).join("")}</div>`);
+  open(`${closeBtn}<h3>What do you want to protect${wizMachine && multi() ? " on " + esc(wizMachine) : ""}?</h3><div class="choices">${KINDS.map(k => `<button class="choice" type="button" data-act="${k.id === "keepass-all" ? k.id : "kind"}" data-k="${k.id}"><b>${esc(k.title)}</b><span>${esc(k.sub)}</span></button>`).join("")}</div>`);
 }
 // Look for the app on your computers first; only ask the person for a folder if that fails.
 async function addFind(id) {
@@ -484,12 +487,15 @@ function itemDlg(m, name, mode) {
   if (mode === "restore") {
     const extra = n && (n.pinned || n.pending_delete_secs != null), eo = data.extract_only.includes(kindOf(x));
     // On another computer, "~" is that computer's home folder; the folder is made private.
-    const dflt = (x.local && data.home_dir ? data.home_dir : "~") + "/bb-restored/" + name;
-    return open(`${closeBtn}<h3>Get ${esc(name)} back</h3><p class="muted">${eo ? "bb never overwrites this file, because the app may have it open. It puts the copy in a folder; open it in the app, and if it looks right, copy it over your own file." : "Nothing is lost either way: replaced files are moved aside, never deleted."}</p>
+    // After a reset, a KeePass database goes back to its own folder: then it's protected again.
+    const wait = !!(x.it.cfg && x.it.cfg.await_restore), own = (x.it.cfg && x.it.cfg.data_dir) || "";
+    const dflt = eo && wait && own ? own : (x.local && data.home_dir ? data.home_dir : "~") + "/bb-restored/" + name;
+    return open(`${closeBtn}<h3>Get ${esc(name)} back</h3><p class="muted">${eo && wait ? "Its files go back where they were. If a file with the same name is already there, nothing is changed." : eo ? "bb never overwrites this file, because the app may have it open. It puts the copy in a folder; open it in the app, and if it looks right, copy it over your own file." : "Nothing is lost either way: replaced files are moved aside, never deleted."}</p>
       ${extra ? `<label for="r-w">Which copy?</label><select id="r-w"><option value="current">The latest backup</option>${n.pinned ? `<option value="pinned">The safety copy you froze</option>` : ""}${n.pending_delete_secs != null ? `<option value="deleted">The copy that was being removed</option>` : ""}</select>` : ""}
       <label for="r-to">${eo ? "Put the copy in this folder" : "Folder to look at it in"}</label><input type="text" id="r-to" value="${esc(dflt)}">
       <div class="choices" style="margin-top:20px"><button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="folder"><b>${eo ? "Get my copy" : "Look at it first"}</b><span>${eo ? "Saves the latest backup into the folder above." : "Puts the files in a folder so you can check them. Your live data isn't touched."}</span></button>
       ${eo ? "" : `<button class="choice" type="button" data-act="restore-go" ${dataAttrs} data-how="replace"><b>Put it back where it was</b><span>Replaces what's there now (the current files are moved aside, not deleted). Use this to fix a broken app.</span></button>`}</div>
+      ${wait ? `<p class="muted" style="margin-top:18px">Don't need the old files? <button class="link" type="button" data-act="use-here" ${dataAttrs}>Start from what's on this computer</button> The old backup is then replaced.</p>` : ""}
       <div class="actions"><button class="btn o" type="button" ${dataAttrs} data-act="item">Back</button></div>`);
   }
   open(`${closeBtn}<h3>${esc(name)}</h3><p class="${s.bad ? "red" : "muted"}">${esc(s.word)}</p>
@@ -595,7 +601,9 @@ function pairDlg() {
   open(`${closeBtn}<h3>Reconnect your server</h3><p class="muted">If your server was rebuilt from your 24 words, or lost track of this computer, run the install command on it again and paste the code it prints.</p>
     <pre class="code" id="codebox">${esc(serverCmd())}</pre><button class="btn o sm" type="button" data-act="copy">Copy command</button>
     <label for="p-c">Code from your server</label><input type="text" id="p-c" placeholder="bbpair1-…" autocomplete="off" spellcheck="false">
-    <div class="actions"><button class="btn" type="button" data-act="pair">Connect</button></div>`);
+    <div class="actions"><button class="btn" type="button" data-act="pair">Connect</button></div>
+    <label for="p-w">Or your 24 words</label><input type="text" id="p-w" autocomplete="off" spellcheck="false">
+    <div class="actions"><button class="btn o" type="button" data-act="pair-words">Get back in</button></div>`);
 }
 function codeDlg(title, text, note) {
   open(`${closeBtn}<h3>${esc(title)}</h3><p class="muted">${esc(note)}</p><pre class="code" id="codebox">${esc(text)}</pre><div class="actions"><button class="btn" type="button" data-act="copy">Copy</button></div>`);
@@ -786,6 +794,13 @@ document.addEventListener("click", async (e) => {
     case "enroll": enrollDlg(); return;
     case "enroll-for": enrollDlg(true); return;
     case "repair": pairDlg(); return;
+    case "pair-words": { const w = $("#p-w").value.trim().toLowerCase().split(/\s+/).filter(Boolean); if (w.length !== 24) { toast("That's " + w.length + " of 24 words.", true); return; } await run({ op: "pair-words", arg: w.join(" ") }, "Looking for your server…", () => "Connected."); return; }
+    case "replace": if (!armed(t, "Click again to take its place")) return; await run({ op: "replace", machine: m, arg: t.dataset.id }, "Taking over…", (x) => x); return;
+    case "use-here": if (!armed(t, "Click again: the old backup is replaced")) return; await run({ op: "use-here", machine: m, item: i }, "Saving…", (x) => x); return;
+    case "forget": if (!armed(t, "Click again to remove")) return; await run({ op: "forget", machine: m, arg: t.dataset.id }, "Removing…", (x) => x); return;
+    case "add-device": { const c = await run({ op: "add-device", machine: nodeName() }, "Making a code…", () => ""); if (c) codeDlg("Add a device", c, "Install Buddybackup on the other device, choose “I already use Buddybackup” and paste this. It works once, within a day. Whoever has it can manage your backups."); return; }
+    case "check-now": await run({ op: "check-now", machine: nodeName() }, "Checking every copy…", (x) => x); return;
+    case "keepass-all": { const r = await run({ op: "protect-keepass", machine: wizMachine || undefined }, "Protecting every KeePass database…", (x) => { const v = JSON.parse(x); return (v.added.length ? v.added.length + " KeePass folder" + (v.added.length === 1 ? " is" : "s are") + " protected now." : v.already ? "All of them were protected already." : "No KeePass databases found.") + (v.partial ? " There may be more: not every folder could be searched in time." : "") + v.failed.map(f => "\n" + f.machine + ": " + plain(f.why)).join(""); }); return; }
     case "pair": { const c = ($("#p-c") || {}).value || ""; if (!c.trim()) { toast("Paste the code your server printed.", true); return; } await run({ op: "pair", ticket: c.trim() }, "Connecting to your server…", () => "Connected."); return; }
     case "phrase-saved": if (!$("#w-ok").checked) { toast("Tick the box once you've written the words down.", true); return; } dlg().oncancel = null; await run({ op: "phrase-saved", machine: ob().server }, "…", () => ""); return;
     case "machine-command": return makeCommand(($("#e-nd") || {}).value || nodeName(), ($("#e-k") || {}).value || "");

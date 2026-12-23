@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/io/github/_20plays/Buddybackup">
+    <file alias="icons/scalable/actions/bb-attention-symbolic.svg">icons/bb-attention-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-backup-symbolic.svg">icons/bb-backup-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-done-symbolic.svg">icons/bb-done-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-partly-symbolic.svg">icons/bb-partly-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-safe-symbolic.svg">icons/bb-safe-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-sent-symbolic.svg">icons/bb-sent-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-todo-symbolic.svg">icons/bb-todo-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-unsafe-symbolic.svg">icons/bb-unsafe-symbolic.svg</file>
+    <file alias="icons/scalable/actions/bb-working-symbolic.svg">icons/bb-working-symbolic.svg</file>
+    <file alias="icons/scalable/apps/io.github._20plays.Buddybackup.svg">icons/io.github._20plays.Buddybackup.svg</file>
+  </gresource>
+</gresources>

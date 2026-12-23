@@ -3,6 +3,9 @@
 # and connected from the page; then KeePassXC and a loose-file set are protected, driven entirely through
 # the controller UI API (what the browser calls). Loopback only.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-desk.XXXXXX)"
 PIDS=""

@@ -2,6 +2,9 @@
 # A desktop (controller + node) and a "container" that runs an app: the container is set up with
 # the one command the controller page makes, then managed from the page. Loopback only.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
 T="$(mktemp -d -t bb-ctr.XXXXXX)"
 PIDS=""
@@ -15,9 +18,9 @@ mkdir -p "$T/h1" "$T/h2" "$T/h3"
 
 echo "== a server and a desktop, connected"
 S="$T/srv"
-HOME="$T/h3" BB_PAIR_ADDR=127.0.0.1:47890 "$BB" --home "$S" server --name srv > "$T/server.out" 2>&1 || { cat "$T/server.out"; fail "server"; }
+HOME="$T/h3" BB_PAIR_ADDR=127.0.0.1:47885 "$BB" --home "$S" server --name srv > "$T/server.out" 2>&1 || { cat "$T/server.out"; fail "server"; }
 PAIR="$(grep -o 'bbpair1-[A-Za-z0-9_-]*' "$T/server.out")"
-(HOME="$T/h3" BB_BIND=127.0.0.1:47890 "$BB" --home "$S" run > "$T/s.log" 2>&1 & echo $! > "$T/s.pid"); PIDS="$PIDS $(cat "$T/s.pid")"
+(HOME="$T/h3" BB_BIND=127.0.0.1:47885 "$BB" --home "$S" run > "$T/s.log" 2>&1 & echo $! > "$T/s.pid"); PIDS="$PIDS $(cat "$T/s.pid")"
 wait_for "$T/s.log" "listening on" || fail "server did not start"
 HOME="$T/h1" "$BB" --home "$D" setup > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup"; }
 (HOME="$T/h1" "$BB" --home "$D" run > "$T/d.log" 2>&1 & echo $! > "$T/d.pid"); PIDS="$PIDS $(cat "$T/d.pid")"
@@ -37,17 +40,17 @@ KEY="$(echo "$CMD" | sed -n 's/.*--key \([^ ]*\) .*/\1/p')"; CODE="$(echo "$CMD"
 post '{"op":"machine-command","machine":"srv","arg":"not-a-key"}' | grep -qi "public key" && pass "a wrong key is refused" || fail "bad key accepted"
 # A container's code only lets it back up: it can't be turned into control of the server.
 EVIL="$(post '{"op":"machine-command","machine":"srv"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["text"])' | sed -n 's/.*--node \([^ ]*\).*/\1/p')"
-R="$(HOME="$T/h3" "$BB" --home "$T/evil" ctl enroll "$EVIL" --name evil --addr 127.0.0.1:47890 2>&1 || true)"
+R="$(HOME="$T/h3" "$BB" --home "$T/evil" ctl enroll "$EVIL" --name evil --addr 127.0.0.1:47885 2>&1 || true)"
 echo "$R" | grep -qi "only lets a machine back up" && pass "a container's code can't enroll a controller" || { echo "$R"; fail "container code became a controller"; }
 
 echo "== inside the container: run that command"
-ADDR="127.0.0.1:47890"
+ADDR="127.0.0.1:47885"
 # the one-line installer, served from a local folder instead of GitHub
 case "$(uname -m)" in aarch64|arm64) A=aarch64;; *) A=x86_64;; esac
 REL="$T/rel/latest/download"; mkdir -p "$REL"; cp "$BB" "$REL/bb-$A-linux"; (cd "$REL" && sha256sum "bb-$A-linux" > "bb-$A-linux.sha256")
 HOME="$T/h2" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" --home "$C" connect --key "$KEY" --node "$CODE" --addr "$ADDR" > "$T/conn.out" 2>&1 || { cat "$T/conn.out"; fail "install + connect"; }
 [ -x "$T/h2/.local/bin/bb" ] && pass "installer put bb in place and checked its checksum" || fail "bb not installed"
-echo "garbage" > "$REL/bb-$A-linux"; HOME="$T/h3" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" > "$T/bad.out" 2>&1 && fail "installer accepted a bad download" || grep -q "checksum mismatch" "$T/bad.out" && pass "a corrupted download is refused"
+echo "garbage" > "$REL/bb-$A-linux"; HOME="$T/h3" BB_RELEASE_URL="file://$T/rel" sh "$(dirname "$0")/../install.sh" > "$T/bad.out" 2>&1 && fail "installer accepted a bad download" || grep -q "checksum mismatch" "$T/bad.out" && pass "a corrupted download is refused" || fail "not: a corrupted download is refused"
 TICKET="$(grep -o 'bbenr1-[A-Za-z0-9_-]*' "$T/conn.out" | tail -1)"
 [ -n "$TICKET" ] && pass "it printed a code to paste back" || fail "no ticket printed"
 [ "$(grep -c . "$T/conn.out")" -le 4 ] && pass "the installer output is short" || { cat "$T/conn.out"; fail "noisy installer"; }

@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/bb-core", "crates/bb"]
+members = ["crates/bb-core", "crates/bb", "crates/bb-app"]
+# The desktop app needs GTK 4 and libadwaita to build; servers and the core don't.
+default-members = ["crates/bb-core", "crates/bb"]
 
 [workspace.package]
 version = "0.1.0"

@@ -2,6 +2,9 @@
 # Signed member list, creator-only invites, removal, and the total-loss recovery flow:
 # everything of the owner is destroyed; the phrase + one friend rebuild it. Loopback only.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 # Never install or restart a real background service on the machine running the tests.
 export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
@@ -17,7 +20,7 @@ start() { # name home port
   for i in $(seq 1 50); do grep -q "node id" "$T/$1.log" 2>/dev/null && return; sleep 0.2; done
   cat "$T/$1.log"; fail "$1 did not start"
 }
-stop() { kill ${PID[$1]} 2>/dev/null || true; sleep 0.5; }
+stop() { kill ${PID[$1]} 2>/dev/null || true; for i in $(seq 1 40); do kill -0 ${PID[$1]} 2>/dev/null || break; sleep 0.25; done; }
 
 OH="$T/owner"; F1="$T/f1"; F2="$T/f2"; CH="$T/ctl"; LOST="$T/lost"; mkdir -p "$LOST"
 declare -A HOME_OF=([f1]="$F1" [f2]="$F2")
@@ -47,8 +50,9 @@ for n in f1:47832 f2:47833; do
 done
 pass "two friends joined with the owner's invites"
 "$BB" --home "$F1" node invite > "$T/o" 2>&1 && fail "a non-creator made an invite"
-grep -q "ask owner for an invite" "$T/o" && pass "only the creator can invite (by default)"
-[ "$("$BB" --home "$F1" node members | wc -l)" = 3 ] && pass "friend sees all 3 members (list signed by the owner)"
+grep -q "ask owner for an invite" "$T/o" && pass "only the creator can invite (by default)" || fail "not: only the creator can invite (by default)"
+for i in $(seq 1 40); do [ "$("$BB" --home "$F1" node members | wc -l)" = 3 ] && break; sleep 0.25; done
+[ "$("$BB" --home "$F1" node members | wc -l)" = 3 ] && pass "friend sees all 3 members (list signed by the owner)" || fail "not: friend sees all 3 members (list signed by the owner)"
 
 echo "== a stranger can't be slipped into the list"
 python3 - "$F1/group.json" <<'PY'
@@ -84,7 +88,7 @@ stop owner
 mv "$OH" "$LOST/owner-home"; mv "$T/ostore" "$LOST/ostore"; mv "$CH" "$LOST/ctl"; mv "$T/vw" "$LOST/vw"; mv "$T/id.txt" "$LOST/id.txt"
 BADPHRASE="$(echo "$PHRASE" | sed 's/^[a-z]*/zzzz/')"
 "$BB" --home "$T/stranger" recover --phrase "$BADPHRASE" --ticket x --store "$T/x" --name x > "$T/o" 2>&1 && fail "bad phrase accepted"
-grep -q "valid recovery phrase" "$T/o" && pass "a wrong phrase is refused with a clear message"
+grep -q "valid recovery phrase" "$T/o" && pass "a wrong phrase is refused with a clear message" || fail "not: a wrong phrase is refused with a clear message"
 TICKET="$("$BB" --home "$F1" node recovery-ticket 2>/dev/null)"
 RH="$T/rebuilt"
 "$BB" --home "$RH" recover --phrase "$PHRASE" --ticket "$TICKET" --store "$T/rstore" --name owner --addr 127.0.0.1:47832 | tee "$T/o"

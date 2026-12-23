@@ -5,16 +5,18 @@ on:
   pull_request:
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y sqlite3
+      - run: sudo apt-get update && sudo apt-get install -y sqlite3 libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin adwaita-icon-theme xvfb xauth dbus-daemon busybox bubblewrap
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - run: cargo build --locked
-      - run: for t in local m2 m3 m4 update recover group github desktop container; do ./tests/e2e-$t.sh; done
+      - run: cargo build --workspace --locked
+      # Ubuntu blocks unprivileged sandboxes, which the runit test uses.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - run: ./tests/run-all.sh

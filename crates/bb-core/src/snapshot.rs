@@ -222,6 +222,7 @@ pub fn create(
     // A dump-only plugin may have no data folder at all; then there is nothing to walk.
     let walk = data_dir.is_dir().then(|| {
         WalkDir::new(&data_dir)
+            .max_depth(manifest.source.depth())
             .follow_links(false)
             .sort_by_file_name()
     });

@@ -172,14 +172,27 @@ pub fn restore(
     match mode {
         Mode::VerifyOnly => {}
         Mode::ExtractTo(dest) => {
-            if dest.exists() {
+            let in_use = dest.exists() && (!dest.is_dir() || fs::read_dir(&dest)?.next().is_some());
+            if in_use {
+                // A password database is a file or two and belongs back in the folder it came
+                // from, whatever else is there. Never over a file that's already there.
                 anyhow::ensure!(
-                    dest.is_dir() && fs::read_dir(&dest)?.next().is_none(),
+                    dest.is_dir() && manifest.restore.extract_only,
                     "{} exists and is not empty; refusing to extract into it",
                     dest.display()
                 );
+                for ent in fs::read_dir(staging.path())? {
+                    let name = ent?.file_name();
+                    anyhow::ensure!(
+                        dest.join(&name).symlink_metadata().is_err(),
+                        "{} already has a {}. Move that one away first, or choose another folder. Nothing was changed",
+                        dest.display(),
+                        name.to_string_lossy()
+                    );
+                }
+            } else {
+                make_private_dir(&dest)?;
             }
-            make_private_dir(&dest)?;
             move_children(staging.path(), &dest)?;
         }
         Mode::InPlace => place_in_place(

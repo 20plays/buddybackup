@@ -63,6 +63,20 @@ pub struct Source {
     /// snapshot; a restore warns, or refuses in place, if the snapshot is from a newer app.
     #[serde(default)]
     pub version_cmd: Option<String>,
+    /// Only files directly in `data_dir`, not in folders inside it.
+    #[serde(default)]
+    pub shallow: bool,
+}
+
+impl Source {
+    /// How deep to look for files under `data_dir`.
+    pub fn depth(&self) -> usize {
+        if self.shallow {
+            1
+        } else {
+            usize::MAX
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

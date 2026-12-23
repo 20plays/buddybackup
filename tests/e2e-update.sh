@@ -2,6 +2,9 @@
 # Update management end to end: an agent and a node (separate homes, own copies of the
 # binary) are updated, refused, and rolled back from the controller. Loopback only.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 # Never install or restart a real background service on the machine running the tests.
 export BB_NO_SERVICE=1
 BB0="${BB:-$(dirname "$0")/../target/debug/bb}"
@@ -69,7 +72,7 @@ grep -q "app .*-> 0.9.0, back up" "$T/o" && grep -q "node .*-> 0.9.0, back up" "
 [ "$(grep -c "0.9.0" "$T/o")" -ge 2 ] || fail "both should now be 0.9.0"
 pass "agent then node updated, restarted in place, same node IDs"
 grep -q "running roles" "$T/agent.log" || fail "agent log missing"
-"$CTL" --home "$CH" ctl status app >/dev/null && pass "the updated agent still answers normal requests"
+"$CTL" --home "$CH" ctl status app >/dev/null && pass "the updated agent still answers normal requests" || fail "not: the updated agent still answers normal requests"
 sleep 3; grep -q "has settled" "$T/agent.log" && pass "new version settled" || fail "no settle message"
 
 # --- already current, and downgrades need --force -------------------------------------
@@ -87,13 +90,13 @@ cmp -s "$T/agent-bin/bb" "$BB0" || fail "agent binary is not the original after 
 pass "rollback restored the previous binary and restarted"
 
 # --- the same thing from the controller's web UI ---------------------------------------
-BB_RELEASE_API=file:///nonexistent "$CTL" --home "$CH" ui --port 47850 > "$T/ui.log" 2>&1 & PIDS="$PIDS $!"
+BB_RELEASE_API=file:///nonexistent "$CTL" --home "$CH" ui --port 47815 > "$T/ui.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 1 30); do grep -q "Controller UI" "$T/ui.log" 2>/dev/null && break; sleep 0.2; done
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"
 [ -n "$TOK" ] || fail "ui did not print its link"
-U=http://127.0.0.1:47850
+U=http://127.0.0.1:47815
 [ "$(curl -s -o /dev/null -w '%{http_code}' $U/api/overview)" = 401 ] && pass "UI API refuses calls without the token" || fail "no token accepted"
-[ "$(curl -s -o /dev/null -w '%{http_code}' -H "x-bb-token: $TOK" -H 'Host: evil.example:47850' $U/api/overview)" = 403 ] && pass "UI refuses a foreign Host header (DNS rebinding)" || fail "foreign host accepted"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H "x-bb-token: $TOK" -H 'Host: evil.example:47815' $U/api/overview)" = 403 ] && pass "UI refuses a foreign Host header (DNS rebinding)" || fail "foreign host accepted"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H "x-bb-token: $TOK" -H 'Origin: http://evil.example' $U/api/overview)" = 403 ] && pass "UI refuses a foreign Origin" || fail "foreign origin accepted"
 curl -s -H "x-bb-token: $TOK" $U/api/overview > "$T/ov.json"
 python3 - "$T/ov.json" "$V1" <<'PY' || fail "overview wrong"
@@ -119,9 +122,9 @@ echo '{"tag_name":"v0.9.5"}' > "$REL/latest.json"
 # A test signing key (test builds accept BB_RELEASE_PUBKEY; release builds only trust the built-in key).
 RPK="$("$BB0" release keygen --out "$T/relkey" | tail -1)"; export BB_RELEASE_PUBKEY="$RPK"
 "$BB0" release keygen --out "$T/otherkey" >/dev/null
-BB_RELEASE_API="file://$REL/latest.json" BB_RELEASE_URL="file://$REL" BB_UPDATE_ANY_TARGET=1 "$CTL" --home "$CH" ui --port 47851 > "$T/ui2.log" 2>&1 & PIDS="$PIDS $!"
+BB_RELEASE_API="file://$REL/latest.json" BB_RELEASE_URL="file://$REL" BB_UPDATE_ANY_TARGET=1 "$CTL" --home "$CH" ui --port 47816 > "$T/ui2.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 1 30); do grep -q "Controller UI" "$T/ui2.log" 2>/dev/null && break; sleep 0.2; done
-TOK2="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui2.log" | head -1)"; U2=http://127.0.0.1:47851
+TOK2="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui2.log" | head -1)"; U2=http://127.0.0.1:47816
 post2() { curl -s -H "x-bb-token: $TOK2" -H 'content-type: application/json' -d "$1" $U2/api/do; }
 sleep 1
 curl -s -H "x-bb-token: $TOK2" $U2/api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["controller"]["latest"]=="0.9.5", d["controller"]; assert all(m["relation"]=="behind" for m in d["machines"] if "info" in m), [m.get("relation") for m in d["machines"]]' && pass "the page knows the newest release and marks every machine behind it" || fail "latest not known"

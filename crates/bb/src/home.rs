@@ -109,6 +109,15 @@ pub struct ItemCfg {
     /// 6-hour undo window, so it can be brought back; then it is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<u64>,
+    /// There is already a backup of this from an earlier computer, and its files haven't been
+    /// brought back here yet. Nothing is backed up until they are (or the owner says to use
+    /// what is here), so an empty folder can't replace the only good copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub await_restore: bool,
+    /// Only files directly in the folder, not in folders inside it (each KeePass folder found
+    /// is its own item).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shallow: bool,
 }
 
 impl ItemCfg {
@@ -124,6 +133,8 @@ impl ItemCfg {
             watch: false,
             hooks: None,
             stopped_at: None,
+            await_restore: false,
+            shallow: false,
         }
     }
 
@@ -143,11 +154,12 @@ impl ItemCfg {
             state_dir: home.0.join("files"),
             repos_mode: self.repos_mode.clone(),
             hooks: self.hooks.clone(),
+            shallow: self.shallow,
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Controller {
     pub id: String,
     pub name: String,
@@ -156,6 +168,12 @@ pub struct Controller {
     /// or reconfigure anything). A compromised app container must not be able to take over the node.
     #[serde(default = "controller_kind")]
     pub kind: String,
+    /// For a device: the ID its own computer backs up with (a device has two identities).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// Allowed because this computer's server says so, not enrolled here directly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub via_server: bool,
 }
 
 fn controller_kind() -> String {
@@ -204,12 +222,27 @@ impl Home {
     /// Run `f` while holding this install's lock, so `bb run`, `bb ui` and the CLI never
     /// lose each other's changes to the same file (read, change, write).
     pub fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        // Taken again further down on the same thread (a change made of smaller ones): it is
+        // already ours.
+        thread_local!(static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(vec![]) });
+        struct Held;
+        impl Drop for Held {
+            fn drop(&mut self) {
+                HELD.with(|h| h.borrow_mut().pop());
+            }
+        }
+        let path = self.p(".lock");
+        if HELD.with(|h| h.borrow().contains(&path)) {
+            return f();
+        }
         let lf = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(self.p(".lock"))?;
+            .open(&path)?;
         lf.lock()?;
+        HELD.with(|h| h.borrow_mut().push(path));
+        let _held = Held;
         let r = f();
         let _ = lf.unlock();
         r
@@ -280,37 +313,41 @@ impl Home {
         }
         let cid = self.controller_key()?.public().to_string();
         let me = self.secret_key()?.public().to_string();
-        let mut cs = self.controllers();
-        if !cs.iter().any(|c| c.id == cid) {
-            cs.push(Controller {
-                id: cid,
-                name: "this computer".into(),
-                kind: "controller".into(),
-            });
-            self.save_controllers(&cs)?;
-        }
-        let addr = fs::read_to_string(self.p("local-addr"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let mut ags = self.agents();
-        match ags.iter_mut().find(|a| a.id == me) {
-            Some(a) => {
-                if a.addr != addr {
-                    a.addr = addr;
+        self.locked(|| {
+            let mut cs = self.controllers();
+            if !cs.iter().any(|c| c.id == cid) {
+                cs.push(Controller {
+                    id: cid,
+                    name: "this computer".into(),
+                    kind: "controller".into(),
+                    machine: None,
+                    via_server: false,
+                });
+                self.save_controllers(&cs)?;
+            }
+            let addr = fs::read_to_string(self.p("local-addr"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut ags = self.agents();
+            match ags.iter_mut().find(|a| a.id == me) {
+                Some(a) => {
+                    if a.addr != addr {
+                        a.addr = addr;
+                        self.save_agents(&ags)?;
+                    }
+                }
+                None => {
+                    ags.push(AgentRef {
+                        name: "this computer".into(),
+                        id: me,
+                        addr,
+                    });
                     self.save_agents(&ags)?;
                 }
             }
-            None => {
-                ags.push(AgentRef {
-                    name: "this computer".into(),
-                    id: me,
-                    addr,
-                });
-                self.save_agents(&ags)?;
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Install a node key derived elsewhere (recovery). Refuses to replace a different one.
@@ -364,6 +401,35 @@ impl Home {
             &self.p("controllers.json"),
             &serde_json::to_string_pretty(v)?,
         )
+    }
+
+    /// Do as this computer's server says about who may manage it: let its devices in, and
+    /// refuse the ones it took off. Devices enrolled here directly stay unless they were
+    /// taken off by name; this computer's own app always stays.
+    pub fn follow_roster(&self, r: &crate::fleet::Roster) -> Result<()> {
+        let own = self.controller_key()?.public().to_string();
+        self.locked(|| {
+            let old = self.controllers();
+            let mut cs = old.clone();
+            cs.retain(|c| {
+                c.id == own
+                    || c.is_agent()
+                    || !(r.revoked.contains(&c.id)
+                        || c.via_server && !r.controllers.iter().any(|x| x.id == c.id))
+            });
+            for c in &r.controllers {
+                if !c.is_agent() && !cs.iter().any(|x| x.id == c.id) {
+                    cs.push(Controller {
+                        via_server: true,
+                        ..c.clone()
+                    });
+                }
+            }
+            if cs != old {
+                self.save_controllers(&cs)?;
+            }
+            Ok(())
+        })
     }
 
     pub fn tickets(&self) -> Vec<Ticket> {

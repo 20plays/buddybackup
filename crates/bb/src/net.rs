@@ -68,6 +68,14 @@ pub enum Req {
     Resume {
         item: String,
     },
+    /// Take over what another computer protected (from 0.5).
+    Adopt {
+        items: Vec<crate::fleet::SetupItem>,
+    },
+    /// An item that is waiting for its files: start backing up what is here instead (from 0.5).
+    UseHere {
+        item: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -95,6 +103,12 @@ pub struct NewItem {
     pub github_account: Option<String>,
     #[serde(default)]
     pub github_token: Option<String>,
+    /// There is a backup of this from an earlier computer: don't back up until its files are back.
+    #[serde(default)]
+    pub await_restore: bool,
+    /// Only the files directly in the folder.
+    #[serde(default)]
+    pub shallow: bool,
 }
 
 /// The rest of what can be changed about an item after it was added.
@@ -207,6 +221,12 @@ pub enum Resp {
         attention: Vec<String>,
         #[serde(default)]
         health: Vec<crate::sched::ItemHealth>,
+        /// Its server couldn't be asked; what is shown about copies is from the last time.
+        #[serde(default)]
+        server_error: Option<String>,
+        /// What is being backed up right now.
+        #[serde(default)]
+        running: Option<String>,
     },
     Health(Vec<crate::sched::ItemHealth>),
     Text(String),
@@ -346,6 +366,11 @@ struct Ctl {
     ep: Endpoint,
     /// The node in this same process, if this install has the node role.
     node: Option<Node>,
+    /// Who may manage this computer, kept in step with its server.
+    follow: Arc<crate::fleet::Follow>,
+    /// What the server last said, for when it can't be asked.
+    last_node: Arc<std::sync::Mutex<Option<NodeStatus>>>,
+    running: Arc<std::sync::Mutex<Option<String>>>,
     /// One backup at a time per agent (manual and scheduled).
     busy: Arc<tokio::sync::Mutex<()>>,
 }
@@ -381,6 +406,7 @@ pub async fn run(home: Home) -> Result<()> {
             node::OWNER_ALPN.to_vec(),
             node::PEER_ALPN.to_vec(),
             node::JOIN_ALPN.to_vec(),
+            crate::fleet::REGAIN_ALPN.to_vec(),
         ]);
     }
     // Scratch files left by a crash may hold decrypted data: clear them before anything else.
@@ -391,6 +417,10 @@ pub async fn run(home: Home) -> Result<()> {
         home::clear_dir(&store.join("fetch")); // older versions kept fetched copies here
     }
     let ep = endpoint(&home, alpns).await?;
+    let follow = crate::fleet::Follow::new(home.clone(), ep.clone());
+    if agent {
+        follow.spawn();
+    }
     let mut rb = Router::builder(ep.clone()).accept(
         ENROLL_ALPN,
         Enroll {
@@ -400,7 +430,7 @@ pub async fn run(home: Home) -> Result<()> {
     );
     rb = rb.accept(
         crate::update::UPDATE_ALPN,
-        crate::update::UpdateHandler(home.clone()),
+        crate::update::UpdateHandler(home.clone(), follow.clone()),
     );
     crate::update::spawn_settle(home.clone());
     let mut local_node = None;
@@ -410,7 +440,11 @@ pub async fn run(home: Home) -> Result<()> {
         rb = rb
             .accept(node::OWNER_ALPN, node::OwnerHandler(n.clone()))
             .accept(node::PEER_ALPN, node::PeerHandler(n.clone()))
-            .accept(node::JOIN_ALPN, node::JoinHandler(n.clone()));
+            .accept(node::JOIN_ALPN, node::JoinHandler(n.clone()))
+            .accept(
+                crate::fleet::REGAIN_ALPN,
+                crate::fleet::RegainHandler(n.clone()),
+            );
         local_node = Some(n);
     }
     // Automatic updates wait for these to be free before restarting.
@@ -423,6 +457,9 @@ pub async fn run(home: Home) -> Result<()> {
             home: home.clone(),
             ep: ep.clone(),
             node: local_node,
+            follow,
+            last_node: Arc::default(),
+            running: Arc::default(),
             busy: Arc::new(tokio::sync::Mutex::new(())),
         };
         // The agent's lock first: a backup holds it and then waits for the node's (the put syncs),
@@ -472,12 +509,7 @@ impl ProtocolHandler for Ctl {
         let peer = conn.remote_id().to_string();
         // Authenticate by node ID before reading a single byte. Agents linked to a node on this
         // install are listed too, but they may not manage this machine's agent role.
-        if !self
-            .home
-            .controllers()
-            .iter()
-            .any(|c| c.id == peer && !c.is_agent())
-        {
+        if !self.follow.allowed(&peer).await {
             eprintln!("refused a stranger ({})", &peer[..8]);
             conn.close(1u32.into(), b"not enrolled");
             return Ok(());
@@ -504,6 +536,51 @@ impl ProtocolHandler for Ctl {
 }
 
 impl Ctl {
+    /// One automatic test restore, if one is due: fetch the backup the way a restore would,
+    /// decrypt and unpack it, and run the app's own integrity checks. Nothing live is touched.
+    async fn verify_one(&self) {
+        let Ok(cfg) = self.home.agent_cfg() else {
+            return;
+        };
+        let runs = sched::load(&self.home);
+        let st = self.last_node.lock().unwrap().clone();
+        let size = |n: &str| {
+            st.as_ref()?
+                .items
+                .iter()
+                .find(|c| c.name == n)?
+                .state
+                .current
+                .as_ref()
+                .map(|c| c.size)
+        };
+        let now = home::now();
+        let Some(it) = cfg.items.iter().find(|i| {
+            runs.get(&i.name)
+                .is_some_and(|r| sched::verify_due(i, r, size(&i.name), now))
+        }) else {
+            return;
+        };
+        if cfg.node.is_none() && cfg.identity.is_none() {
+            return; // nothing here can decrypt
+        }
+        let r = self
+            .restore(&cfg, &it.name, RestoreKind::Verify, Which::Current)
+            .await;
+        if let Err(e) = r {
+            let e = format!("{e:#}");
+            eprintln!("test restore of `{}`: {e}", it.name);
+            if e.contains("doesn't hold the group key") {
+                // This server can't decrypt for us: not a fault, and not worth asking hourly.
+                sched::update(&self.home, &it.name, |r| {
+                    r.verify_try = Some(now + 7 * 86400);
+                });
+            } else {
+                sched::record_verify_failed(&self.home, &it.name, &e);
+            }
+        }
+    }
+
     async fn handle(&self, req: Req) -> Resp {
         match self.handle_inner(req).await {
             Ok(r) => r,
@@ -600,6 +677,19 @@ impl Ctl {
                     tokio::task::spawn_blocking(move || resume_item(&home, &item)).await??,
                 ))
             }
+            Req::Adopt { items } => {
+                let home = self.home.clone();
+                Ok(Resp::Text(
+                    tokio::task::spawn_blocking(move || crate::fleet::adopt(&home, items))
+                        .await??,
+                ))
+            }
+            Req::UseHere { item } => {
+                restored(&self.home, &item)?;
+                Ok(Resp::Text(format!(
+                    "`{item}` is backed up from what's on this computer now. The earlier backup is replaced by the next one."
+                )))
+            }
             Req::Files { item, op } => {
                 let it = cfg
                     .items
@@ -623,6 +713,7 @@ impl Ctl {
         let health = sched::health(&self.home, &cfg.items);
         let attention = sched::attention(&health);
         let version = crate::version::current().to_string();
+        let running = self.running.lock().unwrap().clone();
         let Some(link) = cfg.node.clone() else {
             let watch: Vec<bool> = cfg
                 .items
@@ -655,12 +746,31 @@ impl Ctl {
                 warnings: vec![],
                 attention,
                 health,
+                server_error: None,
+                running,
             });
         };
-        let st = match self.node_call(&link, OwnerReq::Status, None, None).await? {
-            OwnerResp::Status(s) => s,
-            OwnerResp::Err(e) => bail!("{e}"),
-            _ => bail!("unexpected answer from the node"),
+        let asked = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.node_call(&link, OwnerReq::Status, None, None),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("the node took too long to answer")));
+        let (st, server_error) = match asked {
+            Ok(OwnerResp::Status(s)) => {
+                *self.last_node.lock().unwrap() = Some(s.clone());
+                (s, None)
+            }
+            // The schedule and health here are still worth showing.
+            r => {
+                let e = match r {
+                    Err(e) => format!("{e:#}"),
+                    Ok(OwnerResp::Err(e)) => e,
+                    Ok(_) => "unexpected answer from the node".into(),
+                };
+                let last = self.last_node.lock().unwrap().clone();
+                (last.unwrap_or_default(), Some(e))
+            }
         };
         let mut warnings = st.warnings.clone();
         for i in &cfg.items {
@@ -687,13 +797,27 @@ impl Ctl {
             warnings,
             attention,
             health,
+            server_error,
+            running,
         })
     }
 
     /// Back up one item now, to the folder or the node. Shared by the controller and the scheduler.
     pub async fn run_backup(&self, item: &str) -> Result<BackupSummary> {
         let _g = self.busy.lock().await;
+        // Not a failed backup: nothing is wrong, it is waiting for the owner.
+        ensure!(
+            !self
+                .home
+                .agent_cfg()?
+                .items
+                .iter()
+                .any(|i| i.name == item && i.await_restore),
+            "Get your files back first: `{item}` has a backup from before, and backing up now would replace it with what is on this computer. Restore it, or choose to start from what is here"
+        );
+        *self.running.lock().unwrap() = Some(item.to_string());
         let r = self.backup_inner(item).await;
+        *self.running.lock().unwrap() = None;
         sched::record_backup(&self.home, item, &r);
         r
     }
@@ -775,6 +899,12 @@ impl Ctl {
             .with_context(|| format!("this agent has no item `{item}`"))?;
         let spec = it.spec(&self.home);
         let verify = matches!(kind, RestoreKind::Verify);
+        // Its files are back where they are backed up from.
+        let home_again = match &kind {
+            RestoreKind::InPlace => true,
+            RestoreKind::Extract(p) => Some(p) == it.data_dir.as_ref(),
+            _ => false,
+        };
         let r = match (&cfg.node, &cfg.identity) {
             (None, None) => bail!("{NO_KEY}"),
             (None, Some(idp)) => {
@@ -855,6 +985,9 @@ impl Ctl {
         if verify {
             sched::record_verify(&self.home, item);
         }
+        if it.await_restore && home_again {
+            restored(&self.home, item)?;
+        }
         Ok(r)
     }
 }
@@ -865,6 +998,20 @@ fn expand_home(p: &Path) -> std::path::PathBuf {
         (Ok(rest), Some(h)) => Path::new(&h).join(rest),
         _ => p.to_path_buf(),
     }
+}
+
+/// An item's files are back (or the owner wants what is here): back it up again from now on.
+fn restored(home: &Home, item: &str) -> Result<()> {
+    home.edit_config(|cfg| {
+        let a = cfg.agent.as_mut().context("this machine runs no agent")?;
+        let it = a
+            .items
+            .iter_mut()
+            .find(|i| i.name == item)
+            .with_context(|| format!("no item `{item}`"))?;
+        it.await_restore = false;
+        Ok(())
+    })
 }
 
 /// Item names: letters, digits, - and _, and not one of bb's own.
@@ -945,6 +1092,8 @@ fn add_item(home: &Home, n: NewItem) -> Result<String> {
         it.files = files;
         it.every_secs = n.every_secs;
         it.watch = n.watch;
+        it.await_restore = n.await_restore;
+        it.shallow = n.shallow;
         it.repos_mode = n.repos.clone();
         it.hooks = n.docker.as_deref().map(bb_core::ops::HookOverride::docker);
         a.items.push(it);
@@ -1244,6 +1393,7 @@ fn spawn_scheduler(ctl: Ctl) {
                     }
                 }
             }
+            ctl.verify_one().await;
             tokio::time::sleep(Duration::from_secs(tick)).await;
         }
     });
@@ -1337,8 +1487,9 @@ impl Enroll {
             };
             let mut cs = home.controllers();
             cs.retain(|c| c.id != peer);
-            cs.push(Controller { id: peer.clone(), name: req.name.clone(), kind: kind.into() });
+            cs.push(Controller { id: peer.clone(), name: req.name.clone(), kind: kind.into(), machine: None, via_server: false });
             home.save_controllers(&cs)?;
+            crate::fleet::welcome_back(&home, &peer)?;
             // Only a ticket made by the very machine that is linking is kept for the owner.
             if let Some(back) = req.back.as_deref().filter(|_| kind == "agent") {
                 if ticket_issuer(back).is_ok_and(|id| id == peer) {

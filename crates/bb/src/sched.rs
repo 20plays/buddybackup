@@ -26,6 +26,15 @@ pub struct Run {
     /// An alert went out that this item is failing (so the next one says it's fixed, once).
     #[serde(default)]
     pub alerted: bool,
+    /// The first good backup (the first automatic test restore comes shortly after it).
+    #[serde(default)]
+    pub first_ok: Option<u64>,
+    /// The last automatic test restore that was tried, and what was wrong with the backup if
+    /// it failed (not: the server being out of reach).
+    #[serde(default)]
+    pub verify_try: Option<u64>,
+    #[serde(default)]
+    pub verify_err: Option<String>,
 }
 
 /// What, if anything, to tell the owner after a backup: (title, message, urgent).
@@ -103,6 +112,7 @@ pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>)
         match r {
             Ok(s) => {
                 run.last_ok = Some(now);
+                run.first_ok.get_or_insert(now);
                 run.last_err = None;
                 run.fails = 0;
                 run.outcome = Some(s.outcome.as_str().to_string());
@@ -132,7 +142,76 @@ pub fn record_backup(home: &Home, item: &str, r: &anyhow::Result<BackupSummary>)
 
 pub fn record_verify(home: &Home, item: &str) {
     let now = home::now();
-    update(home, item, |r| r.last_verified = Some(now));
+    update(home, item, |r| {
+        r.last_verified = Some(now);
+        r.verify_try = Some(now);
+        r.verify_err = None;
+    });
+}
+
+fn env_secs(k: &str, default: u64) -> u64 {
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+/// Whether to try a test restore by itself now: soon after the first backup, then weekly
+/// (monthly for very big ones). A backup nobody ever restored is only a hope.
+pub fn verify_due(it: &ItemCfg, r: &Run, size: Option<u64>, now: u64) -> bool {
+    if it.await_restore || it.is_stopped() || r.held.is_some() || r.fails > 0 {
+        return false;
+    }
+    let Some(first) = r.first_ok.or(r.last_ok) else {
+        return false;
+    };
+    let week = env_secs("BB_VERIFY_SECS", 7 * 86400);
+    let every = if size.is_some_and(|s| s > 10_000_000_000) {
+        week * 4
+    } else {
+        week
+    };
+    let wait = env_secs("BB_VERIFY_FIRST", 300);
+    match (r.last_verified, r.verify_try) {
+        // It didn't work out last time: again in an hour (at most the usual interval).
+        (v, Some(t)) if v != Some(t) => now.saturating_sub(t) >= every.min(3600),
+        (Some(v), _) => now.saturating_sub(v) >= every,
+        (None, _) => now.saturating_sub(first) >= wait,
+    }
+}
+
+/// An automatic test restore didn't work. Out of reach is not a verdict on the backup.
+pub fn record_verify_failed(home: &Home, item: &str, err: &str) {
+    let now = home::now();
+    let unreachable = [
+        "reach",
+        "answer",
+        "unreachable",
+        "timed out",
+        "stalled",
+        "connection",
+    ]
+    .iter()
+    .any(|w| err.contains(w));
+    let mut news = false;
+    update(home, item, |r| {
+        r.verify_try = Some(now);
+        if !unreachable {
+            news = r.verify_err.is_none();
+            r.verify_err = Some(err.to_string());
+        }
+    });
+    if news {
+        crate::alerts::notify(
+            home,
+            &format!("The backup of {item} failed its test"),
+            &format!(
+                "A test restore of {item} on {} didn't work: {err}. Open Buddybackup and back it up again.",
+                crate::alerts::machine()
+            ),
+            true,
+        );
+    }
 }
 
 pub fn clear_notes(home: &Home, item: &str) {
@@ -142,7 +221,7 @@ pub fn clear_notes(home: &Home, item: &str) {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemHealth {
     pub name: String,
-    /// "ok", "never", "failing", "overdue" or "held".
+    /// "ok", "never", "failing", "overdue", "held" or "waiting" (for its files to be restored).
     pub status: String,
     pub every_secs: Option<u64>,
     pub last_ok_age: Option<u64>,
@@ -150,6 +229,9 @@ pub struct ItemHealth {
     pub last_err: Option<String>,
     pub held: Option<String>,
     pub notes: Vec<String>,
+    /// The last test restore failed, and why.
+    #[serde(default)]
+    pub verify_err: Option<String>,
 }
 
 pub fn health(home: &Home, items: &[ItemCfg]) -> Vec<ItemHealth> {
@@ -160,7 +242,9 @@ pub fn health(home: &Home, items: &[ItemCfg]) -> Vec<ItemHealth> {
         .map(|it| {
             let r = runs.get(&it.name).cloned().unwrap_or_default();
             let age = r.last_ok.map(|t| now.saturating_sub(t));
-            let status = if r.held.is_some() {
+            let status = if it.await_restore {
+                "waiting"
+            } else if r.held.is_some() {
                 "held"
             } else if r.fails > 0 {
                 "failing"
@@ -180,6 +264,7 @@ pub fn health(home: &Home, items: &[ItemCfg]) -> Vec<ItemHealth> {
                 last_err: r.last_err,
                 held: r.held,
                 notes: r.notes,
+                verify_err: r.verify_err,
             }
         })
         .collect()
@@ -191,9 +276,13 @@ pub fn attention(h: &[ItemHealth]) -> Vec<String> {
     for i in h {
         match i.status.as_str() {
             "held" => out.push(format!("`{}` is paused: {}. If that's expected, let it go ahead (`bb ctl files <agent> {} confirm`)", i.name, i.held.clone().unwrap_or_default(), i.name)),
+            "waiting" => out.push(format!("`{}` has a backup from an earlier computer. Get your files back, then it's protected again (until then the old backup is kept as it is)", i.name)),
             "failing" => out.push(format!("`{}` backup is failing: {}", i.name, i.last_err.clone().unwrap_or_default())),
             "overdue" => out.push(format!("`{}` is overdue: last good backup {}", i.name, crate::ago(i.last_ok_age.unwrap_or(0)))),
             _ => {}
+        }
+        if let Some(e) = &i.verify_err {
+            out.push(format!("`{}`: the test restore failed: {e}", i.name));
         }
         for n in &i.notes {
             out.push(format!("`{}`: {n}", i.name));
@@ -219,7 +308,7 @@ pub fn due(it: &ItemCfg, r: &Run, now: u64, watchable: bool) -> bool {
     let Some(every) = effective_every(it, watchable) else {
         return false;
     };
-    if r.held.is_some() {
+    if r.held.is_some() || it.await_restore {
         return false; // waiting for the owner; don't pile up runs
     }
     // After a failure wait a while (at most the interval, at most 5 minutes) before retrying.

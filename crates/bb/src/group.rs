@@ -396,39 +396,41 @@ impl State {
 /// Take a group someone sent us: a newer base list if the pinned creator signed it, plus any
 /// valid settings and records. Returns whether anything changed.
 pub fn adopt(home: &Home, members: Vec<Member>, meta: GroupMeta, extra: Extra) -> Result<bool> {
-    let Some(mut st) = State::load(home) else {
-        bail!("this node hasn't joined a group yet");
-    };
-    ensure!(
-        st.meta.creator == meta.creator,
-        "that list is from a different group creator; ignoring it"
-    );
-    let mut changed = false;
-    if meta.version > st.meta.version {
-        verify(&meta, &members)?;
-        st.base = members
-            .into_iter()
-            .map(|m| Member { addr: None, ..m })
-            .collect();
-        st.meta = meta;
-        changed = true;
-    }
-    changed |= st.merge_extra(extra);
-    if changed {
-        let me = home.secret_key()?.public().to_string();
-        if !st.effective().iter().any(|m| m.id == me) {
-            // We were removed (or our own leave came back to us): carry on as a group of one.
-            let name = home
-                .members()
+    home.locked(|| {
+        let Some(mut st) = State::load(home) else {
+            bail!("this node hasn't joined a group yet");
+        };
+        ensure!(
+            st.meta.creator == meta.creator,
+            "that list is from a different group creator; ignoring it"
+        );
+        let mut changed = false;
+        if meta.version > st.meta.version {
+            verify(&meta, &members)?;
+            st.base = members
                 .into_iter()
-                .find(|m| m.id == me)
-                .map_or("me".into(), |m| m.name);
-            first_list(home, &name)?;
-            return Ok(true);
+                .map(|m| Member { addr: None, ..m })
+                .collect();
+            st.meta = meta;
+            changed = true;
         }
-        st.save(home)?;
-    }
-    Ok(changed)
+        changed |= st.merge_extra(extra);
+        if changed {
+            let me = home.secret_key()?.public().to_string();
+            if !st.effective().iter().any(|m| m.id == me) {
+                // We were removed (or our own leave came back to us): carry on as a group of one.
+                let name = home
+                    .members()
+                    .into_iter()
+                    .find(|m| m.id == me)
+                    .map_or("me".into(), |m| m.name);
+                first_list(home, &name)?;
+                return Ok(true);
+            }
+            st.save(home)?;
+        }
+        Ok(changed)
+    })
 }
 
 /// Joining or recovering: take a whole group, rooted at `creator`, that must include `me`.
@@ -439,29 +441,31 @@ pub fn adopt_fresh(
     extra: Extra,
     creator: &str,
 ) -> Result<State> {
-    ensure!(
-        meta.creator == creator,
-        "the list isn't from the group creator it should be from; refusing"
-    );
-    verify(&meta, &members)?;
-    let mut st = State {
-        base: members
-            .into_iter()
-            .map(|m| Member { addr: None, ..m })
-            .collect(),
-        meta,
-        extra: Extra::default(),
-    };
-    st.merge_extra(extra);
-    let me = home.secret_key()?.public().to_string();
-    ensure!(
-        st.effective().iter().any(|m| m.id == me),
-        "the group doesn't list this node"
-    );
-    // A fresh start: forget any addresses from a group we were in before.
-    home.save_members(&[])?;
-    st.save(home)?;
-    Ok(st)
+    home.locked(|| {
+        ensure!(
+            meta.creator == creator,
+            "the list isn't from the group creator it should be from; refusing"
+        );
+        verify(&meta, &members)?;
+        let mut st = State {
+            base: members
+                .into_iter()
+                .map(|m| Member { addr: None, ..m })
+                .collect(),
+            meta,
+            extra: Extra::default(),
+        };
+        st.merge_extra(extra);
+        let me = home.secret_key()?.public().to_string();
+        ensure!(
+            st.effective().iter().any(|m| m.id == me),
+            "the group doesn't list this node"
+        );
+        // A fresh start: forget any addresses from a group we were in before.
+        home.save_members(&[])?;
+        st.save(home)?;
+        Ok(st)
+    })
 }
 
 /// Recovery on a rebuilt machine: accept the group a friend holds, as long as its base list is
@@ -539,73 +543,79 @@ fn make_charter(
 /// Creator only: edit the list in effect and sign it as the new base list. Anyone it brings
 /// back after a removal or leave is re-admitted with a signed record.
 pub fn change(home: &Home, f: impl FnOnce(&mut Vec<Member>) -> Result<()>) -> Result<State> {
-    let mut st = State::load(home).context("this node has no group yet")?;
-    let mut members = st.effective();
-    f(&mut members)?;
-    let version = st.meta.version + 1;
-    let key = home.secret_key()?;
-    let gone = st.removed();
-    for m in members.iter().filter(|m| gone.contains(&m.id)) {
-        let r = make_record(
-            &key,
-            &st.meta.creator.clone(),
-            version,
-            Kind::Readmit,
-            &m.id,
-            "",
-        );
-        st.extra.records.push(r);
-    }
-    st.meta = sign(home, version, &members)?;
-    st.base = members;
-    st.save(home)?;
-    Ok(st)
+    home.locked(|| {
+        let mut st = State::load(home).context("this node has no group yet")?;
+        let mut members = st.effective();
+        f(&mut members)?;
+        let version = st.meta.version + 1;
+        let key = home.secret_key()?;
+        let gone = st.removed();
+        for m in members.iter().filter(|m| gone.contains(&m.id)) {
+            let r = make_record(
+                &key,
+                &st.meta.creator.clone(),
+                version,
+                Kind::Readmit,
+                &m.id,
+                "",
+            );
+            st.extra.records.push(r);
+        }
+        st.meta = sign(home, version, &members)?;
+        st.base = members;
+        st.save(home)?;
+        Ok(st)
+    })
 }
 
 /// On the creator's node: sign what is in effect as the new base list, so older versions see it
 /// too. Returns the new state if anything changed.
 pub fn fold(home: &Home) -> Result<Option<State>> {
-    let Some(mut st) = State::load(home) else {
-        return Ok(None);
-    };
-    let me = home.secret_key()?.public().to_string();
-    if st.meta.creator != me {
-        return Ok(None);
-    }
-    // Co-sign removals made by appointed people, so they hold even if the creator later stops
-    // appointing whoever made them (leaves are signed by the leaver and always hold).
-    let key = home.secret_key()?;
-    let mut endorsed = false;
-    for id in st.removed() {
-        let mine = st.extra.records.iter().any(|r| {
-            r.id == id
-                && ((r.kind == Kind::Remove && r.by == me) || (r.kind == Kind::Leave && r.by == id))
-        });
-        if !mine {
-            let r = make_record(&key, &me, st.meta.version, Kind::Remove, &id, "");
-            st.extra.records.push(r);
-            endorsed = true;
+    home.locked(|| {
+        let Some(mut st) = State::load(home) else {
+            return Ok(None);
+        };
+        let me = home.secret_key()?.public().to_string();
+        if st.meta.creator != me {
+            return Ok(None);
         }
-    }
-    let names = |v: &[Member]| {
-        let mut k: Vec<(String, String)> =
-            v.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
-        k.sort();
-        k
-    };
-    if names(&st.effective()) == names(&st.base) {
-        if endorsed {
-            st.save(home)?;
-            return Ok(Some(st));
+        // Co-sign removals made by appointed people, so they hold even if the creator later stops
+        // appointing whoever made them (leaves are signed by the leaver and always hold).
+        let key = home.secret_key()?;
+        let mut endorsed = false;
+        for id in st.removed() {
+            let mine = st.extra.records.iter().any(|r| {
+                r.id == id
+                    && ((r.kind == Kind::Remove && r.by == me)
+                        || (r.kind == Kind::Leave && r.by == id))
+            });
+            if !mine {
+                let r = make_record(&key, &me, st.meta.version, Kind::Remove, &id, "");
+                st.extra.records.push(r);
+                endorsed = true;
+            }
         }
-        return Ok(None);
-    }
-    st.save(home)?;
-    change(home, |_| Ok(())).map(Some)
+        let names = |v: &[Member]| {
+            let mut k: Vec<(String, String)> =
+                v.iter().map(|m| (m.id.clone(), m.name.clone())).collect();
+            k.sort();
+            k
+        };
+        if names(&st.effective()) == names(&st.base) {
+            if endorsed {
+                st.save(home)?;
+                return Ok(Some(st));
+            }
+            return Ok(None);
+        }
+        st.save(home)?;
+        change(home, |_| Ok(())).map(Some)
+    })
 }
 
 /// An invite redeemed on a node that isn't the creator's: a signed record, not a new base list.
 pub fn add_by_invite(home: &Home, id: &str, name: &str) -> Result<State> {
+    home.locked(|| {
     let mut st = State::load(home).context("this node has no group yet")?;
     let me = home.secret_key()?.public().to_string();
     ensure!(
@@ -621,87 +631,92 @@ pub fn add_by_invite(home: &Home, id: &str, name: &str) -> Result<State> {
         st.save(home)?;
     }
     Ok(st)
+    })
 }
 
 /// Remove `target` (creator or an appointed person). The creator also drops them from the base
 /// list and from the appointed people.
 pub fn remove(home: &Home, target: &str) -> Result<State> {
-    let st = State::load(home).context("this node has no group yet")?;
-    let me = home.secret_key()?.public().to_string();
-    ensure!(
-        target != me,
-        "you can't remove yourself; leave the group instead"
-    );
-    ensure!(
-        target != st.creator(),
-        "nobody can remove the group's creator"
-    );
-    ensure!(
-        st.can_remove(&me, target),
-        "only the group's creator{} can remove {}",
-        if st.policy() == Policy::Owner && st.admins().is_empty() {
-            ""
+    home.locked(|| {
+        let st = State::load(home).context("this node has no group yet")?;
+        let me = home.secret_key()?.public().to_string();
+        ensure!(
+            target != me,
+            "you can't remove yourself; leave the group instead"
+        );
+        ensure!(
+            target != st.creator(),
+            "nobody can remove the group's creator"
+        );
+        ensure!(
+            st.can_remove(&me, target),
+            "only the group's creator{} can remove {}",
+            if st.policy() == Policy::Owner && st.admins().is_empty() {
+                ""
+            } else {
+                " and the people they appoint"
+            },
+            if st.admins().iter().any(|a| a == target) {
+                "an appointed person (only the creator can)"
+            } else {
+                "people"
+            }
+        );
+        let rec = sign_record(home, &st, Kind::Remove, target, "")?;
+        if me == st.creator() {
+            if let Some(mut c) = st
+                .extra
+                .charter
+                .clone()
+                .filter(|c| c.admins.iter().any(|a| a == target))
+            {
+                c.admins.retain(|a| a != target);
+                set_charter(home, c.policy, c.admins)?;
+            }
+            let mut st = State::load(home).context("this node has no group yet")?;
+            st.extra.records.push(rec);
+            st.save(home)?;
+            change(home, |v| {
+                v.retain(|m| m.id != target);
+                Ok(())
+            })
         } else {
-            " and the people they appoint"
-        },
-        if st.admins().iter().any(|a| a == target) {
-            "an appointed person (only the creator can)"
-        } else {
-            "people"
+            let mut st = st;
+            st.extra.records.push(rec);
+            st.save(home)?;
+            Ok(st)
         }
-    );
-    let rec = sign_record(home, &st, Kind::Remove, target, "")?;
-    if me == st.creator() {
-        if let Some(mut c) = st
-            .extra
-            .charter
-            .clone()
-            .filter(|c| c.admins.iter().any(|a| a == target))
-        {
-            c.admins.retain(|a| a != target);
-            set_charter(home, c.policy, c.admins)?;
-        }
-        let mut st = State::load(home).context("this node has no group yet")?;
-        st.extra.records.push(rec);
-        st.save(home)?;
-        change(home, |v| {
-            v.retain(|m| m.id != target);
-            Ok(())
-        })
-    } else {
-        let mut st = st;
-        st.extra.records.push(rec);
-        st.save(home)?;
-        Ok(st)
-    }
+    })
 }
 
 /// Creator only: who may invite, and whom they appoint. Folds first, so nobody invited under
 /// the old setting is lost when it changes.
 pub fn set_charter(home: &Home, policy: Policy, mut admins: Vec<String>) -> Result<State> {
-    let me = home.secret_key()?.public().to_string();
-    let st = State::load(home).context("this node has no group yet")?;
-    ensure!(
-        st.creator() == me,
-        "only the group's creator can change who may invite"
-    );
-    fold(home)?;
-    let mut st = State::load(home).context("this node has no group yet")?;
-    let eff = st.effective();
-    admins.retain(|a| a != &me);
-    admins.sort();
-    admins.dedup();
-    for a in &admins {
+    home.locked(|| {
+        let me = home.secret_key()?.public().to_string();
+        let st = State::load(home).context("this node has no group yet")?;
         ensure!(
-            eff.iter().any(|m| &m.id == a),
-            "only members can be appointed"
+            st.creator() == me,
+            "only the group's creator can change who may invite"
         );
-    }
-    let version = st.extra.charter.as_ref().map_or(1, |c| c.version + 1);
-    let c = make_charter(&home.secret_key()?, version, policy, admins);
-    st.extra.charter = Some(c);
-    st.save(home)?;
-    Ok(st)
+        fold(home)?;
+        let mut st = State::load(home).context("this node has no group yet")?;
+        let eff = st.effective();
+        admins.retain(|a| a != &me);
+        admins.sort();
+        admins.dedup();
+        for a in &admins {
+            ensure!(
+                eff.iter().any(|m| &m.id == a),
+                "only members can be appointed"
+            );
+        }
+        let version = st.extra.charter.as_ref().map_or(1, |c| c.version + 1);
+        let c = make_charter(&home.secret_key()?, version, policy, admins);
+        st.extra.charter = Some(c);
+        st.save(home)?;
+        Ok(st)
+    })
 }
 
 /// Leave the group: a record signed by this node, for the others. The caller hands it out,
@@ -720,21 +735,23 @@ pub fn leave_record(home: &Home) -> Result<(State, Record)> {
 }
 
 pub fn first_list(home: &Home, name: &str) -> Result<()> {
-    let me = home.secret_key()?.public().to_string();
-    let members = vec![Member {
-        id: me.clone(),
-        name: name.to_string(),
-        addr: None,
-    }];
-    let version = home
-        .group_meta()
-        .filter(|m| m.creator == me)
-        .map_or(1, |m| m.version + 1);
-    let meta = sign_fresh(home, version, &members)?;
-    home.save_members(&members)?;
-    home.save_group_base(&members)?;
-    home.save_group_extra(&Extra::default())?;
-    home.save_group_meta(&meta)
+    home.locked(|| {
+        let me = home.secret_key()?.public().to_string();
+        let members = vec![Member {
+            id: me.clone(),
+            name: name.to_string(),
+            addr: None,
+        }];
+        let version = home
+            .group_meta()
+            .filter(|m| m.creator == me)
+            .map_or(1, |m| m.version + 1);
+        let meta = sign_fresh(home, version, &members)?;
+        home.save_members(&members)?;
+        home.save_group_base(&members)?;
+        home.save_group_extra(&Extra::default())?;
+        home.save_group_meta(&meta)
+    })
 }
 
 fn sign_fresh(home: &Home, version: u64, members: &[Member]) -> Result<GroupMeta> {

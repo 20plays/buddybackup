@@ -7,15 +7,17 @@ permissions:
 jobs:
   # Nothing is published unless the whole test suite passes on the tagged commit.
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y sqlite3
+      - run: sudo apt-get update && sudo apt-get install -y sqlite3 libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin adwaita-icon-theme xvfb xauth dbus-daemon busybox bubblewrap
       - run: cargo test --workspace --locked
-      - run: cargo build --locked
-      - run: for t in local m2 m3 m4 update recover group github desktop container; do ./tests/e2e-$t.sh; done
+      - run: cargo build --workspace --locked
+      # Ubuntu blocks unprivileged sandboxes, which the runit test uses.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - run: ./tests/run-all.sh
   build:
     needs: test
     strategy:
@@ -45,10 +47,39 @@ jobs:
           path: |
             bb-${{ matrix.arch }}-linux
             bb-${{ matrix.arch }}-linux.sha256
+  app:
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: stamp the version from the tag
+        run: |
+          sed -i "0,/^version = .*/s//version = \"${GITHUB_REF_NAME#v}\"/" Cargo.toml
+          cargo update --workspace
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin
+      - run: cargo build --release --locked -p bb-app
+      - name: package
+        run: |
+          cp target/release/bb-app bb-app_${{ matrix.arch }}-linux
+          ./bb-app_${{ matrix.arch }}-linux --version | grep -qx "bb-app ${GITHUB_REF_NAME#v}"
+          sha256sum bb-app_${{ matrix.arch }}-linux > bb-app_${{ matrix.arch }}-linux.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bb-app-${{ matrix.arch }}
+          path: |
+            bb-app_${{ matrix.arch }}-linux
+            bb-app_${{ matrix.arch }}-linux.sha256
   # One job makes the release, as a DRAFT: machines never see it until it is signed on the
   # maintainer's own computer and published (scripts/sign-release.sh). The key is never here.
+  # (The app is glibc + GTK 4, built on the oldest system it supports: Ubuntu 24.04.)
   draft:
-    needs: build
+    needs: [build, app]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

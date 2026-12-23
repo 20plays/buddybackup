@@ -4,10 +4,12 @@
 
 ## Platform
 
-web
+Linux desktop app (GTK 4 and libadwaita), with a web page as the fallback
 
 ## Stack
-The controller UI is a single HTML page (plain JavaScript, no framework) embedded in the `bb` binary and served on 127.0.0.1 by `bb ui` (Rust). `docs/ui-prototype/index.html` is the original clickable prototype with fake data.
+The desktop app is `crates/bb-app` (Rust, GTK 4, libadwaita; follows the GNOME guidelines and the desktop's own accent colour and light or dark setting). It talks to `bb api` over stdin/stdout. Whether the owner is safe is decided once, in `crates/bb/src/safety.rs`, for the app and the page alike. Its own drawing: shields for the verdict, and the chain of places each backup is kept (solid: there, dashed: missing).
+
+The fallback where GTK can't run is a single HTML page (plain JavaScript, no framework) embedded in the `bb` binary and served on 127.0.0.1 by `bb ui` (Rust). `docs/ui-prototype/index.html` is the original clickable prototype with fake data.
 
 ## Users
 Homelabbers who back each other up: technical friends running Forgejo, Vaultwarden, Gitea, KeePassXC, 1Password in LXCs, Docker, bare metal or a desktop. They open the UI occasionally, to glance at "is everything backed up and healthy", and urgently when something breaks or before a risky change (pin, restore, undelete). The primary user manages everything from a desktop and is not looking at it daily.

@@ -15,6 +15,9 @@ pub struct Found {
     /// The app runs in this Docker container (its data folder is a mount on this machine).
     #[serde(default)]
     pub docker: Option<String>,
+    /// There was more to look through than time allowed, so there may be others.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 fn mb(bytes: u64) -> String {
@@ -136,6 +139,7 @@ fn vaultwarden() -> Vec<Found> {
                 dir: Some(d.to_string_lossy().into()),
                 what: format!("a Vaultwarden database ({}){how}", mb(md.len())),
                 docker: container,
+                partial: false,
             });
         }
     }
@@ -173,6 +177,7 @@ fn git_server(name: &str) -> Vec<Found> {
             dir: None,
             what: format!("{}{how}", name_title(name)),
             docker,
+            partial: false,
         }]
     } else {
         vec![]
@@ -187,9 +192,11 @@ fn name_title(n: &str) -> String {
 }
 
 /// Folders under the user's home (a few levels deep) that contain a KeePass database.
-pub fn find_kdbx_folders() -> Vec<(PathBuf, usize)> {
+/// The second value: whether the search had to stop early.
+pub fn find_kdbx_folders() -> (Vec<(PathBuf, usize)>, bool) {
+    let mut partial = false;
     let Some(root) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return vec![];
+        return (vec![], partial);
     };
     let start = std::time::Instant::now();
     let mut found: std::collections::BTreeMap<PathBuf, usize> = Default::default();
@@ -206,9 +213,13 @@ pub fn find_kdbx_folders() -> Vec<(PathBuf, usize)> {
         ".var",
         ".mozilla",
         ".config",
+        // Old versions kept by Syncthing, and trash: not databases in use.
+        ".stversions",
+        ".Trash-1000",
+        "Trash",
     ];
     let walker = walkdir::WalkDir::new(&root)
-        .max_depth(5)
+        .max_depth(8)
         .into_iter()
         .filter_entry(|e| {
             !(e.depth() > 0
@@ -216,7 +227,8 @@ pub fn find_kdbx_folders() -> Vec<(PathBuf, usize)> {
                 && e.file_name().to_str().is_some_and(|n| skip.contains(&n)))
         });
     for e in walker.flatten() {
-        if start.elapsed() > Duration::from_secs(4) || found.len() >= 12 {
+        if start.elapsed() > Duration::from_secs(12) || found.len() >= 200 {
+            partial = true;
             break;
         }
         if e.file_type().is_file()
@@ -229,7 +241,7 @@ pub fn find_kdbx_folders() -> Vec<(PathBuf, usize)> {
             }
         }
     }
-    found.into_iter().collect()
+    (found.into_iter().collect(), partial)
 }
 
 /// What this computer has for `plugin`. Empty means "not here".
@@ -237,14 +249,17 @@ pub fn detect(plugin: &str) -> Vec<Found> {
     match plugin {
         "vaultwarden" | "vaultwarden-postgres" | "vaultwarden-mysql" => vaultwarden(),
         "forgejo" | "gitea" => git_server(plugin),
-        "keepassxc" => find_kdbx_folders()
-            .into_iter()
-            .map(|(p, n)| Found {
-                dir: Some(p.to_string_lossy().into()),
-                what: format!("{n} KeePass database{}", if n == 1 { "" } else { "s" }),
-                docker: None,
-            })
-            .collect(),
+        "keepassxc" => {
+            let (v, partial) = find_kdbx_folders();
+            v.into_iter()
+                .map(|(p, n)| Found {
+                    dir: Some(p.to_string_lossy().into()),
+                    what: format!("{n} KeePass database{}", if n == 1 { "" } else { "s" }),
+                    docker: None,
+                    partial,
+                })
+                .collect()
+        }
         _ => vec![],
     }
 }

@@ -674,7 +674,7 @@ async fn auto_once(home: &Arc<Home>, id: &str, busy: &[Busy]) -> Result<()> {
 // ------------------------------------------------------------------ handler
 
 #[derive(Clone)]
-pub struct UpdateHandler(pub Arc<Home>);
+pub struct UpdateHandler(pub Arc<Home>, pub Arc<crate::fleet::Follow>);
 
 impl std::fmt::Debug for UpdateHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -685,12 +685,7 @@ impl std::fmt::Debug for UpdateHandler {
 impl ProtocolHandler for UpdateHandler {
     async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
         let peer = conn.remote_id().to_string();
-        if !self
-            .0
-            .controllers()
-            .iter()
-            .any(|c| c.id == peer && !c.is_agent())
-        {
+        if !self.1.allowed(&peer).await {
             eprintln!("refused an update request from a stranger ({})", &peer[..8]);
             conn.close(1u32.into(), b"not enrolled");
             return Ok(());

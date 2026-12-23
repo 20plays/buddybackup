@@ -1,6 +1,6 @@
 # buddybackup — Plan
 
-Status: **everything buildable is built and passes its automated tests (M1 to M4, node update management, the controller UI). What's left is the real-machine tests, which are yours to run** (buddybackup is never given server access): see "Real-machine tests" below. Automated tests: `tests/e2e-local.sh`, `e2e-m2.sh`, `e2e-m3.sh`, `e2e-m4.sh`, `e2e-update.sh`, `e2e-recover.sh` plus `cargo test`; all print ALL PASSED.
+Status: **everything buildable is built and passes its automated tests (M1 to M4, node update management, the controller UI). What's left is the real-machine tests, which are yours to run** (buddybackup is never given server access): see "Real-machine tests" below. Automated tests: `tests/e2e-local.sh`, `e2e-m2.sh`, `e2e-m3.sh`, `e2e-m4.sh`, `e2e-update.sh`, `e2e-recover.sh` and the rest of `tests/run-all.sh` plus `cargo test`; all print ALL PASSED.
 
 ## How to read this file
 
@@ -211,6 +211,20 @@ For things that aren't an app: game saves, notes, text files that might matter. 
   - [x] ~~Machines & updates (the Computers page; see Updates).~~
   - [ ] Look at it with your real setup and tell me what's missing or wrong (docs/TESTING-M4.md, section 10).
 
+## 0.5: a real app, proof, several devices, getting back in
+
+- [x] ~~**Desktop app** (`crates/bb-app`, GTK 4 and libadwaita). `bb open` shows it. It starts `bb api` as its own child and talks JSON lines over stdin/stdout, so nothing listens on the network. Releases carry it as `bb-app_<arch>-linux`, signed under that name; `bb` downloads the one for its own version (existing installs only update `bb`), and falls back to the page in the browser, saying why, if it can't run.~~
+- [x] ~~**One honest verdict** (`safety.rs`): safe, being backed up, only partly safe, needs you, not safe. "Safe" needs a copy on your server and at a friend. If the server can't be reached it says so instead of repeating old news.~~
+- [x] ~~**Proof.** Friends hash their copies again every day over a fresh random challenge (`PeerReq::Prove`), and on request ("Check everything now"). Damaged copies are sent again; a damaged copy on your own server is replaced from a friend's. Every backup is test-restored a few minutes after the first time and then weekly.~~
+- [x] ~~**Joining is visible.** Both servers connect and exchange copies within seconds of an invite being used, and both people watch the steps happen.~~
+- [x] ~~**Several devices** can manage everything. The server keeps the list; the other computers follow it (within a minute). A device's access can be taken away on any other device.~~
+- [x] ~~**Getting back in after a reset:** the 24 words sign a one-time challenge from the running server; or a code from another device; or a fresh code from the server. The new install can then take the old computer's place: it adopts its items, and nothing is backed up until the files are back, so an empty new database can't replace the good copy.~~
+- [x] ~~**All KeePass databases at once**, on every computer.~~
+- [x] ~~**runit** (Void): a system service when installed as root, the user's own runsvdir if there is one, otherwise at login, with the one command that makes it start at boot.~~
+- **Trust:** the server is now the root of who may manage your computers: whoever controls it (or your 24 words) can add a device, and your other computers accept it. Before 0.5 each computer kept its own list. A computer set up before then goes on accepting its own list as well.
+- **Mixed versions:** the new things need 0.5 on your server and on the computer concerned; an older one is told apart and the app says "update it first". Friends on older versions keep working, without proofs.
+- [ ] Try it on real machines (`docs/TESTING-0.5.md`): a real Void install, two real households, and a real reset desktop.
+
 ## Milestones
 
 After each milestone: show how to test it.
@@ -307,7 +321,7 @@ Decided:
 Known limits (not bugs; decide if any matter to you):
 
 - Linux only. (The code avoids Linux-specific calls where it's free, but nothing else has been built or run.)
-- Browsing for a folder isn't possible from a web page, so the page suggests where KeePass databases are (same computer only) and otherwise asks you to type the path.
+- The page in the browser (used only where the app can't run) can't browse for a folder, so the page suggests where KeePass databases are (same computer only) and otherwise asks you to type the path.
 
 - Friends' delete timers start when they receive the delete, on their own clock, so the real window can run a little over 6 hours.
 - Your controllers are all-powerful: any enrolled controller can use every machine. Agents linked to a node are confined: they can't update or administer the node, and can read or change only the items they put there themselves (covered in `tests/e2e-m3.sh`).

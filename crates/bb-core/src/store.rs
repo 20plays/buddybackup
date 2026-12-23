@@ -38,6 +38,7 @@ pub struct ItemState {
     pub pending_delete: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
 pub struct LocalStore {
     root: PathBuf,
 }

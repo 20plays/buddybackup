@@ -3,7 +3,7 @@
 
 use crate::home::Home;
 use anyhow::{bail, Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn exe() -> Result<PathBuf> {
@@ -54,6 +54,35 @@ fn is_root() -> bool {
         .unwrap_or(false)
 }
 
+/// What starts background programs on this machine.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Init {
+    Systemd,
+    /// Void Linux, Artix with runit, ...
+    Runit,
+    Other,
+}
+
+fn init() -> Init {
+    let there = |p: &str| std::path::Path::new(p).exists();
+    if runit_root().is_some() {
+        Init::Runit
+    } else if there("/run/systemd/system") {
+        Init::Systemd
+    } else if there("/run/runit")
+        || std::fs::read_to_string("/proc/1/comm").is_ok_and(|c| c.trim() == "runit")
+    {
+        Init::Runit
+    } else {
+        Init::Other
+    }
+}
+
+/// Tests: use runit's folders below this one instead of the real ones.
+fn runit_root() -> Option<PathBuf> {
+    std::env::var_os("BB_RUNIT_ROOT").map(PathBuf::from)
+}
+
 /// Root (a server or container) gets a system service: it starts at boot and needs no login
 /// session or "linger". Anyone else gets a per-user service.
 fn unit_path() -> Result<PathBuf> {
@@ -71,8 +100,302 @@ fn systemctl(args: &[&str]) -> bool {
     c.args(args).status().map(|s| s.success()).unwrap_or(false)
 }
 
-fn has_systemd() -> bool {
-    std::path::Path::new("/run/systemd/system").exists()
+/// Who `bb run` should be when root installs the service for someone else's `~/.bb`
+/// (`sudo bb --home ~/.bb service install`): the owner of that folder, never root, so their
+/// files stay theirs.
+struct RunAs {
+    uid: u32,
+    gid: u32,
+    name: String,
+    home: PathBuf,
+    groups: Vec<u32>,
+}
+
+fn run_as(home: &Home) -> Result<Option<RunAs>> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::fs::metadata(&home.0)?.uid();
+    if uid == 0 || (!is_root() && runit_root().is_none()) {
+        return Ok(None);
+    }
+    let passwd = Command::new("getent")
+        .args(["passwd", &uid.to_string()])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .or_else(|| std::fs::read_to_string("/etc/passwd").ok())
+        .unwrap_or_default();
+    let f: Vec<&str> = passwd
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f.len() >= 6 && f[2] == uid.to_string())
+        .with_context(|| format!("{} belongs to an unknown user ({uid})", home.0.display()))?;
+    let name = f[0].to_string();
+    // Their other groups too (docker, say), as a login would have.
+    let groups = Command::new("id")
+        .args(["-G", &name])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .filter_map(|g| g.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some(RunAs {
+        uid,
+        gid: f[3].parse()?,
+        home: PathBuf::from(f[5]),
+        name,
+        groups,
+    }))
+}
+
+/// Quote for a shell script.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The runit `run` script. `who`: drop from root to this user first.
+fn runit_script(exe: &str, bb_home: &str, home: &str, who: Option<&RunAs>) -> String {
+    let drop = who.map_or(String::new(), |w| {
+        // Numeric form: ":uid:gid:more groups".
+        let mut ids = vec![w.gid];
+        ids.extend(w.groups.iter().filter(|g| **g != w.gid));
+        let ids: Vec<String> = ids.iter().map(|g| g.to_string()).collect();
+        format!("chpst -u :{}:{} ", w.uid, ids.join(":"))
+    });
+    let user = who.map_or(String::new(), |w| {
+        format!("export USER={0} LOGNAME={0}\n", sh_quote(&w.name))
+    });
+    format!(
+        "#!/bin/sh\n# buddybackup (encrypted peer backups). Written by `bb service install`.\nexec 2>&1\nexport HOME={}\n{user}cd \"$HOME\" || exit 1\nexec {drop}{} --home {} run\n",
+        sh_quote(home),
+        sh_quote(exe),
+        sh_quote(bb_home),
+    )
+}
+
+const RUNIT_LOG: &str = "#!/bin/sh\n# To the system log where there is one (Void), else to /var/log/buddybackup.\nif command -v vlogger >/dev/null 2>&1; then exec vlogger -t buddybackup -p daemon; fi\nmkdir -p /var/log/buddybackup && exec svlogd -tt /var/log/buddybackup\n";
+
+fn write_exec(p: &Path, text: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(p.parent().unwrap())?;
+    std::fs::write(p, text).with_context(|| format!("writing {}", p.display()))?;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// Where runit keeps service definitions and which folder it watches: Void has /etc/sv and
+/// /var/service, Artix /etc/runit/sv and /run/runit/service.
+fn runit_dirs() -> Result<(PathBuf, PathBuf)> {
+    let r = runit_root().unwrap_or_else(|| "/".into());
+    let first = |v: &[&str]| v.iter().map(|p| r.join(p)).find(|p| p.is_dir());
+    let sv = first(&["etc/runit/sv", "etc/sv"]).unwrap_or_else(|| r.join("etc/sv"));
+    let live = first(&[
+        "var/service",
+        "run/runit/service",
+        "service",
+        "etc/service",
+    ])
+    .context("couldn't find the folder runit watches (looked for /var/service, /run/runit/service, /service)")?;
+    Ok((sv, live))
+}
+
+/// Link a service definition into a watched folder and wait until runit has picked it up.
+fn runit_enable(def: &Path, live: &Path) -> Result<()> {
+    let link = live.join("buddybackup");
+    let had = link.symlink_metadata().is_ok();
+    if link.read_link().ok().as_deref() != Some(def) {
+        if had {
+            std::fs::remove_file(&link)
+                .with_context(|| format!("{} is in the way", link.display()))?;
+        }
+        std::os::unix::fs::symlink(def, &link)
+            .with_context(|| format!("linking {}", link.display()))?;
+    }
+    let sv = |cmd: &str| {
+        Command::new("sv")
+            .args(["-w", "20", cmd])
+            .arg(&link)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if had && sv("status") {
+        // Already running: take the new script (and program).
+        if sv("restart") {
+            return Ok(());
+        }
+        bail!("`sv restart {}` failed", link.display());
+    }
+    // runit looks for new services every five seconds.
+    for _ in 0..60 {
+        if def.join("supervise/ok").exists() && sv("status") {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    bail!(
+        "linked {} but runit hasn't started it; check with: sv status {}",
+        link.display(),
+        link.display()
+    )
+}
+
+/// The folder watched by this user's own `runsvdir`, if they run one (a common Void setup).
+fn user_runsvdir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::fs::metadata("/proc/self").ok()?.uid();
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let p = e.path();
+        if std::fs::metadata(&p).is_ok_and(|m| m.uid() == me)
+            && std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.trim() == "runsvdir")
+        {
+            let cmd = std::fs::read(p.join("cmdline")).ok()?;
+            // runsvdir [-P] dir [log]
+            let dir = cmd
+                .split(|b| *b == 0)
+                .skip(1)
+                .map(|a| PathBuf::from(String::from_utf8_lossy(a).to_string()))
+                .find(|a| a.is_absolute() && a.is_dir());
+            if dir.is_some() {
+                return dir;
+            }
+        }
+    }
+    None
+}
+
+fn install_runit(home: &Home, exe: &Path) -> Result<Installed> {
+    let (exe_s, home_s) = (exe.to_string_lossy(), home.0.to_string_lossy());
+    if is_root() || runit_root().is_some() {
+        let who = run_as(home)?;
+        let user_home = match &who {
+            Some(w) => w.home.clone(),
+            None => home_dir().unwrap_or_else(|_| "/root".into()),
+        };
+        let (sv, live) = runit_dirs()?;
+        let def = sv.join("buddybackup");
+        write_exec(
+            &def.join("run"),
+            &runit_script(&exe_s, &home_s, &user_home.to_string_lossy(), who.as_ref()),
+        )?;
+        write_exec(&def.join("log/run"), RUNIT_LOG)?;
+        // This replaces whatever that user started by hand or at login.
+        let _ = std::fs::remove_file(user_home.join(AUTOSTART));
+        stop_running(home);
+        runit_enable(&def, &live)?;
+        let _ = std::fs::remove_file(home.0.join(NOTE));
+        return done(format!(
+            "buddybackup now runs in the background and starts at boot ({}). Check it with: sudo sv status buddybackup",
+            def.display()
+        ));
+    }
+    if let Some(live) = user_runsvdir() {
+        let def = home.0.join("sv");
+        write_exec(
+            &def.join("run"),
+            &runit_script(&exe_s, &home_s, &home_dir()?.to_string_lossy(), None),
+        )?;
+        stop_running(home);
+        runit_enable(&def, &live)?;
+        return done(format!(
+            "buddybackup now runs in the background, started by your own runit services ({}).",
+            live.display()
+        ));
+    }
+    at_login(home, exe)
+}
+
+const AUTOSTART: &str = ".config/autostart/buddybackup-run.desktop";
+/// What the person still has to do, for the app to show.
+pub const NOTE: &str = "service-note.txt";
+
+/// No service manager we can use as this user: start it now, and at each desktop login, and say
+/// how to have it start at boot.
+fn at_login(home: &Home, exe: &Path) -> Result<Installed> {
+    let entry = home_dir()?.join(AUTOSTART);
+    std::fs::create_dir_all(entry.parent().unwrap())?;
+    let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    std::fs::write(
+        &entry,
+        format!(
+            "[Desktop Entry]\nType=Application\nName=Buddybackup (background)\nExec={} --home {} run\nNoDisplay=true\nX-GNOME-Autostart-enabled=true\n",
+            q(&exe.to_string_lossy()),
+            q(&home.0.to_string_lossy())
+        ),
+    )?;
+    if running_pid(home).is_none() {
+        use std::os::unix::process::CommandExt;
+        let log = std::fs::File::create(home.0.join("run.log"))?;
+        Command::new(exe)
+            .arg("--home")
+            .arg(&home.0)
+            .arg("run")
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .context("starting it in the background")?;
+    }
+    let cmd = format!(
+        "sudo {} --home {} service install",
+        sh_quote(&exe.to_string_lossy()),
+        sh_quote(&home.0.to_string_lossy())
+    );
+    let _ = crate::home::write_private(&home.0.join(NOTE), &cmd);
+    Ok(Installed {
+        msg: format!(
+            "buddybackup runs in the background now, and starts when you log in to your desktop.\nTo have it start with the computer instead (recommended, and needed on a server or with a plain window manager), run once:\n    {cmd}"
+        ),
+        warn: true,
+    })
+}
+
+/// The `bb run` that holds this folder, if one does. Its ID is in the lock file.
+fn running_pid(home: &Home) -> Option<u32> {
+    let p = home.0.join("run.lock");
+    let f = std::fs::File::open(&p).ok()?;
+    if f.try_lock_shared().is_ok() {
+        return None; // nobody holds it
+    }
+    std::fs::read_to_string(&p).ok()?.trim().parse().ok()
+}
+
+fn stop_running(home: &Home) {
+    if let Some(pid) = running_pid(home) {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+        for _ in 0..50 {
+            if running_pid(home).is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+/// Only one `bb run` per folder: started at login *and* as a service, the second waits quietly
+/// and takes over if the first ever stops. Keep the result for as long as it runs.
+pub fn only_one(home: &Home) -> Result<std::fs::File> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.0.join("run.lock"))?;
+    if f.try_lock().is_err() {
+        eprintln!(
+            "buddybackup is already running for {}; waiting to take over if it stops",
+            home.0.display()
+        );
+        f.lock()?;
+    }
+    f.set_len(0)?;
+    write!(f, "{}", std::process::id())?;
+    Ok(f)
 }
 
 /// Keep this user's services running without a login session, so a server started by a
@@ -125,9 +448,14 @@ pub fn install_as(home: &Home, kind: Kind) -> Result<Installed> {
     }
     let exe = exe()?;
     let root = is_root();
-    if !has_systemd() {
-        bail!("this machine doesn't run systemd (some minimal containers don't), so there's nothing to install. Start it yourself with: {} --home {} run   (in Docker, make that the container's command)", exe.display(), home.0.display());
+    match init() {
+        Init::Systemd => {}
+        Init::Runit => return install_runit(home, &exe),
+        // OpenRC, s6, dinit ...: a desktop can at least start it at login.
+        Init::Other if !root && graphical() => return at_login(home, &exe),
+        Init::Other => bail!("this machine runs neither systemd nor runit (some minimal containers don't), so there's nothing to install. Start it yourself with: {} --home {} run   (in Docker, make that the container's command)", exe.display(), home.0.display()),
     }
+    let who = run_as(home)?;
     let path = unit_path()?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     let wanted = if root {
@@ -136,7 +464,8 @@ pub fn install_as(home: &Home, kind: Kind) -> Result<Installed> {
         "default.target"
     };
     let unit = format!(
-        "[Unit]\nDescription=buddybackup (encrypted peer backups)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nExecStart={} --home {} run\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy={}\n",
+        "[Unit]\nDescription=buddybackup (encrypted peer backups)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n{}ExecStart={} --home {} run\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy={}\n",
+        who.map_or(String::new(), |w| format!("User={}\n", w.name)),
         unit_quote(&exe.to_string_lossy()),
         unit_quote(&home.0.to_string_lossy()),
         wanted
@@ -175,10 +504,51 @@ pub fn install_as(home: &Home, kind: Kind) -> Result<Installed> {
     ))
 }
 
-pub fn uninstall() -> Result<String> {
-    systemctl(&["disable", "--now", "buddybackup.service"]);
-    let _ = std::fs::remove_file(unit_path()?);
-    systemctl(&["daemon-reload"]);
+pub fn uninstall(home: &Home) -> Result<String> {
+    match init() {
+        Init::Systemd => {
+            systemctl(&["disable", "--now", "buddybackup.service"]);
+            let _ = std::fs::remove_file(unit_path()?);
+            systemctl(&["daemon-reload"]);
+        }
+        Init::Runit => {
+            let mut live: Vec<(PathBuf, PathBuf)> = vec![];
+            if is_root() || runit_root().is_some() {
+                let (sv, l) = runit_dirs()?;
+                live.push((sv.join("buddybackup"), l));
+            } else if let Some(l) = user_runsvdir() {
+                live.push((home.0.join("sv"), l));
+            }
+            for (def, l) in live {
+                let link = l.join("buddybackup");
+                let sv = |args: &[&str], p: &Path| {
+                    Command::new("sv")
+                        .args(args)
+                        .arg(p)
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                };
+                sv(&["-w", "20", "stop"], &link);
+                let _ = std::fs::remove_file(&link);
+                // Its supervisor still has files open in there: let it go first.
+                sv(&["exit"], &def);
+                for _ in 0..40 {
+                    if !sv(&["status"], &def) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let _ = std::fs::remove_dir_all(&def);
+            }
+        }
+        Init::Other => {}
+    }
+    if let Ok(h) = home_dir() {
+        if std::fs::remove_file(h.join(AUTOSTART)).is_ok() {
+            stop_running(home);
+        }
+    }
+    let _ = std::fs::remove_file(home.0.join(NOTE));
     if let Some((e, i)) = desktop_paths() {
         let _ = std::fs::remove_file(e);
         let _ = std::fs::remove_file(i);
@@ -347,8 +717,137 @@ fn page_alive(url: &str) -> bool {
     buf[..n].starts_with(b"HTTP/1.1 200")
 }
 
-/// `bb open`: show the control page in the browser, starting it first if it isn't running.
+/// Why the app couldn't be used last time (the page in the browser shows it).
+pub const APP_NOTE: &str = "app-note.txt";
+
+fn app_path(home: &Home) -> PathBuf {
+    home.0
+        .join("app")
+        .join(crate::version::current())
+        .join("bb-app")
+}
+
+/// Download the app made with exactly this version. Signed like `bb` itself, under its own name
+/// ("app_x86_64"), so neither can be passed off as the other.
+fn fetch_app(home: &Home) -> Result<()> {
+    let ver = crate::version::current();
+    let got = tokio::runtime::Runtime::new()?.block_on(crate::update::fetch_release_binary(
+        home,
+        &format!("v{ver}"),
+        &format!("app_{}", std::env::consts::ARCH),
+    ))?;
+    let here = app_path(home);
+    let all = home.0.join("app");
+    let _ = std::fs::remove_dir_all(&all); // older versions
+    std::fs::create_dir_all(here.parent().context("odd path")?)?;
+    let tmp = here.with_extension(format!("part{}", std::process::id()));
+    std::fs::copy(&got, &tmp)?;
+    std::fs::rename(&tmp, &here)?;
+    Ok(())
+}
+
+/// After an update of `bb`, have the matching app ready before it is next opened. Only on
+/// computers that have it in their app menu; a failure is retried when it is opened.
+pub fn prefetch_app(home: &Home) {
+    if std::env::var_os("BB_NO_SERVICE").is_some()
+        || crate::version::current() == "0.1.0"
+        || app_path(home).is_file()
+        || !desktop_paths().is_some_and(|(e, _)| e.is_file())
+    {
+        return;
+    }
+    let home = Home(home.0.clone());
+    std::thread::spawn(move || {
+        let _ = fetch_app(&home);
+    });
+}
+
+/// The desktop app, if it is here and works: beside this program, or downloaded earlier for
+/// exactly this version. `None` with a reason when it can't be used on this computer.
+fn find_app(home: &Home) -> std::result::Result<PathBuf, String> {
+    let works = |p: &Path| -> std::result::Result<(), String> {
+        // Only checks that its libraries load; opens no window.
+        match Command::new(p)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => {
+                let e = String::from_utf8_lossy(&o.stderr).to_string();
+                Err(
+                    if e.contains("libadwaita") || e.contains("libgtk-4") || e.contains("GTK 4") {
+                        "the app needs GTK 4 and libadwaita (1.5 or newer). Install the package called libadwaita (Arch, Fedora, Void) or libadwaita-1-0 (Debian, Ubuntu), then open Buddybackup again".into()
+                    } else {
+                        format!(
+                            "the app doesn't run on this system ({})",
+                            e.lines().next().unwrap_or("no reason given")
+                        )
+                    },
+                )
+            }
+            // A glibc program on a musl system: the loader itself is missing.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && p.exists() => {
+                Err("the app isn't built for this system's C library (musl)".into())
+            }
+            Err(e) => Err(format!("{e}")),
+        }
+    };
+    if let Some(p) = std::env::var_os("BB_APP").map(PathBuf::from) {
+        return works(&p).map(|_| p);
+    }
+    let ver = crate::version::current();
+    // Beside this program (built from source, or packaged by a distribution), if it's from the
+    // same version.
+    let beside = crate::update::own_binary()
+        .map_err(|e| format!("{e:#}"))?
+        .with_file_name("bb-app");
+    if beside.is_file()
+        && Command::new(&beside)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == format!("bb-app {ver}"))
+    {
+        return Ok(beside);
+    }
+    let here = app_path(home);
+    if !here.is_file() {
+        if ver == "0.1.0" {
+            return Err("this is a development build without the app beside it".into());
+        }
+        println!("Getting the Buddybackup app (once per version)...");
+        fetch_app(home).map_err(|e| format!("couldn't get the app: {e:#}"))?;
+    }
+    works(&here).map(|_| here)
+}
+
+/// `bb open`: show the app. Where it can't run (no GTK 4, a musl system), the same controls
+/// open as a page in the browser instead, after saying why.
 pub fn open_ui(home: &Home) -> Result<()> {
+    if graphical() && std::env::var_os("BB_NO_OPEN").is_none() {
+        match find_app(home) {
+            Ok(app) => {
+                use std::os::unix::process::CommandExt;
+                let mut c = Command::new(app);
+                c.env("BB_BIN", crate::update::own_binary()?)
+                    .env("BB_HOME", &home.0)
+                    .stdin(std::process::Stdio::null())
+                    .process_group(0);
+                c.spawn().context("starting the app")?;
+                let _ = std::fs::remove_file(home.0.join(APP_NOTE));
+                return Ok(());
+            }
+            Err(why) => {
+                eprintln!("Opening in your browser instead: {why}.");
+                let _ = crate::home::write_private(&home.0.join(APP_NOTE), &why);
+            }
+        }
+    }
+    open_page(home)
+}
+
+/// The control page in the browser, started first if it isn't running.
+fn open_page(home: &Home) -> Result<()> {
     let file = home.0.join("ui-url");
     let running = || {
         std::fs::read_to_string(&file)
@@ -430,7 +929,7 @@ pub fn desktop_entry(home: &Home) -> bool {
         )
     };
     let text = format!(
-        "[Desktop Entry]\nType=Application\nName=Buddybackup\nComment=Encrypted backups kept by your friends\nExec={} --home {} open\nIcon=buddybackup\nTerminal=false\nCategories=Utility;\nStartupNotify=false\n",
+        "[Desktop Entry]\nType=Application\nName=Buddybackup\nComment=Encrypted backups kept by your friends\nExec={} --home {} open\nIcon=buddybackup\nTerminal=false\nCategories=Utility;\nStartupNotify=true\nStartupWMClass=io.github._20plays.Buddybackup\n",
         q(&exe),
         q(&home.0)
     );
@@ -442,4 +941,45 @@ pub fn desktop_entry(home: &Home) -> bool {
         Ok(())
     })()
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_runit_script_quotes_and_drops_to_the_owner() {
+        let w = RunAs {
+            uid: 1000,
+            gid: 100,
+            name: "kim".into(),
+            home: "/home/kim".into(),
+            groups: vec![100, 998],
+        };
+        let t = runit_script(
+            "/home/kim/it's here/bb",
+            "/home/kim/.bb",
+            "/home/kim",
+            Some(&w),
+        );
+        assert!(t.contains("exec chpst -u :1000:100:998 '/home/kim/it'\\''s here/bb' --home '/home/kim/.bb' run\n"), "{t}");
+        assert!(t.contains("export HOME='/home/kim'\n"));
+        let t = runit_script("/usr/local/bin/bb", "/root/.bb", "/root", None);
+        assert!(!t.contains("chpst"));
+        for t in [t.as_str(), RUNIT_LOG] {
+            let ok = Command::new("sh").args(["-n", "-c", t]).status().unwrap();
+            assert!(ok.success());
+        }
+    }
+
+    #[test]
+    fn a_second_run_can_tell_who_is_running() {
+        let d = tempfile::tempdir().unwrap();
+        let h = Home(d.path().to_path_buf());
+        assert_eq!(running_pid(&h), None);
+        let l = only_one(&h).unwrap();
+        assert_eq!(running_pid(&h), Some(std::process::id()));
+        drop(l);
+        assert_eq!(running_pid(&h), None);
+    }
 }

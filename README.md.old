@@ -72,7 +72,8 @@ A release must keep working with the one before it, because machines run mixed v
 ## Build
 
 ```sh
-cargo build --release
+cargo build --release                  # bb alone; needs no GTK
+cargo build --release -p bb-app        # the desktop app (needs the GTK 4 and libadwaita dev packages)
 cargo test --workspace
 for t in local m2 m3 m4 update recover desktop container; do ./tests/e2e-$t.sh; done
 ```

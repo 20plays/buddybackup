@@ -1,11 +1,13 @@
 mod alerts;
 mod detect;
+mod fleet;
 mod github;
 mod group;
 mod home;
 mod net;
 mod node;
 mod release;
+mod safety;
 mod sched;
 mod service;
 mod ui;
@@ -149,6 +151,9 @@ enum Cmd {
         #[arg(long)]
         addr: Option<String>,
     },
+    /// What the desktop app talks to (not for people).
+    #[command(hide = true)]
+    Api,
     /// Open the controller as a web page on this machine (127.0.0.1 only).
     Ui {
         #[arg(long, default_value_t = 7777)]
@@ -600,7 +605,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Service(ServiceCmd::Uninstall) => {
-            println!("{}", service::uninstall()?);
+            println!("{}", service::uninstall(&Home::resolve(cli.home)?)?);
             Ok(())
         }
         Cmd::Connect { key, node, addr } => {
@@ -609,6 +614,7 @@ fn main() -> Result<()> {
         Cmd::Setup => service::setup(&Home::resolve(cli.home)?),
         Cmd::Server { name, store } => service::server(&Home::resolve(cli.home)?, name, store),
         Cmd::Open => service::open_ui(&Home::resolve(cli.home)?),
+        Cmd::Api => rt()?.block_on(ui::serve_api(Home::resolve(cli.home)?)),
         Cmd::Ui { port } => rt()?.block_on(ui::serve(Home::resolve(cli.home)?, port)),
         Cmd::Recover {
             phrase,
@@ -794,8 +800,10 @@ fn rt() -> Result<tokio::runtime::Runtime> {
 }
 
 fn run(home: Home) -> Result<()> {
+    let _only = service::only_one(&home)?;
     // With no role yet, `bb run` waits until the desktop is connected to a server.
     update::on_start(&home);
+    service::prefetch_app(&home);
     rt()?.block_on(net::run(home))
 }
 
@@ -1051,7 +1059,13 @@ fn node_cmd(home: Home, c: NodeCmd) -> Result<()> {
         NodeCmd::Join { invite, name, addr } => {
             println!(
                 "{}",
-                rt()?.block_on(node::join(&home, &invite, &name, addr))?
+                rt()?.block_on(async {
+                    let ep = net::endpoint(&home, vec![]).await?;
+                    let lock = tokio::sync::Mutex::new(());
+                    let r = node::join(&home, &ep, &lock, &invite, &name, addr).await;
+                    ep.close().await;
+                    r
+                })?
             );
         }
         NodeCmd::Remove { name } => println!(
@@ -1145,48 +1159,51 @@ fn node_resp(r: node::OwnerResp) -> Result<()> {
     match r {
         node::OwnerResp::Ok { note } => println!("{note}"),
         node::OwnerResp::Err(e) => anyhow::bail!("{e}"),
-        node::OwnerResp::Blob { .. } => {}
-        node::OwnerResp::Status(s) => {
-            println!("wanted friend copies: {}", s.wanted_copies);
-            if s.peers.is_empty() {
-                println!("  no friends in your group yet; invite one with `bb node invite`");
-            }
-            for p in &s.peers {
-                if p.reachable {
-                    println!(
-                        "  friend {:<12} holds {} of your items, {} of {} MB used, {}",
-                        p.name,
-                        p.holding,
-                        p.used / 1_000_000,
-                        p.quota / 1_000_000,
-                        p.version
-                            .as_deref()
-                            .map_or("an old bb (before 0.3)".to_string(), |v| format!("bb {v}"))
-                    );
-                } else {
-                    println!("  friend {:<12} UNREACHABLE", p.name);
-                }
-            }
-            for i in &s.items {
-                let mut extra = String::new();
-                if i.state.pinned.is_some() {
-                    extra.push_str(&format!(", pinned on [{}]", i.pin_holders.join(", ")));
-                }
-                if let Some(d) = i.state.pending_delete {
-                    let left = d.saturating_sub(home::now());
-                    extra.push_str(&format!(
-                        ", PENDING DELETE, leaves friends in {}:{:02}:{:02}",
-                        left / 3600,
-                        left % 3600 / 60,
-                        left % 60
-                    ));
-                }
-                println!("  {:<16} on [{}]{extra}", i.name, i.holders.join(", "));
-            }
-            for w in &s.warnings {
-                println!("warning: {w}");
-            }
+        node::OwnerResp::Status(s) => return print_node_status(s),
+        _ => {}
+    }
+    Ok(())
+}
+
+fn print_node_status(s: node::NodeStatus) -> Result<()> {
+    println!("wanted friend copies: {}", s.wanted_copies);
+    if s.peers.is_empty() {
+        println!("  no friends in your group yet; invite one with `bb node invite`");
+    }
+    for p in &s.peers {
+        if p.reachable {
+            println!(
+                "  friend {:<12} holds {} of your items, {} of {} MB used, {}",
+                p.name,
+                p.holding,
+                p.used / 1_000_000,
+                p.quota / 1_000_000,
+                p.version
+                    .as_deref()
+                    .map_or("an old bb (before 0.3)".to_string(), |v| format!("bb {v}"))
+            );
+        } else {
+            println!("  friend {:<12} UNREACHABLE", p.name);
         }
+    }
+    for i in &s.items {
+        let mut extra = String::new();
+        if i.state.pinned.is_some() {
+            extra.push_str(&format!(", pinned on [{}]", i.pin_holders.join(", ")));
+        }
+        if let Some(d) = i.state.pending_delete {
+            let left = d.saturating_sub(home::now());
+            extra.push_str(&format!(
+                ", PENDING DELETE, leaves friends in {}:{:02}:{:02}",
+                left / 3600,
+                left % 3600 / 60,
+                left % 60
+            ));
+        }
+        println!("  {:<16} on [{}]{extra}", i.name, i.holders.join(", "));
+    }
+    for w in &s.warnings {
+        println!("warning: {w}");
     }
     Ok(())
 }
@@ -1641,7 +1658,8 @@ pub(crate) fn check_repos_mode(r: Option<&str>) -> Result<()> {
 
 #[derive(clap::Subcommand)]
 enum ServiceCmd {
-    /// Start `bb run` at login and keep it running.
+    /// Start `bb run` at login (or, run by root, at boot) and keep it running. Works with
+    /// systemd and runit.
     Install,
     /// Stop starting it at login.
     Uninstall,

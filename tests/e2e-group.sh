@@ -3,6 +3,9 @@
 # leaving a group, and the creator folding everyone's changes into the signed list that older
 # versions read. Five servers on loopback.
 set -euo pipefail
+# Like grep, but -q reads all of its input: leaving early would break the pipe of the command
+# before it, which then fails (seen on slow machines).
+grep() { local -; set -o pipefail; case "$1" in -q*) local f="-${1#-q}"; shift; if [ "$f" = - ]; then command grep "$@" | cat > /dev/null; else command grep "$f" "$@" | cat > /dev/null; fi;; *) command grep "$@";; esac; }
 # Never install or restart a real background service on the machine running the tests.
 export BB_NO_SERVICE=1
 BB="${BB:-$(dirname "$0")/../target/debug/bb}"
@@ -41,7 +44,7 @@ pass "only the creator decides who may invite"
 echo "== appointed people invite and remove"
 b o node group --invite appointed --appoint a > "$T/x" 2>&1 || { cat "$T/x"; fail "set appointed"; }
 b b node group | grep -q "who may invite: appointed" || fail "b didn't learn the setting"
-b b node group | grep -q "appointed: a" && pass "the setting reached the others"
+b b node group | grep -q "appointed: a" && pass "the setting reached the others" || fail "not: the setting reached the others"
 b b node invite > "$T/x" 2>&1 && fail "someone not appointed made an invite"
 pass "someone not appointed can't invite"
 join c a || fail "a's invite"
@@ -69,9 +72,9 @@ until_members c "c " || fail "c's refused join left it in a group"
 
 echo "== leaving"
 b o node leave > "$T/x" 2>&1 && fail "the creator left a group with people in it"
-grep -q "you can't leave it while others are in it" "$T/x" && pass "the creator can't leave while others are in it"
+grep -q "you can't leave it while others are in it" "$T/x" && pass "the creator can't leave while others are in it" || fail "not: the creator can't leave while others are in it"
 b d node leave > "$T/x" 2>&1 || { cat "$T/x"; fail "d leaves"; }
-grep -q "after 6 hours" "$T/x" && pass "leaving says friends delete the copies"
+grep -q "after 6 hours" "$T/x" && pass "leaving says friends delete the copies" || fail "not: leaving says friends delete the copies"
 [ "$(members d)" = "d " ] || fail "d isn't on its own"
 until_members o "a b o " && until_members a "a b o " && until_members b "a b o " && pass "the others learned d left" || fail "leave spread"
 python3 - "$T/o/group.base.json" <<'PY' && pass "and the creator's signed list dropped d" || fail "leave not folded"
@@ -80,6 +83,6 @@ PY
 b d node join "$(b o node invite 2>/dev/null)" --name d --addr 127.0.0.1:${PORT[o]} >/dev/null && link
 until_members a "a b d o " && pass "the creator can invite someone back after they left" || fail "re-invite"
 b a node join "$(b c node invite 2>/dev/null)" --name a --addr 127.0.0.1:${PORT[c]} > "$T/x" 2>&1 && fail "joined a second group"
-grep -q "leave it first" "$T/x" && pass "joining another group asks you to leave this one first"
+grep -q "leave it first" "$T/x" && pass "joining another group asks you to leave this one first" || fail "not: joining another group asks you to leave this one first"
 
 echo ALL PASSED

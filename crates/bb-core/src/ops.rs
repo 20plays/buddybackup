@@ -96,6 +96,26 @@ pub struct ItemSpec {
     pub repos_mode: Option<String>,
     /// Restore commands that replace the plugin's (an app in Docker, say).
     pub hooks: Option<HookOverride>,
+    /// Only files directly in the data folder, not in folders inside it.
+    pub shallow: bool,
+}
+
+/// Plugins say `systemctl stop app`. Where the app runs under runit instead (Void Linux), the
+/// same thing is `sv stop app`; decided on the machine the command runs on. Anything more
+/// elaborate than that is left exactly as written.
+fn portable_service_cmd(cmd: &str) -> String {
+    let w: Vec<&str> = cmd.split_whitespace().collect();
+    match w[..] {
+        ["systemctl", verb @ ("stop" | "start" | "restart"), svc]
+            if svc
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.@".contains(c)) =>
+        {
+            let name = svc.trim_end_matches(".service");
+            format!("if [ ! -d /run/systemd/system ] && command -v sv >/dev/null 2>&1; then sv -w 60 {verb} {name}; else {cmd}; fi")
+        }
+        _ => cmd.to_string(),
+    }
 }
 
 impl ItemSpec {
@@ -105,6 +125,7 @@ impl ItemSpec {
         if let Some(r) = &self.repos_mode {
             m.source.repos_mode = Some(r.clone());
         }
+        m.source.shallow |= self.shallow;
         if let Some(h) = &self.hooks {
             if h.stop.is_some() {
                 m.restore.stop = h.stop.clone();
@@ -115,6 +136,9 @@ impl ItemSpec {
             if h.health.is_some() {
                 m.restore.health = h.health.clone();
             }
+        }
+        for c in [&mut m.restore.stop, &mut m.restore.start] {
+            *c = c.take().map(|c| portable_service_cmd(&c));
         }
         Ok(m)
     }
@@ -129,6 +153,7 @@ impl ItemSpec {
             state_dir: std::env::temp_dir(),
             repos_mode: None,
             hooks: None,
+            shallow: false,
         }
     }
 
@@ -372,6 +397,7 @@ pub fn fingerprint(spec: &ItemSpec) -> Result<String> {
     let (inc, exc) = (m.include_set()?, m.exclude_set()?);
     let mut h = Sha256::new();
     for e in walkdir::WalkDir::new(&dir)
+        .max_depth(m.source.depth())
         .sort_by_file_name()
         .into_iter()
         .filter_map(|e| e.ok())
@@ -449,4 +475,26 @@ pub fn copy_status(item: &str, store: &Path) -> CopyStatus {
 /// Read an identity file for decrypting (kept here so callers need not import crypto).
 pub fn load_identity(path: &Path) -> Result<age::pq::Identity> {
     crypto::read_identity_file(path).with_context(|| format!("reading identity {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_commands_work_with_runit_too() {
+        let c = portable_service_cmd("systemctl stop vaultwarden");
+        assert!(
+            c.contains("sv -w 60 stop vaultwarden")
+                && c.contains("else systemctl stop vaultwarden")
+        );
+        for same in [
+            "true",
+            "docker stop x",
+            "systemctl stop a; rm -rf b",
+            "systemctl --user stop a",
+        ] {
+            assert_eq!(portable_service_cmd(same), same);
+        }
+    }
 }
