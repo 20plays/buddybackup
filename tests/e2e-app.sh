@@ -25,9 +25,10 @@ unset DISPLAY WAYLAND_DISPLAY
 export BB_NO_OPEN=1 BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2 BB_SCHED_TICK=1 BB_WATCH_QUIET=1 BB_WATCH_GAP=0 BB_VERIFY_FIRST=3
 export BB_RELEASE_API=file:///dev/null # asks nobody outside
 wait_for() { for i in $(seq 1 80); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
-server() { # name port
-  HOME="$T" BB_PAIR_ADDR=127.0.0.1:$2 "$BB" --home "$T/$1" server --name $1 > "$T/$1.out" 2>&1 || { cat "$T/$1.out"; fail "server $1"; }
-  HOME="$T" BB_PAIR_ADDR=127.0.0.1:$2 BB_BIND=127.0.0.1:$2 "$BB" --home "$T/$1" run > "$T/$1.log" 2>&1 & PIDS="$PIDS $!"
+server() { # name port (a home of its own: the server looks for apps in its own, too)
+  mkdir -p "$T/shome"
+  HOME="$T/shome" BB_PAIR_ADDR=127.0.0.1:$2 "$BB" --home "$T/$1" server --name $1 > "$T/$1.out" 2>&1 || { cat "$T/$1.out"; fail "server $1"; }
+  HOME="$T/shome" BB_PAIR_ADDR=127.0.0.1:$2 BB_BIND=127.0.0.1:$2 "$BB" --home "$T/$1" run > "$T/$1.log" 2>&1 & PIDS="$PIDS $!"
   wait_for "$T/$1.log" "listening on" || fail "$1 start"
 }
 code() { grep -o 'bbpair1-[A-Za-z0-9_-]*' "$T/$1.out" | head -1; }
@@ -286,17 +287,16 @@ P
 chmod +x "$T/bin/bb"
 export BB_RELEASE_PUBKEY="$("$BB" release keygen --out "$T/k" | tail -1)" BB_RELEASE_URL="file://$T/rel"
 cp "$APP" "$REL/bb-app_$A-linux"; (cd "$REL" && sha256sum bb-app_$A-linux > bb-app_$A-linux.sha256)
-printf '#!/bin/sh\necho "$1" > "%s/browser"\n' "$T" > "$T/bin/xdg-open"; chmod +x "$T/bin/xdg-open"
+printf '#!/bin/sh\necho "$2" > "%s/told"\n' "$T" > "$T/bin/notify-send"; chmod +x "$T/bin/notify-send"
 open() { rm -f "$T/opened"; env -u BB_NO_OPEN PATH="$T/bin:$PATH" HOME="$T/fpc-home" GSETTINGS_BACKEND=memory GDK_BACKEND=x11 GSK_RENDERER=cairo GDK_DEBUG=no-portals GTK_A11Y=none \
   BB_APP_DRIVE="
 until Nothing is protected yet
 dump $T/opened
-quit" DISPLAY=:$(cat "$T/screen-fpc") timeout 60 dbus-run-session --config-file="$T/bus.conf" -- sh -c '"$0" --home "$1" open; i=0; while [ ! -s "$2/opened" ] && [ ! -s "$2/browser" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.5' "$T/bin/bb" "$T/fpc" "$T" > "$T/open.out" 2>&1; }
-open; grep -q "browser instead.*no signature" "$T/open.out" && [ ! -e "$T/opened" ] && grep -q "http://127" "$T/browser" && [ ! -e "$T/fpc/app/0.9.9/bb-app" ] && pass "an unsigned app isn't run; the page in the browser opens instead, saying why" || { cat "$T/open.out"; fail "unsigned"; }
-PIDS="$PIDS $(pgrep -f -- "--home $T/fpc ui" || true)"
+quit" DISPLAY=:$(cat "$T/screen-fpc") timeout 60 dbus-run-session --config-file="$T/bus.conf" -- sh -c '"$0" --home "$1" open; i=0; while [ ! -s "$2/opened" ] && [ ! -s "$2/told" ] && [ $i -lt 100 ]; do sleep 0.2; i=$((i+1)); done; sleep 0.5' "$T/bin/bb" "$T/fpc" "$T" > "$T/open.out" 2>&1; }
+open; grep -q "can't open.*no signature" "$T/open.out" && [ ! -e "$T/opened" ] && grep -q "no signature" "$T/told" && [ ! -e "$T/fpc/app/0.9.9/bb-app" ] && pass "an unsigned app isn't run, and it says why" || { cat "$T/open.out"; fail "unsigned"; }
 # bb's signature must not pass for the app's, nor the other way round.
 cp "$REL/bb-app_$A-linux" "$REL/bb-$A-linux"; "$BB" release sign --key "$T/k" --tag v0.9.9 "$REL/bb-$A-linux" >/dev/null; mv "$REL/bb-$A-linux.sig" "$REL/bb-app_$A-linux.sig"
-rm -f "$T/browser"; open; [ ! -e "$T/opened" ] && grep -q "isn't signed" "$T/open.out" && pass "a signature made for bb doesn't count for the app" || { cat "$T/open.out"; fail "wrong name"; }
+rm -f "$T/told"; open; [ ! -e "$T/opened" ] && grep -q "isn't signed" "$T/open.out" && pass "a signature made for bb doesn't count for the app" || { cat "$T/open.out"; fail "wrong name"; }
 "$BB" release sign --key "$T/k" --tag v0.9.9 "$REL/bb-app_$A-linux" >/dev/null
-rm -f "$T/browser"; open; grep -q "Nothing is protected yet" "$T/opened" && [ ! -e "$T/browser" ] && [ ! -e "$T/fpc/app-note.txt" ] && pass "bb open fetches the signed app for its version and shows it" || { cat "$T/open.out"; fail "open"; }
+rm -f "$T/told"; open; grep -q "Nothing is protected yet" "$T/opened" && [ ! -e "$T/told" ] && pass "bb open fetches the signed app for its version and shows it" || { cat "$T/open.out"; fail "open"; }
 echo ALL PASSED

@@ -2,7 +2,7 @@
 //! (KeePassXC, game saves) is protected without anyone remembering to launch anything.
 
 use crate::home::Home;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -588,16 +588,18 @@ fn quiet_runner(home: &Home) -> Result<impl Fn(&[&str]) -> Result<()>> {
 }
 
 /// A desktop: it protects what you choose and manages your server and containers. It keeps no
-/// keys and stores nothing for friends; the page connects it to your server.
+/// keys and stores nothing for friends; the app connects it to your server.
 pub fn setup(home: &Home) -> Result<()> {
     std::fs::create_dir_all(&home.0)?;
     install_and_tell(home, Kind::Desktop);
     desktop_entry(home);
     if std::env::var_os("BB_NO_OPEN").is_some() {
     } else if graphical() {
-        let _ = open_ui(home);
+        if let Err(e) = open_ui(home) {
+            eprintln!("{e:#}");
+        }
     } else {
-        println!("Done. Run `bb open` for the control page.");
+        println!("Done. Open Buddybackup from your app menu.");
     }
     Ok(())
 }
@@ -675,7 +677,7 @@ pub fn connect(
     let mut handed = false;
     if home.config()?.agent.and_then(|a| a.node).is_none() {
         let t = node_ticket.context(
-            "this machine isn't linked to your storage yet: add --node <code> from the page",
+            "this machine isn't linked to your storage yet: add --node <code> from the app",
         )?;
         let mut a = vec!["agent", "link-node", t.as_str(), "--back", ticket.as_str()];
         if let Some(x) = addr.as_deref() {
@@ -686,9 +688,9 @@ pub fn connect(
     }
     install_and_tell(home, Kind::Server);
     if handed {
-        println!("Done. The Buddybackup page adds this computer by itself within a few seconds.\nIf it doesn't, paste this code there:\n\n{ticket}\n");
+        println!("Done. The Buddybackup app adds this computer by itself within a few seconds.\nIf it doesn't, paste this code there:\n\n{ticket}\n");
     } else {
-        println!("Paste this on the Buddybackup page:\n\n{ticket}\n");
+        println!("Paste this in the Buddybackup app:\n\n{ticket}\n");
     }
     Ok(())
 }
@@ -698,32 +700,6 @@ fn graphical() -> bool {
         .iter()
         .any(|v| std::env::var_os(v).is_some())
 }
-
-/// Is a control page already listening for this URL?
-fn page_alive(url: &str) -> bool {
-    use std::io::{Read, Write};
-    let Some((hostport, token)) = url.strip_prefix("http://").and_then(|r| r.split_once("/#"))
-    else {
-        return false;
-    };
-    let Ok(addr) = hostport.parse::<std::net::SocketAddr>() else {
-        return false;
-    };
-    let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1))
-    else {
-        return false;
-    };
-    let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-    if s.write_all(format!("GET /api/overview HTTP/1.1\r\nHost: {hostport}\r\nx-bb-token: {token}\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 16];
-    let n = s.read(&mut buf).unwrap_or(0);
-    buf[..n].starts_with(b"HTTP/1.1 200")
-}
-
-/// Why the app couldn't be used last time (the page in the browser shows it).
-pub const APP_NOTE: &str = "app-note.txt";
 
 fn app_path(home: &Home) -> PathBuf {
     home.0
@@ -826,83 +802,32 @@ fn find_app(home: &Home) -> std::result::Result<PathBuf, String> {
     works(&here).map(|_| here)
 }
 
-/// `bb open`: show the app. Where it can't run (no GTK 4, a musl system), the same controls
-/// open as a page in the browser instead, after saying why.
+/// `bb open`: show the app. Where it can't run (no GTK 4, a musl system, no screen), say why.
 pub fn open_ui(home: &Home) -> Result<()> {
-    if graphical() && std::env::var_os("BB_NO_OPEN").is_none() {
-        match find_app(home) {
-            Ok(app) => {
-                use std::os::unix::process::CommandExt;
-                let mut c = Command::new(app);
-                c.env("BB_BIN", crate::update::own_binary()?)
-                    .env("BB_HOME", &home.0)
-                    .stdin(std::process::Stdio::null())
-                    .process_group(0);
-                c.spawn().context("starting the app")?;
-                let _ = std::fs::remove_file(home.0.join(APP_NOTE));
-                return Ok(());
-            }
-            Err(why) => {
-                eprintln!("Opening in your browser instead: {why}.");
-                let _ = crate::home::write_private(&home.0.join(APP_NOTE), &why);
-            }
-        }
-    }
-    open_page(home)
-}
-
-/// The control page in the browser, started first if it isn't running.
-fn open_page(home: &Home) -> Result<()> {
-    let file = home.0.join("ui-url");
-    let running = || {
-        std::fs::read_to_string(&file)
-            .ok()
-            .map(|u| u.trim().to_string())
-            .filter(|u| page_alive(u))
-    };
-    let url = match running() {
-        Some(u) => u,
-        None => {
-            let _ = std::fs::remove_file(&file);
-            let me = std::env::current_exe()?;
-            {
-                use std::os::unix::process::CommandExt;
-                Command::new(&me)
-                    .arg("--home")
-                    .arg(&home.0)
-                    .args(["ui", "--port", "0"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .process_group(0)
-                    .spawn()
-                    .context("starting the control page")?;
-            }
-            let mut found = None;
-            for _ in 0..80 {
-                if let Some(u) = running() {
-                    found = Some(u);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(125));
-            }
-            found.context("the control page didn't start; try `bb ui` in a terminal to see why")?
+    ensure!(
+        graphical() && std::env::var_os("BB_NO_OPEN").is_none(),
+        "there is no screen here to open the app on"
+    );
+    let app = match find_app(home) {
+        Ok(app) => app,
+        Err(why) => {
+            // Opened from the app menu, nothing printed is seen.
+            let _ = Command::new("notify-send")
+                .args(["Buddybackup can't open", &why])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            bail!("Buddybackup can't open: {why}");
         }
     };
-    if std::env::var_os("BB_NO_OPEN").is_some() || !graphical() {
-        println!("Control page: {url}");
-        return Ok(());
-    }
-    let ok = Command::new("xdg-open")
-        .arg(&url)
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new(app);
+    c.env("BB_BIN", crate::update::own_binary()?)
+        .env("BB_HOME", &home.0)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok();
-    if !ok {
-        println!("Open this in your browser: {url}");
-    }
+        .process_group(0);
+    c.spawn().context("starting the app")?;
     Ok(())
 }
 
@@ -916,7 +841,7 @@ fn desktop_paths() -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
-/// Put "Buddybackup" in the app menu so the control page opens with a click. Returns whether it did.
+/// Put "Buddybackup" in the app menu so it opens with a click. Returns whether it did.
 pub fn desktop_entry(home: &Home) -> bool {
     if is_root() || !(graphical() || std::env::var_os("BB_FORCE_DESKTOP").is_some()) {
         return false;

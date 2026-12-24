@@ -155,12 +155,25 @@ pub struct Record {
     pub sig: String,
 }
 
+/// What a member chose to be called, signed by them. Kept apart from `records`, so that
+/// versions which don't know it skip it; the creator signs the name into the list for them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Name {
+    pub id: String,
+    pub name: String,
+    /// Higher replaces lower.
+    pub version: u64,
+    pub sig: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Extra {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charter: Option<Charter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub records: Vec<Record>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<Name>,
 }
 
 /// Records kept at most (a group is a handful of friends; this only stops a flood).
@@ -191,6 +204,16 @@ fn record_bytes(group: &str, r: &Record) -> Vec<u8> {
         r.name.replace(['\n', '\t'], " "),
         r.by,
         r.base
+    )
+    .into_bytes()
+}
+
+fn name_bytes(group: &str, n: &Name) -> Vec<u8> {
+    format!(
+        "buddybackup-name-v1\n{group}\n{}\n{}\n{}\n",
+        n.id,
+        n.name.replace(['\n', '\t'], " "),
+        n.version
     )
     .into_bytes()
 }
@@ -325,9 +348,15 @@ impl State {
                 }
             }
             if !grew {
-                return v;
+                break;
             }
         }
+        for m in &mut v {
+            if let Some(n) = self.extra.names.iter().find(|n| n.id == m.id) {
+                m.name = n.name.clone();
+            }
+        }
+        v
     }
 
     pub fn can_invite(&self, who: &str) -> bool {
@@ -370,6 +399,20 @@ impl State {
                 && verify_record(&group, &r).is_ok()
             {
                 self.extra.records.push(r);
+                changed = true;
+            }
+        }
+        for n in other.names {
+            let old = self.extra.names.iter().position(|x| x.id == n.id);
+            let newer = match old {
+                Some(i) => n.version > self.extra.names[i].version,
+                None => self.extra.names.len() < MAX_RECORDS,
+            };
+            if newer && check_sig(&n.id, &name_bytes(&group, &n), &n.sig).is_ok() {
+                match old {
+                    Some(i) => self.extra.names[i] = n,
+                    None => self.extra.names.push(n),
+                }
                 changed = true;
             }
         }
@@ -565,6 +608,36 @@ pub fn change(home: &Home, f: impl FnOnce(&mut Vec<Member>) -> Result<()>) -> Re
         st.base = members;
         st.save(home)?;
         Ok(st)
+    })
+}
+
+/// Change what friends call this node. The creator signs it into the list at once; anyone
+/// else's signed name is passed on, and the creator signs it in when it arrives.
+pub fn rename_self(home: &Home, name: &str) -> Result<State> {
+    home.locked(|| {
+        let mut st = State::load(home).context("this node has no group yet")?;
+        let key = home.secret_key()?;
+        let me = key.public().to_string();
+        ensure!(
+            !st.effective()
+                .iter()
+                .any(|m| m.id != me && m.name.eq_ignore_ascii_case(name)),
+            "someone in your group is already called {name}"
+        );
+        let old = st.extra.names.iter().position(|n| n.id == me);
+        let mut n = Name {
+            id: me,
+            name: name.to_string(),
+            version: old.map_or(1, |i| st.extra.names[i].version + 1),
+            sig: String::new(),
+        };
+        n.sig = hex::encode(key.sign(&name_bytes(st.creator(), &n)).to_bytes());
+        match old {
+            Some(i) => st.extra.names[i] = n,
+            None => st.extra.names.push(n),
+        }
+        st.save(home)?;
+        Ok(fold(home)?.unwrap_or(st))
     })
 }
 
@@ -862,8 +935,8 @@ mod tests {
         }
         fn give(&mut self, records: Vec<Record>) {
             self.st.merge_extra(Extra {
-                charter: None,
                 records,
+                ..Default::default()
             });
         }
         fn charter(&mut self, policy: Policy, admins: &[usize]) {
@@ -876,12 +949,45 @@ mod tests {
             );
             self.st.merge_extra(Extra {
                 charter: Some(c),
-                records: vec![],
+                ..Default::default()
             });
         }
         fn has(&self, id: &str) -> bool {
             self.st.effective().iter().any(|m| m.id == id)
         }
+    }
+
+    #[test]
+    fn only_a_member_can_say_what_they_are_called() {
+        let mut g = G::new(3);
+        let named = |g: &G, by: usize, of: usize, name: &str, version| {
+            let mut n = Name {
+                id: g.keys[of].public().to_string(),
+                name: name.into(),
+                version,
+                sig: String::new(),
+            };
+            let bytes = name_bytes(&g.st.meta.creator, &n);
+            n.sig = hex::encode(g.keys[by].sign(&bytes).to_bytes());
+            Extra {
+                names: vec![n],
+                ..Default::default()
+            }
+        };
+        let name_of = |g: &G, i: usize| {
+            let id = g.id(i);
+            g.st.effective()
+                .into_iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .name
+        };
+        let before = name_of(&g, 1);
+        assert!(!g.st.merge_extra(named(&g, 2, 1, "forged", 1)));
+        assert_eq!(name_of(&g, 1), before);
+        assert!(g.st.merge_extra(named(&g, 1, 1, "attic", 2)));
+        assert!(!g.st.merge_extra(named(&g, 1, 1, "older", 1)));
+        assert_eq!(name_of(&g, 1), "attic");
     }
 
     #[test]
@@ -992,7 +1098,7 @@ mod tests {
         let c = make_charter(&stranger, 9, Policy::Everyone, vec![]);
         g.st.merge_extra(Extra {
             charter: Some(c),
-            records: vec![],
+            ..Default::default()
         });
         assert_eq!(
             g.st.policy(),

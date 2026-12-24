@@ -18,7 +18,7 @@ export BB_NO_OPEN=1 BB_LOCAL=1 BB_NO_SERVICE=1 BB_SETTLE_SECS=2 BB_SCHED_TICK=1 
 SRV=127.0.0.1:47861; FRI=127.0.0.1:47862
 wait_for() { for i in $(seq 1 60); do grep -q "$2" "$1" 2>/dev/null && return 0; sleep 0.25; done; return 1; }
 stop() { kill ${PID[$1]}; for i in $(seq 1 40); do kill -0 ${PID[$1]} 2>/dev/null || return 0; sleep 0.25; done; }
-srv() { HOME="$T" BB_PAIR_ADDR=$SRV BB_BIND=$SRV "$BB" --home "$T/srv" run > "$T/srv.log" 2>&1 & PID[srv]=$!; wait_for "$T/srv.log" "listening on" || fail "server start"; }
+srv() { mkdir -p "$T/shome"; HOME="$T/shome" BB_PAIR_ADDR=$SRV BB_BIND=$SRV "$BB" --home "$T/srv" run > "$T/srv.log" 2>&1 & PID[srv]=$!; wait_for "$T/srv.log" "listening on" || fail "server start"; }
 post() { curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d "$1" "http://127.0.0.1:47864/api/do"; }
 get() { curl -s -H "x-bb-token: $TOK" "http://127.0.0.1:47864/api/overview"; }
 text() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("text") if "text" in d else "ERROR "+d["error"])'; }
@@ -27,11 +27,11 @@ until_ok() { local end=$((SECONDS+${2:-30})); while [ $SECONDS -lt $end ]; do ge
 d=json.load(sys.stdin); m={x['name']:x for x in d['machines']}; s=d['safety']; it={i['name']: i for i in s['items']}; log=[e['text'] for e in (d['fleet'] or {}).get('activity',[])]
 sys.exit(0 if ($1) else 1)" 2>/dev/null && return 0; sleep 0.5; done; get | show; return 1; }
 
-HOME="$T" BB_PAIR_ADDR=$SRV "$BB" --home "$T/srv" server --name srv > "$T/server.out" 2>&1 || { cat "$T/server.out"; fail "server"; }
+mkdir -p "$T/shome"; HOME="$T/shome" BB_PAIR_ADDR=$SRV "$BB" --home "$T/srv" server --name srv > "$T/server.out" 2>&1 || { cat "$T/server.out"; fail "server"; }
 srv
 mkdir -p "$T/pc-home"
 HOME="$T/pc-home" BB_BIND=127.0.0.1:47863 "$BB" --home "$T/pc" run > "$T/pc.log" 2>&1 & PID[pc]=$!
-HOME="$T/pc-home" "$BB" --home "$T/pc" ui --port 47864 > "$T/pc.ui" 2>&1 & PID[ui]=$!
+HOME="$T/pc-home" python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$T/pc" --port 47864 > "$T/pc.ui" 2>&1 & PID[ui]=$!
 wait_for "$T/pc.ui" "http://127" || fail "ui"; TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/pc.ui" | head -1)"
 post "{\"op\":\"pair\",\"ticket\":\"$(grep -o 'bbpair1-[A-Za-z0-9_-]*' "$T/server.out")\"}" | text | grep -qx srv || fail "pair"
 until_ok 's["title"] == "Nothing is protected yet"' && pass "with nothing protected, it doesn't say everything is fine" || fail "empty verdict"
@@ -57,7 +57,7 @@ INV="$(post '{"op":"invite","machine":"srv"}' | text)"
 state() { post "{\"op\":\"invite-state\",\"machine\":\"srv\",\"arg\":\"$INV\"}" | text; }
 state | grep -q waiting && pass "an open invite says it's waiting" || fail "waiting: $(state)"
 S=$(date +%s%N)
-HOME="$T/fctl" "$BB" --home "$T/fctl" ui --port 47865 > "$T/f.ui" 2>&1 & PID[fui]=$!; wait_for "$T/f.ui" "http://127" || fail "friend ui"
+HOME="$T/fctl" python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$T/fctl" --port 47865 > "$T/f.ui" 2>&1 & PID[fui]=$!; wait_for "$T/f.ui" "http://127" || fail "friend ui"
 FTOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/f.ui" | head -1)"
 curl -s -H "x-bb-token: $FTOK" -H 'content-type: application/json' -d "{\"op\":\"join\",\"machine\":\"fri\",\"ticket\":\"$INV\",\"name\":\"fri\",\"addr\":\"$SRV\"}" "http://127.0.0.1:47865/api/do" | grep -q "Joined" || fail "join"
 state | grep -q '"joined"' && state | grep -q '"fri"' && pass "the moment they join, the invite says who" || fail "joined: $(state)"

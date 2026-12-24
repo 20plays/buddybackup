@@ -41,6 +41,32 @@ pub fn size(b: u64) -> String {
     glib::format_size(b).to_string()
 }
 
+/// How far a transfer (`done` of `total` bytes) is: a bar, and the same in words.
+pub fn transfer(v: &Value) -> Option<(f64, String)> {
+    let (done, total) = (v["done"].as_u64()?, v["total"].as_u64().filter(|t| *t > 0)?);
+    Some((
+        done.min(total) as f64 / total as f64,
+        format!("{} of {}", size(done), size(total)),
+    ))
+}
+
+/// "1 backup, 125 MB; the last one arrived 2 hours ago", for what a friend keeps here.
+pub fn kept(p: &Value, now: u64) -> String {
+    let n = p["keeping"].as_u64().unwrap_or(0) as usize;
+    if n == 0 {
+        return "nothing yet".into();
+    }
+    let mut t = n_of(n, "backup", "backups");
+    // A server from before 0.6.2 only says how many.
+    if let Some(b) = p["kept_bytes"].as_u64().filter(|b| *b > 0) {
+        t += &format!(", {}", size(b));
+    }
+    if let Some(at) = p["kept_at"].as_u64() {
+        t += &format!("; the last one arrived {}", ago(now.saturating_sub(at)));
+    }
+    t
+}
+
 pub fn n_of(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -160,6 +186,8 @@ fn place(name: &str, have: bool, tip: &str) -> gtk::Label {
     let l = gtk::Label::new(Some(name));
     l.set_css_classes(&["place", if have { "have" } else { "missing" }]);
     l.set_tooltip_text(Some(tip));
+    // Not stretched when a row is taller for its branches.
+    l.set_valign(gtk::Align::Center);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
     l.set_max_width_chars(18);
     if name.chars().count() <= 14 {
@@ -200,25 +228,19 @@ pub fn chain(i: &Value, server: &str) -> gtk::Box {
         },
     ));
     line(&b);
-    let friends = list(i, "friends");
-    for (n, f) in friends.iter().enumerate() {
-        if n > 0 {
-            b.append(&hbox(4));
-            b.set_spacing(0);
-        }
-        let tip = match f["proven_age"].as_u64() {
-            Some(a) => format!("Proved their copy is intact {}", ago(a)),
-            None => "Says they have it; not proved yet".into(),
-        };
-        let p = place(s(f, "name"), true, &tip);
-        if n > 0 {
-            p.set_margin_start(4);
-        }
-        b.append(&p);
-    }
-    if friends.is_empty() {
-        b.append(&place("no friend", false, "No friend keeps a copy yet"));
-    }
+    // Friends as one count, however many there are; hovering says who.
+    let mut who: Vec<String> = list(i, "friends")
+        .iter()
+        .map(|f| match f["proven_age"].as_u64() {
+            Some(a) => format!("{}: proved their copy is intact {}", s(f, "name"), ago(a)),
+            None => format!("{}: says they have it; not proved yet", s(f, "name")),
+        })
+        .collect();
+    who.sort();
+    b.append(&match who.len() {
+        0 => place("no friend", false, "No friend keeps a copy yet"),
+        n => place(&n_of(n, "person", "people"), true, &who.join("\n")),
+    });
     b
 }
 

@@ -487,9 +487,64 @@ fn activity_filter(app: &Rc<App>) -> gtk::Box {
     bar
 }
 
+/// What is being moved right now, on this side and from the server to friends.
+fn under_way(app: &Rc<App>, d: &Value) -> Option<Widget> {
+    let g = group("Right now", "");
+    let mut any = false;
+    let mut add = |title: String, v: &Value, otherwise: &str| {
+        let (bar, words) = transfer(v).map_or((None, otherwise.to_string()), |(f, w)| (Some(f), w));
+        let r = row(&plain(&title), &words);
+        r.add_prefix(&icon("bb-working-symbolic", ""));
+        if let Some(f) = bar {
+            let b = gtk::ProgressBar::new();
+            b.set_fraction(f);
+            b.set_valign(gtk::Align::Center);
+            b.set_width_request(120);
+            r.add_suffix(&b);
+        }
+        g.add(&r);
+        any = true;
+    };
+    for m in list(d, "machines") {
+        let st = &m["agent"]["Status"];
+        if let Some(item) = st["running"].as_str() {
+            let title = format!("Backing up {item} on {}", s(m, "name"));
+            add(title, &st["progress"], "Getting it ready");
+        }
+    }
+    let srv = app.machine(&app.server());
+    let v = &srv["node"]["sending"];
+    if v.is_object() {
+        let title = format!("Sending {} to {}", s(v, "item"), s(v, "friend"));
+        add(title, v, "");
+    }
+    any.then(|| g.upcast())
+}
+
+/// What this server holds for each friend, whenever it arrived.
+fn kept_for_friends(app: &Rc<App>, d: &Value) -> Option<Widget> {
+    let srv = app.machine(&app.server());
+    let peers = list(&srv["node"], "peers");
+    if peers.is_empty() {
+        return None;
+    }
+    let g = group(
+        "Received from friends",
+        "What your server keeps for them now",
+    );
+    for p in peers {
+        let text = kept(p, d["now"].as_u64().unwrap_or(0));
+        let r = row(&plain(s(p, "name")), &text);
+        r.add_prefix(&icon("folder-download-symbolic", ""));
+        g.add(&r);
+    }
+    Some(g.upcast())
+}
+
 pub fn draw_activity(app: &Rc<App>, d: &Value) -> Vec<Widget> {
     let ev = list(&d["fleet"], "activity");
-    if ev.is_empty() {
+    let now_busy = under_way(app, d);
+    if ev.is_empty() && now_busy.is_none() && kept_for_friends(app, d).is_none() {
         let p = adw::StatusPage::builder()
             .icon_name("document-open-recent-symbolic")
             .title("Nothing to show yet")
@@ -504,6 +559,10 @@ pub fn draw_activity(app: &Rc<App>, d: &Value) -> Vec<Widget> {
     let now = gtk::glib::DateTime::now_local().ok();
     let mut out: Vec<Widget> = vec![activity_filter(app).upcast()];
     let shown = app.shown_activity.get();
+    out.extend(now_busy);
+    if shown != "me" {
+        out.extend(kept_for_friends(app, d));
+    }
     // What came from friends, against what this side did itself.
     let ev: Vec<_> = ev
         .iter()
@@ -512,12 +571,8 @@ pub fn draw_activity(app: &Rc<App>, d: &Value) -> Vec<Widget> {
             shown == "all" || theirs == (shown == "friends")
         })
         .collect();
-    if ev.is_empty() {
-        let none = gtk::Label::new(Some(if shown == "friends" {
-            "Nothing from friends yet."
-        } else {
-            "Nothing of yours yet."
-        }));
+    if ev.is_empty() && shown != "friends" {
+        let none = gtk::Label::new(Some("Nothing of yours yet."));
         none.add_css_class("dim-label");
         out.push(none.upcast());
     }

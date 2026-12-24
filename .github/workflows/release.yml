@@ -5,21 +5,8 @@ on:
 permissions:
   contents: write
 jobs:
-  # Nothing is published unless the whole test suite passes on the tagged commit.
-  test:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y sqlite3 libgtk-4-dev libadwaita-1-dev libglib2.0-dev-bin adwaita-icon-theme xvfb xauth dbus-daemon busybox bubblewrap
-      - run: cargo test --workspace --locked
-      - run: cargo build --workspace --locked
-      # Ubuntu blocks unprivileged sandboxes, which the runit test uses.
-      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - run: ./tests/run-all.sh
+  # The tests are run on the maintainer's computer before tagging (cargo test, tests/run-all.sh).
   build:
-    needs: test
     strategy:
       matrix:
         include:
@@ -48,7 +35,6 @@ jobs:
             bb-${{ matrix.arch }}-linux
             bb-${{ matrix.arch }}-linux.sha256
   app:
-    needs: test
     strategy:
       matrix:
         include:

@@ -389,13 +389,25 @@ fn form(app: &Rc<App>, f: &Flow, k: &'static Kind, machine: Option<String>, foun
     let comps = app.computers();
     let fv = found.clone().unwrap_or(Value::Null);
     let g = group("", "");
-    let at = machine
-        .as_ref()
+    let server = app.server();
+    // GitHub isn't on any computer of yours, so the one that is always on fetches it.
+    let preferred = machine.as_ref().or((k.id == "github").then_some(&server));
+    let at = preferred
         .and_then(|m| comps.iter().position(|c| c == m))
         .unwrap_or(0);
+    let labels: Vec<String> = comps
+        .iter()
+        .map(|c| {
+            if *c == server {
+                format!("{c} (your server)")
+            } else {
+                c.clone()
+            }
+        })
+        .collect();
     let which = combo(
         "On",
-        &comps.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
         at,
     );
     if comps.len() > 1 && found.is_none() {

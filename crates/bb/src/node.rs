@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -297,6 +298,9 @@ pub struct NodeStatus {
     /// This server is only serving until the main one is back.
     #[serde(default)]
     pub standing_in: bool,
+    /// Filled in when asked, never cached.
+    #[serde(default)]
+    pub sending: Option<Sending>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +376,21 @@ pub struct PeerInfo {
     /// How many of their backups this server keeps for them.
     #[serde(default)]
     pub keeping: usize,
+    /// Their size, and when the newest of them arrived.
+    #[serde(default)]
+    pub kept_bytes: u64,
+    #[serde(default)]
+    pub kept_at: Option<u64>,
+}
+
+/// A copy on its way to a friend right now.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Sending {
+    pub friend: String,
+    /// The backup's name.
+    pub item: String,
+    pub done: u64,
+    pub total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,6 +490,11 @@ fn stall_limit() -> Duration {
 /// How long to wait for an answer (not counting the time a body takes to move).
 pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(600);
 
+tokio::task_local! {
+    /// Set around an upload whose progress someone may ask about.
+    pub(crate) static MOVED: Arc<AtomicU64>;
+}
+
 /// Copy everything from `r` to `w`, failing only if nothing moves for `stall_limit()`.
 async fn copy_moving<R, W>(r: &mut R, w: &mut W) -> Result<u64>
 where
@@ -505,6 +529,7 @@ where
             .await
             .map_err(|_| stalled())??;
         n += k as u64;
+        let _ = MOVED.try_with(|m| m.fetch_add(k as u64, Relaxed));
     }
     Ok(n)
 }
@@ -601,7 +626,11 @@ pub struct Node {
     syncing: Arc<std::sync::atomic::AtomicBool>,
     /// Per friend: when they were last reachable, and whether an alert went out about them.
     seen: Arc<std::sync::Mutex<HashMap<String, (u64, bool)>>>,
+    /// The copy on its way to a friend, and how much of it has gone.
+    sending: SendingNow,
 }
+
+type SendingNow = Arc<std::sync::Mutex<Option<(Sending, Arc<AtomicU64>)>>>;
 
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -626,6 +655,7 @@ impl Node {
             last: Arc::default(),
             syncing: Arc::default(),
             seen: Arc::default(),
+            sending: Arc::default(),
         }
     }
 
@@ -830,6 +860,42 @@ impl Node {
         r.map_err(|e| anyhow::anyhow!("{}: {e:#}", m.name))
     }
 
+    /// Upload one copy to a friend, saying how far it is while it goes.
+    async fn send_copy(
+        &self,
+        m: &Member,
+        item: Option<&String>,
+        total: u64,
+        req: &PeerReq,
+        blob: &Path,
+    ) -> Result<PeerResp> {
+        let done = Arc::new(AtomicU64::new(0));
+        // The list of names has no name of its own, and isn't worth a line.
+        if let Some(item) = item {
+            let s = Sending {
+                friend: m.name.clone(),
+                item: item.clone(),
+                done: 0,
+                total,
+            };
+            *self.sending.lock().unwrap() = Some((s, done.clone()));
+        }
+        let r = MOVED.scope(done, self.call(m, req, Some(blob), None)).await;
+        *self.sending.lock().unwrap() = None;
+        r
+    }
+
+    fn now_sending(&self) -> Option<Sending> {
+        self.sending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(s, done)| Sending {
+                done: done.load(Relaxed).min(s.total),
+                ..s.clone()
+            })
+    }
+
     async fn peer_list(&self, m: &Member) -> Result<PeerList> {
         match self.call(m, &PeerReq::List, None, None).await? {
             PeerResp::List {
@@ -942,8 +1008,10 @@ impl Node {
                         match own.current_verified(&item_ref) {
                             Ok((blob, _)) => {
                                 match self
-                                    .call(
+                                    .send_copy(
                                         m,
+                                        names.get(key),
+                                        cur.size,
                                         &PeerReq::Put {
                                             key: key.clone(),
                                             slot: "current".into(),
@@ -951,8 +1019,7 @@ impl Node {
                                             size: cur.size,
                                             low: low_keys.contains(key),
                                         },
-                                        Some(&blob),
-                                        None,
+                                        &blob,
                                     )
                                     .await
                                 {
@@ -1037,8 +1104,10 @@ impl Node {
                         if chosen {
                             if let Ok((blob, _)) = own.pinned_verified(&item_ref) {
                                 match self
-                                    .call(
+                                    .send_copy(
                                         m,
+                                        names.get(key),
+                                        p.size,
                                         &PeerReq::Put {
                                             key: key.clone(),
                                             slot: "pinned".into(),
@@ -1046,8 +1115,7 @@ impl Node {
                                             size: p.size,
                                             low: low_keys.contains(key),
                                         },
-                                        Some(&blob),
-                                        None,
+                                        &blob,
                                     )
                                     .await
                                 {
@@ -1160,7 +1228,9 @@ impl Node {
                         version: version.clone(),
                         connecting: false,
                         last_seen: Some(asked_at),
-                        keeping: self.keeping(&m.id),
+                        keeping: 0,
+                        kept_bytes: 0,
+                        kept_at: None,
                     });
                 }
                 _ => peers.push(PeerInfo {
@@ -1172,9 +1242,14 @@ impl Node {
                     version: None,
                     connecting: false,
                     last_seen: None,
-                    keeping: self.keeping(&m.id),
+                    keeping: 0,
+                    kept_bytes: 0,
+                    kept_at: None,
                 }),
             }
+        }
+        for (p, m) in peers.iter_mut().zip(&friends) {
+            self.fill_kept(p, &m.id);
         }
         self.alert_unreachable(&peers);
         {
@@ -1234,6 +1309,7 @@ impl Node {
             checked_at: asked_at,
             extras: vec![],
             standing_in: false,
+            sending: None,
         };
         *self.last.lock().unwrap() = Some((home::now(), status.clone()));
         Ok(status)
@@ -1422,6 +1498,7 @@ impl Node {
         };
         // Who is in the group, and what we may do in it, can change between syncs.
         s.group = group_view(&self.home);
+        s.sending = self.now_sending();
         self.add_extras(&mut s);
         let names: Vec<String> = self.home.members().into_iter().map(|m| m.name).collect();
         s.peers.retain(|p| names.contains(&p.name));
@@ -1429,9 +1506,9 @@ impl Node {
         let me = self.me();
         for m in self.home.members() {
             if let Some(p) = s.peers.iter_mut().find(|p| p.name == m.name) {
-                p.keeping = self.keeping(&m.id); // may have sent more since that sync
+                self.fill_kept(p, &m.id); // may have sent more since that sync
             } else if m.id != me {
-                s.peers.push(PeerInfo {
+                let mut p = PeerInfo {
                     name: m.name,
                     reachable: false,
                     used: 0,
@@ -1440,8 +1517,12 @@ impl Node {
                     version: None,
                     connecting: true,
                     last_seen: None,
-                    keeping: self.keeping(&m.id),
-                });
+                    keeping: 0,
+                    kept_bytes: 0,
+                    kept_at: None,
+                };
+                self.fill_kept(&mut p, &m.id); // there since before a restart
+                s.peers.push(p);
             }
         }
         if home::now().saturating_sub(at) > STATUS_FRESH_SECS {
@@ -1698,16 +1779,20 @@ impl Node {
         }
     }
 
-    /// How many backups this server keeps for a friend.
-    fn keeping(&self, id: &str) -> usize {
+    /// What this server keeps for a friend: how many backups, their size, the newest arrival.
+    fn fill_kept(&self, p: &mut PeerInfo, id: &str) {
         let names = store::item_key(NAMES_ITEM); // everyone has one; it isn't a backup
-        self.replicas(id).map_or(0, |r| {
-            r.keys()
-                .iter()
-                .filter(|k| **k != names)
-                .filter(|k| r.has_current(&format!("key:{k}")))
-                .count()
-        })
+        (p.keeping, p.kept_bytes, p.kept_at) = (0, 0, None);
+        let Ok(r) = self.replicas(id) else {
+            return;
+        };
+        for k in r.keys().iter().filter(|k| **k != names) {
+            if let Some(m) = r.state(&format!("key:{k}")).current {
+                p.keeping += 1;
+                p.kept_bytes += m.size;
+                p.kept_at = p.kept_at.max(Some(m.created_unix));
+            }
+        }
     }
 
     /// Someone joined (or we joined them): connect and exchange backups now, trying again for
@@ -1947,6 +2032,9 @@ pub async fn owner_local(
         (OwnerResp::Status(mut s), Caller::Agent(id)) => {
             s.items
                 .retain(|c| node.putter(&c.name).as_deref() == Some(id.as_str()));
+            s.sending = s
+                .sending
+                .filter(|x| s.items.iter().any(|c| c.name == x.item));
             OwnerResp::Status(s)
         }
         (r, _) => r,
@@ -2044,6 +2132,10 @@ async fn owner_local_inner(
         OwnerReq::Fleet { me, host, mine } => OwnerResp::Fleet(crate::fleet::fleet(node, who, me, &host, mine)?),
         OwnerReq::PairCode => OwnerResp::Ok { note: crate::net::make_pair_code(&node.home)? },
         OwnerReq::RenameMachine { id, name, addr } => {
+            if id == node.ep.id().to_string() {
+                // The server itself: friends know it by the name in the group's list.
+                rename_in_group(node, &name).await?;
+            }
             crate::fleet::rename(&node.home, &id, &name, addr)?;
             OwnerResp::Ok { note: String::new() }
         }
@@ -2508,6 +2600,26 @@ async fn join_redeem(node: &Node, peer: &str, req: JoinReq) -> Result<JoinResp> 
 
 /// Tell every other member about the group as we now hold it (best effort; they also pull it
 /// on sync). Returns how many took it.
+async fn rename_in_group(node: &Node, name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && name.len() <= 40,
+        "a name is 1 to 40 characters"
+    );
+    let _g = node.group.lock().await;
+    let st = crate::group::rename_self(&node.home, name)?;
+    node.home.edit_config(|cfg| {
+        if let Some(n) = cfg.node.as_mut() {
+            n.name = name.to_string();
+        }
+        Ok(())
+    })?;
+    let n = node.clone();
+    tokio::spawn(async move {
+        push_members(&n, &st, None).await;
+    });
+    Ok(())
+}
+
 async fn push_members(node: &Node, st: &crate::group::State, skip: Option<&str>) -> usize {
     let me = node.me();
     let mut set = tokio::task::JoinSet::new();
@@ -2989,6 +3101,20 @@ pub async fn recover(home: &Home, ticket: &str, friend_addr: Option<String>) -> 
 
 #[cfg(test)]
 mod version_tests {
+    #[tokio::test]
+    async fn an_upload_says_how_far_it_is() {
+        use super::*;
+        let moved = Arc::new(AtomicU64::new(0));
+        let data = vec![7u8; 600_000];
+        MOVED
+            .scope(moved.clone(), async {
+                copy_moving(&mut &data[..], &mut tokio::io::sink()).await
+            })
+            .await
+            .unwrap();
+        assert_eq!(moved.load(Relaxed), 600_000);
+    }
+
     #[tokio::test]
     async fn a_slow_transfer_is_fine_but_a_stalled_one_fails() {
         use tokio::io::AsyncWriteExt;

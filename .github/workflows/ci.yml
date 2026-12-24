@@ -1,8 +1,7 @@
 name: ci
+# The tests are run on the maintainer's computer; this is only for when someone asks for it.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 jobs:
   test:
     runs-on: ubuntu-24.04

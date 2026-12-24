@@ -67,6 +67,23 @@ fn draw(app: &Rc<App>, d: &Value, m: &str, name: &str) -> Vec<Widget> {
     l.set_hexpand(true);
     head.append(&l);
     top.append(&head);
+    // A bar for whichever transfer of this one is under way.
+    let srv = app.machine(&server);
+    let sending = &srv["node"]["sending"];
+    let agent = list(d, "machines").iter().find(|x| s(x, "name") == m);
+    let agent = agent.map_or(&Value::Null, |x| &x["agent"]["Status"]);
+    let moving = if s(agent, "running") == name {
+        transfer(&agent["progress"])
+    } else if s(sending, "item") == name {
+        transfer(sending)
+    } else {
+        None
+    };
+    if let Some((f, _)) = moving {
+        let b = gtk::ProgressBar::new();
+        b.set_fraction(f);
+        top.append(&b);
+    }
     let btns = hbox(8);
     if matches!(s(&i, "action"), "confirm-held") {
         btns.append(&super::home::fix(app, "confirm-held", m, name).unwrap());
@@ -122,12 +139,23 @@ fn draw(app: &Rc<App>, d: &Value, m: &str, name: &str) -> Vec<Widget> {
     );
     r.add_prefix(&icon("computer-symbolic", ""));
     g.add(&r);
-    let mut sub = match i["last_backup"].as_u64() {
+    // When the copy was made, and (nothing new since then) when it was last looked at.
+    let made = st["copy"]["age_secs"]
+        .as_u64()
+        .or(i["last_backup"].as_u64());
+    let mut sub = match made {
         Some(a) if i["on_server"] == true => format!("Encrypted copy from {}", ago(a)),
         _ => "No copy yet".into(),
     };
     if let (Some(b), true) = (i["size"].as_u64(), i["on_server"] == true) {
         sub += &format!(", {}", size(b));
+    }
+    if let (Some(made), Some(seen), true) =
+        (made, i["last_backup"].as_u64(), i["on_server"] == true)
+    {
+        if made > seen + 300 {
+            sub += &format!(". Checked {}: nothing had changed", ago(seen));
+        }
     }
     let r = row(
         &format!(
@@ -151,6 +179,12 @@ fn draw(app: &Rc<App>, d: &Value, m: &str, name: &str) -> Vec<Widget> {
             },
         );
         r.add_prefix(&icon("system-users-symbolic", ""));
+        g.add(&r);
+    }
+    if s(sending, "item") == name {
+        let words = transfer(sending).map_or(String::new(), |(_, w)| w);
+        let r = row(s(sending, "friend"), &format!("Being sent now: {words}"));
+        r.add_prefix(&icon("bb-working-symbolic", ""));
         g.add(&r);
     }
     let (have, want) = (
@@ -207,7 +241,7 @@ fn draw(app: &Rc<App>, d: &Value, m: &str, name: &str) -> Vec<Widget> {
         app,
         "schedule",
         "When it backs up",
-        &when(&st),
+        &(when(&st) + &next(agent, &st, name)),
         move |a| schedule(a, &m2, &n2),
     ));
     if st["cfg"].is_object() {
@@ -329,6 +363,24 @@ fn draw(app: &Rc<App>, d: &Value, m: &str, name: &str) -> Vec<Widget> {
     g.add(&r);
     out.push(g.upcast());
     out
+}
+
+/// How long until the timer backs it up again (nothing for those that follow changes).
+fn next(agent: &Value, st: &Value, name: &str) -> String {
+    let last = list(agent, "health")
+        .iter()
+        .find(|h| s(h, "name") == name && h["status"] == "ok")
+        .and_then(|h| h["last_ok_age"].as_u64());
+    match (st["every_secs"].as_u64(), last) {
+        (Some(every), Some(last)) if st["watch"] != true && s(agent, "running") != name => {
+            match every.saturating_sub(last) / 60 {
+                0 => ". Due now".into(),
+                m @ 1..=119 => format!(". Next in {m} minutes"),
+                m => format!(". Next in {} hours", (m + 30) / 60),
+            }
+        }
+        _ => String::new(),
+    }
 }
 
 fn when(st: &Value) -> String {

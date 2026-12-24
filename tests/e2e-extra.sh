@@ -31,7 +31,7 @@ HOME="$T/shome" BB_BIND=$FRI "$BB" --home "$F" run > "$T/f.log" 2>&1 &
 until_ok 30 "grep -q 'listening on' '$T/s.log' && grep -q 'listening on' '$T/f.log'" || fail "servers start"
 "$BB" --home "$H" setup > "$T/setup.out" 2>&1 || fail "setup"
 "$BB" --home "$H" run > "$T/run.log" 2>&1 &
-"$BB" --home "$H" ui --port $UI > "$T/ui.log" 2>&1 &
+python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$H" --port $UI > "$T/ui.log" 2>&1 &
 until_ok 30 "grep -q 'http://127' '$T/ui.log'" || fail "page"
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"
 post() { curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d "$1" http://127.0.0.1:$UI/api/do; }
@@ -44,6 +44,11 @@ op '"op":"backup","item":"notes"' | grep -q "Backed up\|Nothing changed" || fail
 INV="$(srv node invite 2>/dev/null)"
 HOME="$T/shome" "$BB" --home "$F" node join "$INV" --name fri --addr $MAIN >/dev/null || fail "friend joins"
 srv node member-addr fri $FRI >/dev/null
+called() { tr -d '\n ' < "$F/group.json" | command grep -q "\"name\":\"$1\""; }
+post '{"op":"rename-machine","machine":"srv","name":"attic"}' | grep -q "for your friends too" || fail "rename"
+until_ok 40 "called attic" && pass "a friend sees the server's new name" || fail "the friend still has the old name"
+post '{"op":"rename-machine","machine":"attic","name":"srv"}' >/dev/null
+until_ok 40 "called srv" && pass "and when it changes back" || fail "name not changed back"
 
 KEY="$(ls "$SH/store/own" | command grep -E '^[0-9a-f]{32}$' | head -20 | while read k; do [ -f "$SH/store/own/$k/current.json" ] && echo "$k"; done)"
 ITEM="$(python3 -c 'import json,sys; n=json.load(open(sys.argv[1])); print([k for k,v in n.items() if v=="notes"][0])' "$SH/store/own/names.json")"
@@ -112,7 +117,7 @@ op "\"op\":\"restore\",\"item\":\"notes\",\"node\":\"srv\",\"to\":\"$T/out\"" | 
 [ -f "$T/out$HOME/notes/late.txt" ] && [ -f "$T/out$HOME/notes/after.txt" ] && pass "and everything restores" || fail "files missing"
 until_ok 80 '[ "$(FSHA)" = "$(sha $X/store)" ]' && pass "the friend accepts the new server's copies" || fail "friend"
 
-is_node() { tr -d '\n ' < "$1/config.toml" | command grep -q 'roles=\["node"\]'; }
+is_node() { tr -d '\n ' < "$1/config.toml" | command grep -Eq 'roles=\["node"(,"agent")?,?\]'; }
 is_extra() { tr -d '\n ' < "$1/config.toml" | command grep -q 'roles=\["extra"\]'; }
 
 echo "== the old main comes back"
@@ -124,6 +129,7 @@ NOW="$(sha $X/store)"
 : > "$T/s.log"; start_main
 until_ok 200 "is_extra '$X'" && pass "the stand-in steps back" || fail "stand-in still serving"
 is_node "$SH" && pass "the old main is the main again" || fail "main lost its job"
+until_ok 20 "tr -d '\n ' < '$SH/config.toml' | grep -Eq 'roles=\\[[^]]*agent'" && pass "and can still protect things of its own" || fail "server lost its agent"
 until_ok 60 '[ "$(sha $SH/store)" = "$NOW" ]' && pass "with what happened while it was away" || fail "missed the newer copy"
 [ ! -e "$SH/store/own/$ITEM/pinned.json" ] && pass "and what was removed stays removed" || fail "removed safety copy came back"
 until_ok 40 "[ ! -e '$X/secret.key' ] && [ ! -e '$X/store/own/$ITEM/pinned.json' ]" && pass "the extra lets go of the shared ID and follows" || fail "extra did not follow"

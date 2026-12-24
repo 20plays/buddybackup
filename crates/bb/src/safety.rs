@@ -1,4 +1,4 @@
-//! "Am I safe?", answered in one place for the app, the page and the command line.
+//! "Am I safe?", answered in one place for the app and the command line.
 //!
 //! The rule behind every sentence here: say only what was checked. A backup that exists only on
 //! the owner's own server is not "safe", a copy at a friend counts once the friend has proved it,
@@ -144,6 +144,7 @@ pub fn judge(machines: &[Value], server: Option<&str>, now: u64) -> Safety {
             continue;
         }
         let running = st["running"].as_str();
+        let waiting = names(&st["waiting"]);
         let server_error = st["server_error"].as_str();
         for i in arr(st, "items") {
             if i["stopped"] == true {
@@ -165,6 +166,9 @@ pub fn judge(machines: &[Value], server: Option<&str>, now: u64) -> Safety {
                 cov,
                 peers.len(),
                 running == Some(&name),
+                &st["progress"],
+                waiting.contains(&name).then_some(running).flatten(),
+                node.map_or(&Value::Null, |n| &n["sending"]),
                 server_error,
                 now,
             ));
@@ -345,6 +349,17 @@ pub fn judge(machines: &[Value], server: Option<&str>, now: u64) -> Safety {
     }
 }
 
+/// "12.0 MB of 77.0 MB (15%)", for something with `done` and `total`.
+fn moved(v: &Value) -> Option<String> {
+    let (done, total) = (v["done"].as_u64()?, v["total"].as_u64().filter(|t| *t > 0)?);
+    Some(format!(
+        "{} of {} ({}%)",
+        crate::ui::human_size(done),
+        crate::ui::human_size(total),
+        done.min(total) * 100 / total
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn judge_item(
     machine: &str,
@@ -354,6 +369,9 @@ fn judge_item(
     cov: Option<&Value>,
     friends_in_group: usize,
     running: bool,
+    progress: &Value,
+    behind: Option<&str>,
+    sending: &Value,
     server_error: Option<&str>,
     now: u64,
 ) -> ItemSafety {
@@ -381,7 +399,11 @@ fn judge_item(
             .iter()
             .all(|f| f.proven_age.is_some_and(|a| a > 14 * DAY));
     let (level, line, action): (Level, String, Option<&'static str>) = if running {
-        (Level::Working, "Backing up now".into(), None)
+        let line = match moved(progress) {
+            Some(m) => format!("Sending it to your server: {m}"),
+            None => "Getting it ready to send".into(),
+        };
+        (Level::Working, line, None)
     } else if status == "waiting" {
         (
             Level::Warn,
@@ -481,6 +503,17 @@ fn judge_item(
         }
     };
     let line_unchecked = server_error.is_some() && line.starts_with("Can't check");
+    let fine = !running && level < Level::Warn;
+    let line = match (moved(sending), behind) {
+        (Some(m), _) if fine && sending["item"] == name => format!(
+            "Backed up {since}; sending it to {}: {m}",
+            sending["friend"].as_str().unwrap_or("a friend")
+        ),
+        (_, Some(other)) if fine && other != name => {
+            format!("Waiting its turn: {other} is being backed up first")
+        }
+        _ => line,
+    };
     ItemSafety {
         machine: machine.into(),
         name: name.into(),
@@ -560,6 +593,25 @@ mod tests {
         assert_eq!(
             at(world("ok", json!(["bob", "cy"]), both, two)).level,
             Level::Ok
+        );
+    }
+    #[test]
+    fn says_what_is_under_way() {
+        let mut w = world("ok", json!([]), json!({}), bob());
+        let line = |w: &[Value]| judge(w, Some("srv"), 10_000_000).items[0].line.clone();
+        w[1]["agent"]["Status"]["running"] = json!("kp");
+        assert_eq!(line(&w), "Getting it ready to send");
+        w[1]["agent"]["Status"]["progress"] = json!({"done": 1_000_000, "total": 4_000_000});
+        assert!(line(&w).ends_with("1.0 MB of 4.0 MB (25%)"), "{}", line(&w));
+        w[1]["agent"]["Status"]["running"] = json!("other");
+        w[1]["agent"]["Status"]["waiting"] = json!(["kp"]);
+        assert_eq!(line(&w), "Waiting its turn: other is being backed up first");
+        w[0]["node"]["sending"] =
+            json!({"friend": "bob", "item": "kp", "done": 3_000_000, "total": 4_000_000});
+        assert!(
+            line(&w).contains("sending it to bob: 3.0 MB"),
+            "{}",
+            line(&w)
         );
     }
     #[test]

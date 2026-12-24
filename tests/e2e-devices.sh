@@ -20,7 +20,7 @@ wait_for() { for i in $(seq 1 60); do grep -q "$2" "$1" 2>/dev/null && return 0;
 desk() { # name port agent-port
   mkdir -p "$T/$1-home"
   HOME="$T/$1-home" BB_BIND=127.0.0.1:$3 "$BB" --home "$T/$1" run > "$T/$1.log" 2>&1 & PIDS="$PIDS $!"; eval "RUN_$1=$!"
-  HOME="$T/$1-home" "$BB" --home "$T/$1" ui --port $2 > "$T/$1.ui" 2>&1 & PIDS="$PIDS $!"; eval "UI_$1=$!"
+  HOME="$T/$1-home" python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$T/$1" --port $2 > "$T/$1.ui" 2>&1 & PIDS="$PIDS $!"; eval "UI_$1=$!"
   wait_for "$T/$1.ui" "http://127" || fail "$1 ui"
   eval "TOK_$1=$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/$1.ui" | head -1) PORT_$1=$2"
 }

@@ -142,6 +142,27 @@ const BOOK: &str = "fleet.json";
 const SEEN: &str = "seen.json";
 const ACTIVITY: &str = "activity.json";
 const KEEP_EVENTS: usize = 200;
+/// Of those, this many places stay for what friends did: it is rare, while hourly backups
+/// of your own would push it out within days.
+const KEEP_THEIRS: usize = 20;
+
+/// The newest `keep` events, without losing the latest from friends.
+fn trim(v: &mut Vec<Event>, keep: usize) {
+    let theirs = |e: &Event| matches!(e.kind.as_str(), "received" | "friend");
+    let mut spare = keep.saturating_sub(v.iter().filter(|e| theirs(e)).count().min(KEEP_THEIRS));
+    let mut kept = 0;
+    v.retain(|e| {
+        if theirs(e) && kept < KEEP_THEIRS {
+            kept += 1;
+            true
+        } else if spare > 0 {
+            spare -= 1;
+            true
+        } else {
+            false
+        }
+    });
+}
 
 fn edit_book<T>(home: &Home, f: impl FnOnce(&mut Book) -> Result<T>) -> Result<T> {
     home.locked(|| {
@@ -190,7 +211,7 @@ pub fn log(home: &Home, kind: &str, text: impl Into<String>) {
     let _ = home.locked(|| {
         let mut v: Vec<Event> = read(home, ACTIVITY);
         v.insert(0, e);
-        v.truncate(KEEP_EVENTS);
+        trim(&mut v, KEEP_EVENTS);
         write(home, ACTIVITY, &v)
     });
 }
@@ -228,7 +249,7 @@ pub fn received(home: &Home, who: &str, size: u64) {
                 bytes,
             },
         );
-        v.truncate(KEEP_EVENTS);
+        trim(&mut v, KEEP_EVENTS);
         write(home, ACTIVITY, &v)
     });
 }
@@ -336,7 +357,7 @@ pub fn fleet(
         })
         .collect();
     let mut activity: Vec<Event> = read(home, ACTIVITY);
-    activity.truncate(60);
+    trim(&mut activity, 60);
     Ok(Fleet {
         devices,
         machines,
@@ -525,6 +546,16 @@ pub fn assign(node: &Node, item: &str, to: &str, take: bool) -> Result<&'static 
             .any(|c| c.is_agent() && c.id == p);
         ensure!(!linked, "another computer already backs up something called `{item}`. If that computer is gone, use Devices, then \"This computer replaces an old one\"; otherwise give this one a different name");
     }
+    // The server's own items: another computer mustn't take one over by using its name.
+    let own = node.ep.id().to_string();
+    let on_server = node
+        .home
+        .agent_cfg()
+        .is_ok_and(|a| a.items.iter().any(|i| i.name == item));
+    ensure!(
+        !on_server || to == own,
+        "your server already backs up something called `{item}`; give this one a different name"
+    );
     if node.putter(item).as_deref() == Some(to) {
         return Ok("mine");
     }
@@ -1006,5 +1037,22 @@ mod tests {
         );
         assert!(items[1].await_restore);
         assert!(!crate::sched::due(&items[1], &Default::default(), 9, true));
+    }
+
+    #[test]
+    fn friends_events_survive_many_of_your_own() {
+        let e = |at, kind: &str| Event {
+            at,
+            kind: kind.into(),
+            text: String::new(),
+            who: String::new(),
+            n: 0,
+            bytes: 0,
+        };
+        let mut v: Vec<Event> = (0..300).map(|i| e(1000 - i, "backup")).collect();
+        v.push(e(1, "received"));
+        trim(&mut v, 60);
+        assert_eq!(v.len(), 60);
+        assert_eq!((v[0].at, v[59].kind.as_str()), (1000, "received"));
     }
 }

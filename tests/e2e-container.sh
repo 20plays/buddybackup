@@ -24,7 +24,7 @@ PAIR="$(grep -o 'bbpair1-[A-Za-z0-9_-]*' "$T/server.out")"
 wait_for "$T/s.log" "listening on" || fail "server did not start"
 HOME="$T/h1" "$BB" --home "$D" setup > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup"; }
 (HOME="$T/h1" "$BB" --home "$D" run > "$T/d.log" 2>&1 & echo $! > "$T/d.pid"); PIDS="$PIDS $(cat "$T/d.pid")"
-(HOME="$T/h1" "$BB" --home "$D" ui --port 47881 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
+(HOME="$T/h1" python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$D" --port 47881 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
 wait_for "$T/ui.log" "http://127" || fail "ui did not start"
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.0.0.1:47881
 get() { curl -s -H "x-bb-token: $TOK" "$U$1"; }
@@ -74,8 +74,8 @@ D1="$(post '{"op":"detect","plugin":"vaultwarden"}')"
 echo "$D1" | python3 -c '
 import json,sys
 r={m["machine"]:m for m in json.loads(json.load(sys.stdin)["text"])}
-assert not r["this computer"].get("found") and "srv" not in r, r
-f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop, and skips the storage-only server" || fail "detect: $D1"
+assert not r["this computer"].get("found") and not r["srv"].get("found"), r
+f=r["vault"]["found"]; assert len(f)==1 and f[0]["dir"].endswith("/vw"), r' && pass "the page finds Vaultwarden on the container, not on the desktop, or on the server, which is searched too" || fail "detect: $D1"
 post "{\"op\":\"add-item\",\"machine\":\"vault\",\"name\":\"vaultwarden\",\"plugin\":\"vaultwarden\",\"path\":\"$T/vw\",\"every\":\"1d\",\"watch\":true}" | grep -q Added && pass "app protected from the page" || fail "add item"
 R="$(post '{"op":"backup","machine":"vault","item":"vaultwarden"}')"; echo "$R" | grep -q "Backed up\|Nothing changed" && pass "backed up through the desktop storage" || { echo "$R"; tail -5 "$T/c.log"; fail "backup"; }
 rm -rf "$T/vw"

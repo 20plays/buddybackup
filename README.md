@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/20plays/buddybackup/main/install.sh
 
 That installs the desktop app and adds it to your app menu.
 
-*Linux only, with systemd or runit (Void). The app needs GTK 4 and libadwaita 1.5 or newer (`libadwaita` on Arch, Fedora and Void, `libadwaita-1-0` on Debian 13 and Ubuntu 24.04); without them, the same controls open in your browser.*
+*Linux only, with systemd or runit (Void). The app needs GTK 4 and libadwaita 1.5 or newer (`libadwaita` on Arch, Fedora and Void, `libadwaita-1-0` on Debian 13 and Ubuntu 24.04); without them only the command line works (`bb ctl`).*
 
 **Reset your computer, or got a new one?** Install it again, choose "I already use Buddybackup" and type your 24 words. It then offers to take the old computer's place and get your files back.
 

@@ -14,6 +14,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -242,6 +243,12 @@ pub enum Resp {
         /// What is being backed up right now.
         #[serde(default)]
         running: Option<String>,
+        /// How far that one is in being sent to the server (none while it is still read).
+        #[serde(default)]
+        progress: Option<Progress>,
+        /// Backups that are due and wait for the running one.
+        #[serde(default)]
+        waiting: Vec<String>,
     },
     Health(Vec<crate::sched::ItemHealth>),
     Text(String),
@@ -249,6 +256,34 @@ pub enum Resp {
     Backup(BackupSummary),
     Restore(RestoreSummary),
     Err(String),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+}
+
+/// What the running backup is doing, for whoever asks meanwhile.
+#[derive(Debug, Default)]
+struct Live {
+    /// The upload under way: its size and how much has gone.
+    upload: Option<(u64, Arc<AtomicU64>)>,
+    waiting: Vec<String>,
+    /// Due by the schedule, behind the one it is running.
+    due: Vec<String>,
+}
+
+/// Takes its item off the waiting list, also when the request is given up on.
+struct Waiting<'a>(&'a std::sync::Mutex<Live>, &'a str);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let mut live = self.0.lock().unwrap();
+        if let Some(i) = live.waiting.iter().position(|w| w == self.1) {
+            live.waiting.remove(i);
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -395,6 +430,7 @@ struct Ctl {
     /// What the server last said, for when it can't be asked.
     last_node: Arc<std::sync::Mutex<Option<NodeStatus>>>,
     running: Arc<std::sync::Mutex<Option<String>>>,
+    live: Arc<std::sync::Mutex<Live>>,
     /// One backup at a time per agent (manual and scheduled).
     busy: Arc<tokio::sync::Mutex<()>>,
 }
@@ -421,6 +457,9 @@ pub async fn run(home: Home) -> Result<()> {
             Ok(false) => {}
             Err(e) => eprintln!("couldn't check on the other servers: {e:#}"),
         }
+    }
+    if let Err(e) = protect_from_server(&home) {
+        eprintln!("this server can't protect anything of its own yet: {e:#}");
     }
     let cfg = home.config()?;
     let agent = cfg.roles.iter().any(|r| r == "agent");
@@ -496,6 +535,7 @@ pub async fn run(home: Home) -> Result<()> {
             follow,
             last_node: Arc::default(),
             running: Arc::default(),
+            live: Arc::default(),
             busy: Arc::new(tokio::sync::Mutex::new(())),
         };
         // The agent's lock first: a backup holds it and then waits for the node's (the put syncs),
@@ -527,6 +567,45 @@ pub async fn run(home: Home) -> Result<()> {
     // Don't hang on a peer that won't say goodbye.
     let _ = tokio::time::timeout(Duration::from_secs(3), router.shutdown()).await;
     Ok(())
+}
+
+/// A server can protect things itself (GitHub, an app running on it), not only keep what
+/// other computers send: give it an agent that stores into its own node. Servers set up by an
+/// earlier version get it when they start after updating.
+fn protect_from_server(home: &Home) -> Result<()> {
+    let cfg = home.config()?;
+    let has = |r: &str| cfg.roles.iter().any(|x| x == r);
+    if !has("node") || has("extra") {
+        return Ok(());
+    }
+    let id = home.secret_key()?.public().to_string();
+    if let Some(a) = &cfg.agent {
+        // Back as the server after standing by as an extra: its own agent carries on.
+        if !has("agent") && a.node.as_ref().is_some_and(|n| n.id == id) {
+            home.edit_config(|cfg| {
+                cfg.roles.push("agent".into());
+                Ok(())
+            })?;
+        }
+        return Ok(());
+    }
+    // Without the group key (a node set up by hand) nothing could be encrypted.
+    let Some(identity) = cfg.node.as_ref().and_then(|n| n.identity.clone()) else {
+        return Ok(());
+    };
+    let recipient = bb_core::crypto::recipient_from_identity_file(&identity)?;
+    let store = home.0.join("unused");
+    home.edit_config(|cfg| {
+        cfg.agent = Some(home::AgentCfg {
+            store,
+            recipient,
+            node: Some(home::NodeRef { id, addr: None }),
+            identity: None,
+            items: vec![],
+        });
+        cfg.roles.push("agent".into());
+        Ok(())
+    })
 }
 
 impl std::fmt::Debug for Ctl {
@@ -764,6 +843,16 @@ impl Ctl {
         let attention = sched::attention(&health);
         let version = crate::version::current().to_string();
         let running = self.running.lock().unwrap().clone();
+        let (progress, waiting) = {
+            let live = self.live.lock().unwrap();
+            let p = live.upload.as_ref().map(|(total, done)| Progress {
+                done: done.load(Relaxed).min(*total),
+                total: *total,
+            });
+            let mut waiting = live.waiting.clone();
+            waiting.extend(live.due.iter().cloned());
+            (p, waiting)
+        };
         let Some(link) = cfg.node.clone() else {
             let watch: Vec<bool> = cfg
                 .items
@@ -799,6 +888,8 @@ impl Ctl {
                 health,
                 server_error: None,
                 running,
+                progress,
+                waiting,
             });
         };
         let asked = tokio::time::timeout(
@@ -850,6 +941,8 @@ impl Ctl {
             health,
             server_error,
             running,
+            progress,
+            waiting,
         })
     }
 
@@ -869,7 +962,10 @@ impl Ctl {
 
     /// Back up one item now, to the folder or the node. Shared by the controller and the scheduler.
     pub async fn run_backup(&self, item: &str) -> Result<BackupSummary> {
+        self.live.lock().unwrap().waiting.push(item.to_string());
+        let queued = Waiting(&self.live, item);
         let _g = self.busy.lock().await;
+        drop(queued);
         // Not a failed backup: nothing is wrong, it is waiting for the owner.
         ensure!(
             !self
@@ -883,6 +979,7 @@ impl Ctl {
         *self.running.lock().unwrap() = Some(item.to_string());
         let r = self.backup_inner(item).await;
         *self.running.lock().unwrap() = None;
+        self.live.lock().unwrap().upload = None;
         sched::record_backup(&self.home, item, &r);
         r
     }
@@ -950,7 +1047,13 @@ impl Ctl {
             size: sum.size,
             low,
         };
-        match self.node_call(&link, put, Some(tmp.path()), None).await? {
+        let sent = Arc::new(AtomicU64::new(0));
+        // To a server on this same computer it is only a local copy: nothing to watch.
+        if link.id != self.ep.id().to_string() {
+            self.live.lock().unwrap().upload = Some((sum.size, sent.clone()));
+        }
+        let upload = self.node_call(&link, put, Some(tmp.path()), None);
+        match node::MOVED.scope(sent, upload).await? {
             OwnerResp::Ok { note } => {
                 eprintln!("{}: {note}", it.name);
             }
@@ -1470,6 +1573,19 @@ fn spawn_scheduler(ctl: Ctl) {
                         }
                     }
                     if go {
+                        // Say which others are due too: they run after this one.
+                        let runs = sched::load(&ctl.home);
+                        let due = cfg
+                            .items
+                            .iter()
+                            .filter(|o| !o.is_stopped() && !o.await_restore && o.name != it.name)
+                            .filter(|o| {
+                                let r = runs.get(&o.name).cloned().unwrap_or_default();
+                                sched::due(o, &r, now, o.spec(&ctl.home).watchable())
+                            })
+                            .map(|o| o.name.clone())
+                            .collect();
+                        ctl.live.lock().unwrap().due = due;
                         match ctl.run_backup(&it.name).await {
                             Ok(s) => {
                                 if s.outcome != ops::Outcome::Unchanged {
@@ -1485,6 +1601,7 @@ fn spawn_scheduler(ctl: Ctl) {
                             }
                             Err(e) => eprintln!("scheduled backup of `{}` failed: {e:#}", it.name),
                         }
+                        ctl.live.lock().unwrap().due.clear();
                     }
                 }
             }

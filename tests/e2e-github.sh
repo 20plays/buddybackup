@@ -62,7 +62,7 @@ for i in $(seq 1 40); do grep -q "listening on" "$T/s.log" 2>/dev/null && break;
 H="$T/bb"
 "$BB" --home "$H" setup > "$T/setup.out" 2>&1 || { cat "$T/setup.out"; fail "setup"; }
 ("$BB" --home "$H" run > "$T/run.log" 2>&1 & echo $! > "$T/run.pid"); PIDS="$PIDS $(cat "$T/run.pid")"
-("$BB" --home "$H" ui --port 47961 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
+(python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$H" --port 47961 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
 for i in $(seq 1 40); do grep -q "http://127" "$T/ui.log" 2>/dev/null && break; sleep 0.25; done
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.0.0.1:47961
 get() { curl -s -H "x-bb-token: $TOK" "$U$1"; }

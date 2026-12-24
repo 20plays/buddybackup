@@ -176,13 +176,7 @@ enum Cmd {
     /// What the desktop app talks to (not for people).
     #[command(hide = true)]
     Api,
-    /// Open the controller as a web page on this machine (127.0.0.1 only).
-    Ui {
-        #[arg(long, default_value_t = 7777)]
-        port: u16,
-    },
-    /// Open the control page in your browser (starting it if needed). This is what the app-menu
-    /// launcher runs, so nobody needs a terminal.
+    /// Open the Buddybackup app. This is what the app-menu launcher runs.
     Open,
     /// Check that this binary runs and say which version and target it is (used by updates).
     #[command(hide = true)]
@@ -678,7 +672,6 @@ fn main() -> Result<()> {
         Cmd::Server { name, store } => service::server(&Home::resolve(cli.home)?, name, store),
         Cmd::Open => service::open_ui(&Home::resolve(cli.home)?),
         Cmd::Api => rt()?.block_on(ui::serve_api(Home::resolve(cli.home)?)),
-        Cmd::Ui { port } => rt()?.block_on(ui::serve(Home::resolve(cli.home)?, port)),
         Cmd::Recover {
             phrase,
             phrase_file,

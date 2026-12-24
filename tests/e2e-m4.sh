@@ -299,7 +299,7 @@ grep -q "already has a safety copy" "$T/o" && pass "pinning again asks first (--
 "$BB" --home "$CH2" ctl status box | grep -q "PENDING DELETE" && fail "delete still pending after --deleted" || pass "...and cancelled the pending delete"
 
 echo "== the controller UI does the same things"
-"$BB" --home "$CH2" ui --port 47860 > "$T/ui.log" 2>&1 & PIDS="$PIDS $!"
+python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$CH2" --port 47860 > "$T/ui.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 1 30); do grep -q "Controller UI" "$T/ui.log" 2>/dev/null && break; sleep 0.2; done
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.0.0.1:47860
 post() { curl -s -H "x-bb-token: $TOK" -H 'content-type: application/json' -d "$1" $U/api/do; }

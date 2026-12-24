@@ -338,8 +338,14 @@ impl App {
                 let still = a.data.borrow()["machines"]
                     .as_array()
                     .is_some_and(|m| m.iter().any(|m| m["checking"] == true));
+                // Something on its way: keep its progress moving.
+                let moving = list(&a.data.borrow(), "machines").iter().any(|m| {
+                    m["agent"]["Status"]["running"].is_string() || m["node"]["sending"].is_object()
+                });
                 let wait = if still || a.data.borrow().is_null() {
                     1
+                } else if moving && a.win.is_active() {
+                    2
                 } else if a.win.is_active() {
                     5
                 } else {

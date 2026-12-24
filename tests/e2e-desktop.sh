@@ -31,7 +31,7 @@ echo "== the desktop: one command, then it connects from the page"
 [ ! -f "$H/identity.txt" ] && pass "the desktop makes no keys and stores nothing for friends" || fail "desktop made keys"
 ("$BB" --home "$H" run > "$T/run.log" 2>&1 & echo $! > "$T/run.pid"); PIDS="$PIDS $(cat "$T/run.pid")"
 sleep 1; pgrep -f "$H run" >/dev/null && pass "bb run waits quietly until it is connected" || fail "run exited with no roles"
-("$BB" --home "$H" ui --port 47871 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
+(python3 "$(cd "$(dirname "$0")" && pwd)/api.py" "$BB" --home "$H" --port 47871 > "$T/ui.log" 2>&1 & echo $! > "$T/ui.pid"); PIDS="$PIDS $(cat "$T/ui.pid")"
 for i in $(seq 1 40); do grep -q "http://127" "$T/ui.log" 2>/dev/null && break; sleep 0.25; done
 TOK="$(sed -n 's|.*/#\([a-f0-9]*\)$|\1|p' "$T/ui.log" | head -1)"; U=http://127.0.0.1:47871
 get() { curl -s -H "x-bb-token: $TOK" "$U$1"; }
@@ -135,16 +135,20 @@ post '{"op":"rename-machine","machine":"attic","name":"this computer"}' | grep -
 post '{"op":"rename-machine","machine":"attic","name":"srv"}' >/dev/null
 post '{"op":"remove-friend","machine":"srv","name":"nobody"}' | grep -q '"error"' && pass "removing someone who isn't in the group is a clear error" || fail "remove-friend"
 
-echo "== no terminal needed: an app-menu entry and \`bb open\`"
+echo "== the server protects things too"
+mkdir -p "$T/shome/data"; echo on-the-server > "$T/shome/data/n.txt"
+get /api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); m=[x for x in d["machines"] if x["name"]=="srv"][0]; assert "Status" in m["agent"] and m["node"] is not None, m' && pass "the server is a computer things can be protected on" || fail "server not offered"
+post "{\"op\":\"add-item\",\"machine\":\"srv\",\"name\":\"ondisk\",\"plugin\":\"files\",\"paths\":[\"$T/shome/data\"]}" | grep -q Added && pass "added on the server from the desktop" || fail "add on server"
+for i in $(seq 1 40); do R="$(post '{"op":"backup","machine":"srv","item":"ondisk"}')"; echo "$R" | grep -qi "backed up\|nothing changed" && break; sleep 0.25; done
+echo "$R" | grep -qi "backed up\|nothing changed" && pass "backed up into its own store" || fail "backup on server: $R"
+post "{\"op\":\"add-item\",\"machine\":\"this computer\",\"name\":\"ondisk\",\"plugin\":\"files\",\"paths\":[\"$HOME/saves\"]}" | grep -q "server already backs up" && pass "another computer can't take its name" || fail "name taken over"
+post "{\"op\":\"restore\",\"machine\":\"srv\",\"item\":\"ondisk\",\"to\":\"$T/shome/back\"}" >/dev/null; grep -rqs on-the-server "$T/shome/back" && pass "and restored there" || fail "restore on server"
+
+echo "== no terminal needed: an app-menu entry"
 DE="$HOME/.local/share/applications/buddybackup.desktop"
 [ -f "$DE" ] && grep -q "^Name=Buddybackup" "$DE" && grep -q "^Terminal=false" "$DE" && grep -q " open$" "$DE" && pass "setup added Buddybackup to the app menu" || fail "no desktop entry"
 [ -f "$HOME/.local/share/icons/hicolor/scalable/apps/buddybackup.svg" ] && pass "with an icon" || fail "no icon"
-kill $(cat "$T/ui.pid") 2>/dev/null; rm -f "$H/ui-url"; sleep 0.5
-O1="$("$BB" --home "$H" open)"; echo "$O1" | grep -q "^Control page: http://127.0.0.1:[0-9]*/#" && pass "bb open starts the page by itself" || fail "open: $O1"
-U1="${O1#Control page: }"; PID1="$(pgrep -f "$H ui --port 0" | head -1 || true)"; [ -n "$PID1" ] && PIDS="$PIDS $PID1"
-O2="$("$BB" --home "$H" open)"; [ "$O1" = "$O2" ] && pass "opening again reuses the running page" || fail "second open differs"
-P="${U1#http://127.0.0.1:}"; P="${P%%/*}"; TK="${U1#*#}"
-curl -s -H "x-bb-token: $TK" "http://127.0.0.1:$P/api/overview" | grep -q machines && pass "and it is the real controller" || fail "page not serving"
-[ "$(stat -c %a "$H/ui-url")" = 600 ] && pass "the link file is private to you" || fail "ui-url perms"
+OUT="$("$BB" --home "$H" open 2>&1)" && fail "open without a screen: $OUT"; echo "$OUT" | grep -q "no screen here" && pass "bb open says why when it can't show the app" || fail "open: $OUT"
+"$BB" --home "$H" ui >/dev/null 2>&1 && fail "bb ui is still there" || pass "nothing serves a web page"
 
 echo "ALL PASSED"

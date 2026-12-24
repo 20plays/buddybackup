@@ -1,7 +1,4 @@
-//! `bb ui`: the controller as a local web page. It runs on this machine only (127.0.0.1) and
-//! talks to your agents and nodes with the same enrolled-controller requests the CLI uses.
-//! Every API call needs the random token printed at start (kept in the URL's #fragment, so it
-//! never reaches logs or other sites), and the Host header must be local (no DNS rebinding).
+//! The controller: what the desktop app shows and does, spoken over `bb api`.
 
 use crate::home::Home;
 use crate::net::{self, Req, Resp};
@@ -14,58 +11,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-
-const INDEX: &str = include_str!("ui/index.html");
-const MAX_BODY: usize = 64 * 1024;
-
-pub async fn serve(home: Home, port: u16) -> Result<()> {
-    home.ensure_local_controller()?;
-    net::use_shared_endpoint();
-    let listener = TcpListener::bind(("127.0.0.1", port))
-        .await
-        .with_context(|| format!("port {port} is busy; try --port"))?;
-    let port = listener.local_addr()?.port();
-    // After an update this process restarts itself and keeps its key, so open pages keep working.
-    let token = match std::env::var("BB_UI_TOKEN") {
-        Ok(t) if t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()) => t,
-        _ => hex::encode(crate::home::random_token()?),
-    };
-    println!("Controller UI: http://127.0.0.1:{port}/#{token}");
-    // So `bb open` (and the app-menu launcher) can find a page that is already running.
-    let url_file = home.0.join("ui-url");
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&url_file)?;
-        write!(f, "http://127.0.0.1:{port}/#{token}")?;
-    }
-    println!("Open that link in your browser. It only works on this machine. Ctrl-C to stop.");
-    tokio::spawn(async {
-        loop {
-            let _ = update::latest_release().await;
-            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-        }
-    });
-    watch_for_update(home.0.clone(), port, token.clone());
-    let home = Arc::new(home);
-    let token = Arc::new(token);
-    loop {
-        let (sock, _) = listener.accept().await?;
-        let (home, token) = (home.clone(), token.clone());
-        tokio::spawn(async move {
-            if let Err(e) = handle(sock, home, token, port).await {
-                eprintln!("ui request failed: {e:#}");
-            }
-        });
-    }
-}
+use tokio::io::AsyncWriteExt;
 
 /// `bb api`: the same operations for the desktop app, which starts this as its own child and
 /// talks over stdin/stdout, one JSON object per line. Nothing listens on the network.
@@ -151,80 +97,6 @@ pub async fn serve_api(home: Home) -> Result<()> {
     Ok(())
 }
 
-struct Request {
-    method: String,
-    path: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-}
-
-impl Request {
-    fn header(&self, k: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.as_str())
-    }
-}
-
-async fn read_request(sock: &mut TcpStream) -> Result<Request> {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let end = loop {
-        let n = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut tmp)).await??;
-        anyhow::ensure!(n > 0, "closed early");
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break p + 4;
-        }
-        anyhow::ensure!(buf.len() < 16 * 1024, "headers too large");
-    };
-    let head = String::from_utf8_lossy(&buf[..end]).to_string();
-    let mut lines = head.split("\r\n");
-    let first = lines.next().unwrap_or("");
-    let mut parts = first.split(' ');
-    let (method, path) = (
-        parts.next().unwrap_or("").to_string(),
-        parts.next().unwrap_or("").to_string(),
-    );
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| {
-            l.split_once(':')
-                .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-        })
-        .collect();
-    let len: usize = headers
-        .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.parse().ok())
-        .unwrap_or(0);
-    anyhow::ensure!(len <= MAX_BODY, "body too large");
-    let mut body = buf[end..].to_vec();
-    while body.len() < len {
-        let n = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut tmp)).await??;
-        anyhow::ensure!(n > 0, "closed early");
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(len);
-    Ok(Request {
-        method,
-        path,
-        headers,
-        body,
-    })
-}
-
-async fn respond(sock: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    sock.write_all(head.as_bytes()).await?;
-    sock.write_all(body).await?;
-    sock.shutdown().await.ok();
-    Ok(())
-}
-
 pub(crate) fn human_size(b: u64) -> String {
     if b >= 1_000_000_000 {
         format!("{:.1} GB", b as f64 / 1e9)
@@ -233,95 +105,6 @@ pub(crate) fn human_size(b: u64) -> String {
     } else {
         format!("{} KB", (b / 1000).max(1))
     }
-}
-
-async fn handle(mut sock: TcpStream, home: Arc<Home>, token: Arc<String>, port: u16) -> Result<()> {
-    let req = read_request(&mut sock).await?;
-    let local = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
-    if !req
-        .header("host")
-        .is_some_and(|h| local.iter().any(|l| l == h))
-    {
-        return respond(&mut sock, "403 Forbidden", "text/plain", b"wrong host").await;
-    }
-    if req.method == "GET" && (req.path == "/" || req.path.starts_with("/#")) {
-        return respond(
-            &mut sock,
-            "200 OK",
-            "text/html; charset=utf-8",
-            INDEX.as_bytes(),
-        )
-        .await;
-    }
-    if !req.path.starts_with("/api/") {
-        return respond(&mut sock, "404 Not Found", "text/plain", b"not found").await;
-    }
-    if req.header("x-bb-token") != Some(token.as_str()) {
-        return respond(
-            &mut sock,
-            "401 Unauthorized",
-            "text/plain",
-            b"missing or wrong token; use the link bb printed",
-        )
-        .await;
-    }
-    if let Some(o) = req.header("origin") {
-        if !local.iter().any(|l| o == format!("http://{l}")) {
-            return respond(&mut sock, "403 Forbidden", "text/plain", b"wrong origin").await;
-        }
-    }
-    let out: Result<Value> = match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/api/overview") => overview(&home).await,
-        ("POST", "/api/do") => match serde_json::from_slice::<Action>(&req.body) {
-            Ok(a) => act(&home, a).await,
-            Err(e) => Err(anyhow::anyhow!("bad request: {e}")),
-        },
-        _ => Err(anyhow::anyhow!("no such call")),
-    };
-    let (status, body) = match out {
-        Ok(v) => ("200 OK", v),
-        Err(e) => ("200 OK", json!({"error": format!("{e:#}")})),
-    };
-    respond(
-        &mut sock,
-        status,
-        "application/json",
-        body.to_string().as_bytes(),
-    )
-    .await
-}
-
-/// When the installed program changes (this computer was updated), restart this page process
-/// on the same port with the same key, so it serves the new version.
-fn watch_for_update(home: PathBuf, port: u16, token: String) {
-    let stamp = || {
-        update::own_binary()
-            .ok()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|m| (m.len(), m.modified().ok()))
-    };
-    let first = stamp();
-    tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            let now = stamp();
-            if now.is_some() && now != first {
-                // Let the new file finish being written.
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                eprintln!("bb was updated; restarting the control page");
-                let args: Vec<std::ffi::OsString> = vec![
-                    "--home".into(),
-                    home.clone().into(),
-                    "ui".into(),
-                    "--port".into(),
-                    port.to_string().into(),
-                ];
-                let err = update::reexec(&args, &[("BB_UI_TOKEN", token.as_str())]);
-                eprintln!("couldn't restart the control page: {err}");
-                return;
-            }
-        }
-    });
 }
 
 /// Plugins whose data is only ever restored into a folder (their live file is open in a desktop app).
@@ -488,7 +271,6 @@ async fn overview(home: &Arc<Home>) -> Result<Value> {
         "now": now,
         "install_url": install_url(),
         "service_note": std::fs::read_to_string(home.0.join(crate::service::NOTE)).ok(),
-        "app_note": std::fs::read_to_string(home.0.join(crate::service::APP_NOTE)).ok(),
         "has_agent": home.config().ok().and_then(|c| c.agent).is_some(),
     }))
 }
@@ -991,8 +773,14 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
                     crate::home::write_private(&path, &serde_json::to_string(&cur)?)?;
                 }
             }
-            share_name(home, &new).await;
-            format!("{old} is now called {new}.")
+            let server = server_name(home).is_some_and(|s| s == new);
+            match share_name(home, &new).await {
+                Err(e) if server => {
+                    format!("{old} is now called {new} here, but your friends weren't told: {e:#}")
+                }
+                _ if server => format!("{old} is now called {new}, for your friends too."),
+                _ => format!("{old} is now called {new}."),
+            }
         }
         "remove" => match net::ask(
             home,
@@ -1166,7 +954,7 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
                 a.name.clone().context("give it a name")?,
             );
             net::enroll(home, &t, &n, a.addr.clone().filter(|x| !x.is_empty())).await?;
-            share_name(home, &n).await;
+            let _ = share_name(home, &n).await;
             format!("Enrolled `{n}`.")
         }
         "detect" => {
@@ -1388,7 +1176,7 @@ async fn act_inner(home: &Home, a: Action) -> Result<Value> {
                     a.addr.clone().filter(|x| !x.is_empty()),
                 )
                 .await?;
-                share_name(home, &name).await;
+                let _ = share_name(home, &name).await;
                 json!({ "name": name }).to_string()
             }
         }
@@ -1567,18 +1355,21 @@ async fn ask_newer(home: &Home, server: &str, req: OwnerReq) -> Result<OwnerResp
 }
 
 /// Tell the server what a computer is called, so the owner's other devices see the same name.
-async fn share_name(home: &Home, name: &str) {
+/// For the server itself, this is also the name its friends see.
+async fn share_name(home: &Home, name: &str) -> Result<()> {
     let (Some(s), Ok(a)) = (server_name(home), home.agent_ref(name)) else {
-        return;
+        return Ok(());
     };
-    if s != name {
-        let req = OwnerReq::RenameMachine {
-            id: a.id,
-            name: a.name,
-            addr: a.addr,
-        };
-        let _ =
-            tokio::time::timeout(Duration::from_secs(15), net::ask_node(home, &s, req, None)).await;
+    let req = OwnerReq::RenameMachine {
+        id: a.id,
+        name: a.name,
+        addr: a.addr,
+    };
+    match tokio::time::timeout(Duration::from_secs(15), net::ask_node(home, &s, req, None))
+        .await??
+    {
+        OwnerResp::Err(e) => anyhow::bail!("{e}"),
+        _ => Ok(()),
     }
 }
 

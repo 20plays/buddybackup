@@ -81,7 +81,7 @@ pub fn draw(app: &Rc<App>, d: &Value) -> Vec<Widget> {
         };
         let used = p["used"].as_u64().unwrap_or(0);
         lines.push(format!(
-            "Keeps {} for you{}, you keep {} for them",
+            "Keeps {} for you{}",
             n_of(
                 p["holding"].as_u64().unwrap_or(0) as usize,
                 "backup",
@@ -90,9 +90,9 @@ pub fn draw(app: &Rc<App>, d: &Value) -> Vec<Widget> {
             match p["quota"].as_u64() {
                 Some(q) if q > 0 => format!(" ({} of {})", size(used), size(q)),
                 _ => String::new(),
-            },
-            p["keeping"].as_u64().unwrap_or(0)
+            }
         ));
+        lines.push(format!("You keep for them: {}", kept(p, now)));
         if name == creator {
             lines.push("Started the group".into());
         } else if list(g0, "admins").iter().any(|a| a == name) {
